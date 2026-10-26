@@ -54,7 +54,9 @@ starting points, not recommendations.
 - **Languages and runtimes of the reference corpus.** Which languages the reference services and the
   virtualization probe program ([ADR 0004](adr/0004-verify-framework-with-planted-bug-corpus.md)) are
   written in, and when. Non-Rust targets (a static Go binary, glibc and musl binaries, Node, the JVM)
-  exercise interception paths that Rust alone does not. Each one adds build and maintenance cost.
+  exercise interception paths that Rust alone does not. Each one adds build and maintenance cost. The first
+  entry is in Python ([ADR 0006](adr/0006-layout-of-a-reference-corpus-entry.md)). Which runtimes come next,
+  and when, is still open.
 - **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
   contributors on macOS run the corpus locally. Depends on the host platform question above.
 

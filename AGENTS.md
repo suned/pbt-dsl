@@ -11,6 +11,15 @@ session.
 3. [`docs/open-questions.md`](docs/open-questions.md): what is still undecided. Do not quietly settle an
    open question in code.
 
+## Tools and dependencies
+
+- Every development dependency is declared in `devbox.json` and pinned in `devbox.lock`
+  ([ADR 0005](docs/adr/0005-manage-development-dependencies-with-devbox.md)). Never install tools globally
+  or with a language-specific version manager.
+- Add a tool with `devbox add <package>` and commit both files.
+- Run commands with `devbox run -- <command>`, or a project script with `devbox run <script>`. Put recurring
+  commands in `devbox.json` as scripts and list them in the README.
+
 ## Decisions are recorded, not implied
 
 - **Follow accepted ADRs.** If a task conflicts with one, stop and say so rather than working around it.

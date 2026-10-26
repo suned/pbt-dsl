@@ -1,0 +1,65 @@
+{
+  "service": "kv-store",
+  "spec": "SPEC.md",
+  "start": ["python3", "server.py", "--port", "{port}", "--variant", "{variant}"],
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "empty-value-crash": {
+      "description": "PUT with an empty body raises an error, so the server answers 500.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": { "status": 201, "body": "" },
+        "observed": { "status": 500, "body": "" }
+      }
+    },
+    "delete-noop": {
+      "description": "DELETE answers 204 but leaves the key in the store.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" },
+        { "op": "delete", "key": "a" },
+        { "op": "get", "key": "a" }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 404, "body": "" },
+        "observed": { "status": 200, "body": "" }
+      }
+    },
+    "stale-overwrite": {
+      "description": "PUT on an existing key answers 200 but keeps the old value.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" },
+        { "op": "put", "key": "a", "value": "0" },
+        { "op": "get", "key": "a" }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 200, "body": "0" },
+        "observed": { "status": 200, "body": "" }
+      }
+    },
+    "size-overcount": {
+      "description": "The size counter also goes up when PUT replaces an existing key.",
+      "violation": "invariant",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" },
+        { "op": "put", "key": "a", "value": "" },
+        { "op": "size" }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 200, "body": "1" },
+        "observed": { "status": 200, "body": "2" }
+      }
+    }
+  }
+}

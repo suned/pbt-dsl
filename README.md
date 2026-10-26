@@ -8,9 +8,9 @@ the resources it may use and the side effects it may have. The framework runs th
 virtualized environment, sends it generated requests over its network interface, checks every response and
 observed effect against the specification, and shrinks any failure to a minimal reproducing case.
 
-> **Status:** pre-implementation. The repository holds the project's vision and its recorded decisions only.
-> Read [`AGENTS.md`](AGENTS.md) before contributing, and check [`docs/adr/`](docs/adr/) for what has been
-> decided.
+> **Status:** pre-implementation. The repository holds the project's vision, its recorded decisions and the
+> first reference service for verifying the framework. Read [`AGENTS.md`](AGENTS.md) before contributing,
+> and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
 
@@ -118,6 +118,10 @@ Translate between abstract operations and the SUT's wire protocol. HTTP and Grap
 ```
 README.md            this file: what the project is and how it is built
 AGENTS.md            working agreement for coding agents (CLAUDE.md points here)
+devbox.json          development dependencies and project scripts (devbox.lock pins them)
+corpus/              reference services with planted bugs, the framework's acceptance suite
+  README.md          the list of entries and how to check them
+  kv-store/          in-memory key-value store over HTTP (Python)
 docs/
   adr/               architecture decision records: one numbered file per decision
     README.md        how to write an ADR, plus the index of all ADRs
@@ -127,8 +131,19 @@ scripts/
   new-adr.sh         creates the next numbered ADR from the template
 ```
 
-Source code does not exist yet. The implementation language is Rust
+Framework source code does not exist yet. The implementation language is Rust
 ([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
+
+## Development environment
+
+All development dependencies are managed with [devbox](https://www.jetify.com/devbox) on top of nix
+([ADR 0005](docs/adr/0005-manage-development-dependencies-with-devbox.md)). Install nix and devbox, then
+run commands through devbox:
+
+```sh
+devbox shell              # a shell with every project tool on PATH
+devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
+```
 
 ## Decisions and design records
 

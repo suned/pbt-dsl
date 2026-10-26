@@ -1,0 +1,11 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.17.5/.schema/devbox.schema.json",
+  "packages": ["python@3.12"],
+  "shell": {
+    "scripts": {
+      "test-corpus": [
+        "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
+      ]
+    }
+  }
+}
