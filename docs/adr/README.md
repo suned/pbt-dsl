@@ -1,0 +1,42 @@
+# Architecture decision records
+
+An ADR records one significant decision: its context, the options considered, the choice made, and the
+consequences. ADRs are how this project keeps its reasoning available to future contributors and agent
+sessions ([ADR 0001](0001-record-architecture-decisions.md)).
+
+## When to write one
+
+Write an ADR when a choice:
+
+- shapes architecture or a component boundary;
+- adds a dependency that is hard to remove;
+- fixes a format, protocol or public interface (including DSL syntax);
+- settles an item in [`../open-questions.md`](../open-questions.md);
+- rejects an approach that a future contributor would plausibly try again.
+
+Do not write one for naming, local refactors or anything obvious from reading the code.
+
+## How
+
+1. Run `scripts/new-adr.sh "Short title"` from the repository root. It copies [`template.md`](template.md) to
+   the next number and fills in the title and date.
+2. Fill in Context, Options considered, Decision and Consequences. Keep it short.
+3. Set the status:
+   - `Proposed` for a decision awaiting the user's approval, and for any user-facing commitment.
+   - `Accepted` once approved.
+4. Add a row to the index below in the same change.
+
+## Rules
+
+- File names are `NNNN-kebab-case-title.md`. Numbers are never reused.
+- Accepted ADRs are immutable apart from their status line. To change a decision, write a new ADR and set
+  the old one's status to `Superseded by [NNNN](NNNN-title.md)`.
+- A `Rejected` ADR is kept. It records an approach that was considered and turned down.
+
+## Index
+
+| # | Title | Status |
+|---|---|---|
+| [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [0002](0002-implementation-language-rust.md) | Implement the framework in Rust | Accepted |
+| [0003](0003-black-box-testing-over-network-protocols.md) | Test the SUT as a black box over network protocols, inside a controlled environment | Accepted |

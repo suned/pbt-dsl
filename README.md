@@ -1,0 +1,143 @@
+# pbt-dsl
+
+A framework for **specifying and verifying networked software at a high level of abstraction**, built on
+property-based testing (PBT) and stateful property-based testing.
+
+You describe *what* a service should do: the data it accepts, the state it keeps, the invariants it upholds,
+the resources it may use and the side effects it may have. The framework runs the service in a controlled,
+virtualized environment, sends it generated requests over its network interface, checks every response and
+observed effect against the specification, and shrinks any failure to a minimal reproducing case.
+
+> **Status:** pre-implementation. The repository holds the project's vision and its recorded decisions only.
+> Read [`AGENTS.md`](AGENTS.md) before contributing, and check [`docs/adr/`](docs/adr/) for what has been
+> decided.
+
+## Why
+
+Example-based tests check the cases someone thought of. Property-based tests check *rules* against many
+generated cases and report the smallest one that breaks a rule. Stateful PBT extends this to systems with
+memory: it generates *sequences* of operations, runs them against both the real system and a simple model,
+and reports when the two disagree.
+
+Most PBT tools work inside one process and one language. pbt-dsl targets the service as a black box, reached
+over the network, so that:
+
+- the specification does not depend on the language or framework the service is written in;
+- the same specification can verify a rewrite, a new version, or a competing implementation;
+- the framework can observe and control what the service does *around* its responses: files it writes,
+  hosts it contacts, time and memory it uses, and how it behaves when the clock moves or a dependency
+  fails.
+
+## Concepts
+
+| Term | Meaning |
+|---|---|
+| **System under test (SUT)** | The software being verified. It is started by the framework and reached only through a network protocol. |
+| **Protocol adapter** | Turns abstract operations into wire requests and parses responses. HTTP and GraphQL come first. |
+| **Generator** | Describes a space of input values and how to draw from it. |
+| **Property** | A rule that must hold for every generated input, such as a round trip or "never returns 5xx". |
+| **Model** | A simplified, executable description of the SUT's state used by stateful tests. |
+| **Command** | One operation in a stateful test: a precondition, a request, a model update and a postcondition. |
+| **Invariant** | A rule that must hold after every command, checked against the SUT, the model, or both. |
+| **Effect expectation** | What the SUT may or must do outside its responses: file access, outbound network calls. |
+| **Resource bound** | Limits on latency, CPU time, memory or similar, per request or per run. |
+| **Environment control** | Things the framework sets for the SUT: the clock, mocked external services, injected faults. |
+| **Shrinking** | Reducing a failing input or command sequence to a minimal case that still fails. |
+
+## Architecture
+
+The framework has four main components. Their boundaries are meant to stay stable while their insides change.
+
+```
+            ┌──────────────────────────── specification (DSL) ────────────────────────────┐
+            │  generators · properties · models & commands · invariants · resource bounds  │
+            │  effect expectations · environment setup (clock, mocks, faults)              │
+            └───────────────────────────────────────┬──────────────────────────────────────┘
+                                                     │ compiled to
+                                                     ▼
+┌───────────────────────────────── PBT runtime ─────────────────────────────────┐
+│  generation · stateful command sequencing · shrinking · seeds & replay         │
+└───────────────┬───────────────────────────────────────────────▲───────────────┘
+                │ operations                                    │ responses + observations
+                ▼                                               │
+┌──────────── protocol adapters ────────────┐                   │
+│   HTTP · GraphQL · (later: gRPC, …)       │                   │
+└───────────────┬───────────────────────────┘                   │
+                │ wire requests                                 │
+                ▼                                               │
+┌──────────────────────────── virtualization layer ────────────┴────────────────┐
+│  runs the SUT in isolation · records file & network activity · measures time   │
+│  and memory · controls the clock · serves mocked external services · resets    │
+│  state between test cases                                                      │
+│                         ┌───────────────────────┐                              │
+│                         │  system under test    │                              │
+│                         └───────────────────────┘                              │
+└───────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 1. Virtualization layer
+
+Runs the SUT in a controlled environment so the framework can:
+
+- **observe side effects**: file system and network activity, to check against effect expectations;
+- **measure resources**: wall-clock time, CPU time and memory, per request and per run;
+- **control the environment**: set and advance the clock, constrain resources, inject faults;
+- **mock external services**: intercept outbound traffic and answer it from the specification;
+- **reset state**: return the SUT to a known state between test cases, which shrinking depends on.
+
+The isolation mechanism (containers, microVMs, syscall interception or a combination) is not decided yet.
+
+### 2. PBT runtime
+
+Generates data, runs properties and stateful command sequences, and shrinks failures. It needs:
+
+- reproducible runs from a seed, and replay of any recorded failure;
+- shrinking that works across command sequences and generated data together;
+- awareness that every test case is expensive, because each one is real network round trips against a
+  real process.
+
+### 3. Declarative DSL
+
+The surface users write. It must be able to express:
+
+- data generators, including ones derived from API schemas such as OpenAPI or a GraphQL schema;
+- stateless properties over requests and responses;
+- stateful models, commands with preconditions and postconditions, and invariants;
+- expected resource requirements and timeouts;
+- expected and forbidden side effects;
+- environment setup: clock behaviour, external service mocks and faults.
+
+The form of the DSL (an external language, an embedded Rust DSL, a data format, or a mix) is not decided yet.
+
+### 4. Protocol adapters
+
+Translate between abstract operations and the SUT's wire protocol. HTTP and GraphQL are the first priority.
+
+## Repository layout
+
+```
+README.md            this file: what the project is and how it is built
+AGENTS.md            working agreement for coding agents (CLAUDE.md points here)
+docs/
+  adr/               architecture decision records: one numbered file per decision
+    README.md        how to write an ADR, plus the index of all ADRs
+    template.md      template for new ADRs
+  open-questions.md  undecided questions that need an ADR
+scripts/
+  new-adr.sh         creates the next numbered ADR from the template
+```
+
+Source code does not exist yet. The implementation language is Rust
+([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
+
+## Decisions and design records
+
+Architectural decisions and significant design choices are recorded as **ADRs** in [`docs/adr/`](docs/adr/).
+Unresolved questions are tracked in [`docs/open-questions.md`](docs/open-questions.md) until an ADR settles
+them. To start a new record, run:
+
+```sh
+scripts/new-adr.sh "Short title of the decision"
+```
+
+See [`docs/adr/README.md`](docs/adr/README.md) for the process.
