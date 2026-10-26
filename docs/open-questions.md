@@ -49,6 +49,15 @@ starting points, not recommendations.
 - **Adapter interface.** The boundary between the runtime and adapters, so new protocols (gRPC, WebSocket)
   can be added without changing the core.
 
+## Verification of the framework
+
+- **Languages and runtimes of the reference corpus.** Which languages the reference services and the
+  virtualization probe program ([ADR 0004](adr/0004-verify-framework-with-planted-bug-corpus.md)) are
+  written in, and when. Non-Rust targets (a static Go binary, glibc and musl binaries, Node, the JVM)
+  exercise interception paths that Rust alone does not. Each one adds build and maintenance cost.
+- **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
+  contributors on macOS run the corpus locally. Depends on the host platform question above.
+
 ## Reporting
 
 - **Failure output.** How minimized failures, observed effects and resource measurements are shown, and

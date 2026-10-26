@@ -40,3 +40,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0002](0002-implementation-language-rust.md) | Implement the framework in Rust | Accepted |
 | [0003](0003-black-box-testing-over-network-protocols.md) | Test the SUT as a black box over network protocols, inside a controlled environment | Accepted |
+| [0004](0004-verify-framework-with-planted-bug-corpus.md) | Verify the framework against a corpus of reference services with planted bugs | Accepted |
