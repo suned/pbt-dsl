@@ -9,9 +9,9 @@ virtualized environment, sends it generated requests over its network interface,
 observed effect against the specification, and shrinks any failure to a minimal reproducing case.
 
 > **Status:** early implementation. A first vertical slice (PBT runtime, HTTP client and plain-process
-> runner) catches every planted bug in the first reference service. A microVM runner for macOS passes the
-> Virtualization.framework half of the [ADR 0007](docs/adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md)
-> spike. Read [`AGENTS.md`](AGENTS.md) before contributing,
+> runner) catches every planted bug in the first reference service, and does the same with every test case
+> in a microVM on macOS ([ADR 0007](docs/adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
+> [ADR 0010](docs/adr/0010-package-suts-as-oci-images.md)). Read [`AGENTS.md`](AGENTS.md) before contributing,
 > and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
@@ -128,6 +128,7 @@ crates/
   pbt-http/          minimal HTTP/1.1 client, the first protocol adapter
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
+  pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
   pbt-vmm/           the macOS VM driver (Virtualization.framework); must be signed
   pbt-net/           the VM's network: connection log and TCP mocks (smoltcp)
   pbt-agent-proto/   messages between the framework and the guest agent
@@ -150,9 +151,10 @@ scripts/
 
 The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)). There is no
 DSL yet: corpus specifications are written in Rust against the runtime's internal API
-([ADR 0004](docs/adr/0004-verify-framework-with-planted-bug-corpus.md)). The corpus acceptance tests still
-run the SUT as an ordinary process. The microVM runner (`pbt-vm`) exists for macOS and is exercised by the
-ADR 0007 spike, but no corpus entry needs it yet.
+([ADR 0004](docs/adr/0004-verify-framework-with-planted-bug-corpus.md)). The corpus acceptance tests run
+the SUT either as an ordinary process (`devbox run test-pbt`) or, on macOS, in a microVM restored from a
+snapshot for every test case, with the service packaged as an OCI image
+([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`).
 
 ## Development environment
 
@@ -162,7 +164,8 @@ run commands through devbox:
 
 ```sh
 devbox shell              # a shell with every project tool on PATH
-devbox run test           # all Rust tests, including the corpus acceptance tests, then test-corpus
+devbox run test-pbt       # the PBT framework: Rust tests, corpus acceptance with plain processes, test-corpus
+devbox run test-vm        # the corpus acceptance tests with every test case in a microVM (macOS only)
 devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
 devbox run lint           # rustfmt and clippy, including the guest crate
 devbox run build-guest    # build the guest kernel and initrd into guest/out/

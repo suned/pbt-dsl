@@ -19,8 +19,12 @@ Two kinds of test use the corpus:
   entry's specification is written in Rust (`crates/pbt-corpus/src/`) until the DSL exists.
 
   ```sh
-  devbox run -- cargo test -p pbt-corpus -- --nocapture   # prints detection and shrinking metrics
+  devbox run -- cargo test -p pbt-corpus -- --nocapture   # plain processes; prints the metrics
+  devbox run test-vm                                      # every test case in a microVM (macOS)
   ```
+
+  In a VM, the service runs in the OCI image named by `image` in `expected.json`, with the entry's files
+  at `/sut` ([ADR 0010](../docs/adr/0010-package-suts-as-oci-images.md)).
 
 - **Each entry's self-check** (`test_*.py`), which replays the recorded minimal cases to confirm that
   `expected.json` is right. It checks the corpus, not the framework.

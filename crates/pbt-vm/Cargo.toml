@@ -8,4 +8,5 @@ publish.workspace = true
 [dependencies]
 pbt-agent-proto = { path = "../pbt-agent-proto" }
 pbt-net = { path = "../pbt-net" }
+pbt-runner = { path = "../pbt-runner" }
 serde_json = "1"

@@ -6,8 +6,9 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -20,9 +21,17 @@ use pbt_agent_proto::{CONTROL_PORT, Change, FORWARD_PORT, FileEffect, Reply, Req
 const WORK_LOWER: &str = "/work-base";
 /// Where the work directory's changes are kept.
 const WORK_UPPER: &str = "/run/upper";
+/// The SUT's root filesystem, once prepared from image layers (ADR 0010).
+const ROOT: &str = "/sut-root";
+/// Where the root's changes are kept.
+const ROOT_UPPER: &str = "/run/root-upper";
+/// Where image layer `n` is mounted, read-only.
+const LAYERS: &str = "/layers";
 
 static FORWARD_TO: AtomicU16 = AtomicU16::new(0);
 static SUTS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+/// The number of image layers in the prepared root, or `None` before `PrepareRoot`.
+static ROOT_LAYERS: Mutex<Option<usize>> = Mutex::new(None);
 
 fn main() {
     if let Err(e) = setup() {
@@ -34,11 +43,11 @@ fn main() {
 }
 
 fn setup() -> io::Result<()> {
-    mount("proc", "/proc", "proc", "")?;
-    mount("sysfs", "/sys", "sysfs", "")?;
-    mount("devtmpfs", "/dev", "devtmpfs", "")?;
-    mount("tmpfs", "/run", "tmpfs", "")?;
-    mount("tmpfs", "/tmp", "tmpfs", "")?;
+    mount("proc", "/proc", "proc", 0, "")?;
+    mount("sysfs", "/sys", "sysfs", 0, "")?;
+    mount("devtmpfs", "/dev", "devtmpfs", 0, "")?;
+    mount("tmpfs", "/run", "tmpfs", 0, "")?;
+    mount("tmpfs", "/tmp", "tmpfs", 0, "")?;
     fs::create_dir_all(WORK_UPPER)?;
     fs::create_dir_all("/run/overlay-work")?;
     fs::create_dir_all(WORK_DIR)?;
@@ -46,11 +55,18 @@ fn setup() -> io::Result<()> {
         "overlay",
         WORK_DIR,
         "overlay",
+        0,
         &format!("lowerdir={WORK_LOWER},upperdir={WORK_UPPER},workdir=/run/overlay-work"),
     )
 }
 
-fn mount(source: &str, target: &str, fstype: &str, data: &str) -> io::Result<()> {
+fn mount(
+    source: &str,
+    target: &str,
+    fstype: &str,
+    flags: libc::c_ulong,
+    data: &str,
+) -> io::Result<()> {
     fs::create_dir_all(target)?;
     let c = |s: &str| CString::new(s).expect("no NUL in mount arguments");
     let (source, target, fstype, data) = (c(source), c(target), c(fstype), c(data));
@@ -60,7 +76,7 @@ fn mount(source: &str, target: &str, fstype: &str, data: &str) -> io::Result<()>
             source.as_ptr(),
             target.as_ptr(),
             fstype.as_ptr(),
-            0,
+            flags,
             data.as_ptr().cast(),
         )
     };
@@ -146,15 +162,21 @@ fn handle(request: Request) -> io::Result<Reply> {
             }
             Reply::Done
         }
-        Request::Run { argv } => {
-            let output = command(&argv)?.stderr(Stdio::inherit()).output()?;
+        Request::PrepareRoot { disks } => {
+            prepare_root(&disks)?;
+            Reply::Done
+        }
+        Request::Run { argv, cwd, env } => {
+            let output = command(&argv, cwd, &env)?
+                .stderr(Stdio::inherit())
+                .output()?;
             Reply::Ran {
                 status: output.status.code().unwrap_or(-1),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             }
         }
-        Request::Spawn { argv } => {
-            let mut child = command(&argv)?.stdout(Stdio::piped()).spawn()?;
+        Request::Spawn { argv, cwd, env } => {
+            let mut child = command(&argv, cwd, &env)?.stdout(Stdio::piped()).spawn()?;
             let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
             let first = lines.next().transpose()?.unwrap_or_default();
             thread::spawn(move || for _ in lines {});
@@ -166,8 +188,15 @@ fn handle(request: Request) -> io::Result<Reply> {
             Reply::Spawned { port }
         }
         Request::FileEffects => {
+            let (upper, lowers) = match *ROOT_LAYERS.lock().expect("root layers") {
+                Some(n) => (
+                    ROOT_UPPER,
+                    (0..n).map(|i| format!("{LAYERS}/{i}")).collect(),
+                ),
+                None => (WORK_UPPER, vec![WORK_LOWER.to_string()]),
+            };
             let mut effects = Vec::new();
-            collect_effects(Path::new(WORK_UPPER), "", &mut effects)?;
+            collect_effects(Path::new(upper), "", &lowers, &mut effects)?;
             effects.sort();
             Reply::FileEffects { effects }
         }
@@ -178,18 +207,86 @@ fn handle(request: Request) -> io::Result<Reply> {
     })
 }
 
-fn command(argv: &[String]) -> io::Result<Command> {
+/// Mounts each disk as a read-only EROFS layer, stacks them with a tmpfs upper layer at `ROOT`, and gives
+/// the root its own `/proc`, `/sys`, `/dev` and `/tmp`.
+fn prepare_root(disks: &[String]) -> io::Result<()> {
+    let mut layers = ROOT_LAYERS.lock().expect("root layers");
+    if layers.is_some() {
+        return Err(io::Error::other("the root is already prepared"));
+    }
+    for (i, disk) in disks.iter().enumerate() {
+        mount(disk, &format!("{LAYERS}/{i}"), "erofs", libc::MS_RDONLY, "")?;
+    }
+    // overlayfs lists lower layers top first.
+    let lower: Vec<String> = (0..disks.len())
+        .rev()
+        .map(|i| format!("{LAYERS}/{i}"))
+        .collect();
+    fs::create_dir_all(ROOT_UPPER)?;
+    fs::create_dir_all("/run/root-work")?;
+    mount(
+        "overlay",
+        ROOT,
+        "overlay",
+        0,
+        &format!(
+            "lowerdir={},upperdir={ROOT_UPPER},workdir=/run/root-work",
+            lower.join(":")
+        ),
+    )?;
+    mount("proc", &format!("{ROOT}/proc"), "proc", 0, "")?;
+    mount("sysfs", &format!("{ROOT}/sys"), "sysfs", 0, "")?;
+    mount(
+        "/dev",
+        &format!("{ROOT}/dev"),
+        "",
+        libc::MS_BIND | libc::MS_REC,
+        "",
+    )?;
+    mount("tmpfs", &format!("{ROOT}/tmp"), "tmpfs", 0, "")?;
+    *layers = Some(disks.len());
+    Ok(())
+}
+
+fn command(argv: &[String], cwd: Option<String>, env: &[String]) -> io::Result<Command> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
     let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(WORK_DIR).stdin(Stdio::null());
+    cmd.args(args).stdin(Stdio::null());
+    if !env.is_empty() {
+        cmd.env_clear();
+        for entry in env {
+            let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
+            cmd.env(name, value);
+        }
+    }
+    if ROOT_LAYERS.lock().expect("root layers").is_some() {
+        let dir = CString::new(cwd.unwrap_or_else(|| "/".into())).map_err(io::Error::other)?;
+        let root = CString::new(ROOT).expect("no NUL");
+        // SAFETY: chroot and chdir are async-signal-safe, and the strings outlive the closure.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::chroot(root.as_ptr()) != 0 || libc::chdir(dir.as_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    } else {
+        cmd.current_dir(cwd.unwrap_or_else(|| WORK_DIR.into()));
+    }
     Ok(cmd)
 }
 
-/// Walks the overlay's upper directory. A whiteout (a 0/0 character device) marks a deleted file; any other
-/// file is created or modified, depending on whether the lower directory has it.
-fn collect_effects(dir: &Path, prefix: &str, out: &mut Vec<FileEffect>) -> io::Result<()> {
+/// Walks an overlay's upper directory. A whiteout (a 0/0 character device) marks a deleted file; any other
+/// file is created or modified, depending on whether a lower layer has it.
+fn collect_effects(
+    dir: &Path,
+    prefix: &str,
+    lowers: &[String],
+    out: &mut Vec<FileEffect>,
+) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -202,9 +299,9 @@ fn collect_effects(dir: &Path, prefix: &str, out: &mut Vec<FileEffect>) -> io::R
         let change = if meta.file_type().is_char_device() && meta.rdev() == 0 {
             Change::Deleted
         } else if meta.is_dir() {
-            collect_effects(&entry.path(), &path, out)?;
+            collect_effects(&entry.path(), &path, lowers, out)?;
             continue;
-        } else if Path::new(WORK_LOWER).join(&path).exists() {
+        } else if lowers.iter().any(|l| Path::new(l).join(&path).exists()) {
             Change::Modified
         } else {
             Change::Created
@@ -230,5 +327,8 @@ fn forward(conn: OwnedFd) {
         let _ = tcp_w.shutdown(std::net::Shutdown::Write);
     });
     let _ = io::copy(&mut tcp_r, &mut vsock_w);
+    // Pass the SUT's close on at once: an HTTP client waits for it before closing its own side.
+    // SAFETY: shutting down the write side of a socket we own.
+    unsafe { libc::shutdown(vsock_w.as_raw_fd(), libc::SHUT_WR) };
     let _ = up.join();
 }

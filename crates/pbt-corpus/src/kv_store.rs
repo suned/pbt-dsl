@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use pbt_http::Client;
-use pbt_runner::Process;
+use pbt_runner::{Process, Sut};
 use pbt_runtime::generate::{pick, string};
 use pbt_runtime::stateful::StateMachine;
 use pbt_runtime::{Choices, Kind, Violation};
@@ -65,26 +64,17 @@ pub struct Model {
     known: Vec<String>,
 }
 
-pub struct Sut {
-    _process: Process,
-    client: Client,
-}
-
 pub type Response = Result<pbt_http::Response, String>;
 
 pub struct KvStore;
 
 impl KvStore {
-    /// A factory that starts a fresh SUT for every test case.
-    pub fn new_sut(argv: Vec<String>, dir: PathBuf) -> impl FnMut() -> Sut {
+    /// A factory that starts a fresh SUT as a plain process for every test case.
+    pub fn process_sut(argv: Vec<String>, dir: PathBuf) -> impl FnMut() -> Box<dyn Sut> {
         move || {
             let process = Process::start(&argv, &dir, Duration::from_secs(10))
                 .unwrap_or_else(|e| panic!("start {argv:?}: {e}"));
-            let client = Client::new(process.addr(), Duration::from_secs(5));
-            Sut {
-                _process: process,
-                client,
-            }
+            Box::new(process)
         }
     }
 }
@@ -100,7 +90,7 @@ fn key(model: &Model, c: &mut Choices) -> String {
 impl StateMachine for KvStore {
     type Model = Model;
     type Command = Command;
-    type Sut = Sut;
+    type Sut = Box<dyn Sut>;
     type Response = Response;
 
     fn init_model(&self) -> Model {
@@ -119,16 +109,15 @@ impl StateMachine for KvStore {
         }
     }
 
-    fn run(&self, sut: &mut Sut, command: &Command) -> Response {
+    fn run(&self, sut: &mut Box<dyn Sut>, command: &Command) -> Response {
         let (method, path, body) = match command {
             Command::Put { key, value } => ("PUT", format!("/kv/{key}"), Some(value.as_str())),
             Command::Get { key } => ("GET", format!("/kv/{key}"), None),
             Command::Delete { key } => ("DELETE", format!("/kv/{key}"), None),
             Command::Size => ("GET", "/size".to_string(), None),
         };
-        sut.client
-            .request(method, &path, body)
-            .map_err(|e| e.to_string())
+        let mut stream = sut.connect().map_err(|e| e.to_string())?;
+        pbt_http::request(&mut stream, method, &path, body).map_err(|e| e.to_string())
     }
 
     fn check(

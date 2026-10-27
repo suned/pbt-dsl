@@ -4,9 +4,10 @@
 //!
 //! ```text
 //! pbt-vmm --kernel PATH --initrd PATH --cmdline TEXT --cpus N --memory-mib N
-//!         --machine-id PATH --console PATH --net PATH --vsock PATH
+//!         --machine-id PATH --console PATH --net PATH --vsock PATH [--disk PATH]...
 //! ```
 //!
+//! - `--disk`: a disk image attached read-only as a virtio block device, in order (`/dev/vda`, `/dev/vdb`, …).
 //! - `--machine-id`: the VM's identity. Created when missing. A saved state can only be restored by a VM
 //!   with the same identity.
 //! - `--console`: a file that receives the guest's console output.
@@ -35,13 +36,14 @@ use objc2::AllocAnyThread;
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSData, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::{
-    VZEntropyDeviceConfiguration, VZFileHandleNetworkDeviceAttachment,
-    VZFileHandleSerialPortAttachment, VZGenericMachineIdentifier, VZGenericPlatformConfiguration,
-    VZLinuxBootLoader, VZMACAddress, VZNetworkDeviceConfiguration, VZSerialPortConfiguration,
-    VZSocketDeviceConfiguration, VZVirtioConsoleDeviceSerialPortConfiguration,
-    VZVirtioEntropyDeviceConfiguration, VZVirtioNetworkDeviceConfiguration,
-    VZVirtioSocketConnection, VZVirtioSocketDevice, VZVirtioSocketDeviceConfiguration,
-    VZVirtualMachine, VZVirtualMachineConfiguration,
+    VZDiskImageStorageDeviceAttachment, VZEntropyDeviceConfiguration,
+    VZFileHandleNetworkDeviceAttachment, VZFileHandleSerialPortAttachment,
+    VZGenericMachineIdentifier, VZGenericPlatformConfiguration, VZLinuxBootLoader, VZMACAddress,
+    VZNetworkDeviceConfiguration, VZSerialPortConfiguration, VZSocketDeviceConfiguration,
+    VZStorageDeviceConfiguration, VZVirtioBlockDeviceConfiguration,
+    VZVirtioConsoleDeviceSerialPortConfiguration, VZVirtioEntropyDeviceConfiguration,
+    VZVirtioNetworkDeviceConfiguration, VZVirtioSocketConnection, VZVirtioSocketDevice,
+    VZVirtioSocketDeviceConfiguration, VZVirtualMachine, VZVirtualMachineConfiguration,
 };
 
 /// The guest's MAC address.
@@ -57,6 +59,7 @@ struct Args {
     console: PathBuf,
     net: PathBuf,
     vsock: PathBuf,
+    disks: Vec<PathBuf>,
 }
 
 fn number<T: std::str::FromStr>(value: String, name: &str) -> Result<T, String> {
@@ -67,13 +70,18 @@ fn number<T: std::str::FromStr>(value: String, name: &str) -> Result<T, String> 
 
 fn parse_args() -> Result<Args, String> {
     let mut map = std::collections::HashMap::new();
+    let mut disks = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let name = flag
             .strip_prefix("--")
             .ok_or_else(|| format!("unexpected argument {flag}"))?;
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
-        map.insert(name.to_string(), value);
+        if name == "disk" {
+            disks.push(PathBuf::from(value));
+        } else {
+            map.insert(name.to_string(), value);
+        }
     }
     let mut get = |name: &str| map.remove(name).ok_or_else(|| format!("missing --{name}"));
     Ok(Args {
@@ -86,6 +94,7 @@ fn parse_args() -> Result<Args, String> {
         console: get("console")?.into(),
         net: get("net")?.into(),
         vsock: get("vsock")?.into(),
+        disks,
     })
 }
 
@@ -255,6 +264,24 @@ fn configure(args: &Args) -> Result<Retained<VZVirtualMachineConfiguration>, Str
         let vsock = VZVirtioSocketDeviceConfiguration::new();
         let vsock: &VZSocketDeviceConfiguration = &vsock;
         config.setSocketDevices(&NSArray::from_slice(&[vsock]));
+        let mut disks = Vec::new();
+        for path in &args.disks {
+            let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
+                VZDiskImageStorageDeviceAttachment::alloc(),
+                &file_url(&path.to_string_lossy()),
+                true,
+            )
+            .map_err(|e| format!("disk {}: {}", path.display(), describe(&e)))?;
+            disks.push(VZVirtioBlockDeviceConfiguration::initWithAttachment(
+                VZVirtioBlockDeviceConfiguration::alloc(),
+                &attachment,
+            ));
+        }
+        let disks: Vec<&VZStorageDeviceConfiguration> = disks
+            .iter()
+            .map(|d| -> &VZStorageDeviceConfiguration { d })
+            .collect();
+        config.setStorageDevices(&NSArray::from_slice(&disks));
         let entropy = VZVirtioEntropyDeviceConfiguration::new();
         let entropy: &VZEntropyDeviceConfiguration = &entropy;
         config.setEntropyDevices(&NSArray::from_slice(&[entropy]));

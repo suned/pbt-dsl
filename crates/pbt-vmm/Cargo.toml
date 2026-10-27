@@ -23,4 +23,6 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
     "VZFileHandleNetworkDeviceAttachment", "VZSocketDeviceConfiguration",
     "VZVirtioSocketDeviceConfiguration", "VZSocketDevice", "VZVirtioSocketDevice",
     "VZVirtioSocketConnection", "VZEntropyDeviceConfiguration", "VZVirtioEntropyDeviceConfiguration",
+    "VZStorageDeviceConfiguration", "VZVirtioBlockDeviceConfiguration", "VZStorageDeviceAttachment",
+    "VZDiskImageStorageDeviceAttachment",
 ] }

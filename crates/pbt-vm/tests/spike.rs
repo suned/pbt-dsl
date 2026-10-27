@@ -29,6 +29,7 @@ fn config(name: &str) -> VmConfig {
         cpus: 2,
         memory_mib: 512,
         machine_id: ids.join(format!("{name}.machine-id")),
+        disks: vec![],
     }
 }
 
@@ -187,6 +188,8 @@ fn boot_and_restore_times() {
             .agent()
             .request(&Request::Spawn {
                 argv: vec!["/bin/probe-go".into(), "serve".into(), "8080".into()],
+                cwd: None,
+                env: vec![],
             })
             .unwrap();
         assert_eq!(spawned, Reply::Spawned { port: 8080 });
@@ -203,6 +206,8 @@ fn boot_and_restore_times() {
     vm.agent()
         .request(&Request::Spawn {
             argv: vec!["/bin/probe-go".into(), "serve".into(), "8080".into()],
+            cwd: None,
+            env: vec![],
         })
         .unwrap();
     vm.agent()

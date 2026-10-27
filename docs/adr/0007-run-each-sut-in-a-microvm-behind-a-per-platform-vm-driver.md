@@ -116,6 +116,12 @@ Findings that the design has to take into account:
 - **Restore is only a little faster than a cold boot** for this small guest, because the guest boots in
   about 160 ms. The gap will grow with SUTs that start slowly, such as an interpreter or the JVM, because
   restore skips the SUT's own startup.
+- **The guest's close of a vsock connection is sometimes lost.** In about 1 in 1,000 connections made
+  right after a restore, under parallel load, the host received the whole response but never the end of
+  the stream. Tracing showed the guest agent had shut its side down. The HTTP adapter now ends a response
+  at its `Content-Length` instead of waiting for the close, which removed the failures (0 in 6,000
+  restores). A protocol whose messages end only when the connection closes would still hit this. The
+  runtime's confirmation step reported the original failure as nondeterministic, not as a violation.
 - **A VM costs more per test case than a plain process.** The kv-store corpus entry, at about 1,300 test
   cases per run, would spend about three minutes in resets, against about 20 seconds with plain processes.
   The plain-process runner stays useful for corpus entries that need no isolation.

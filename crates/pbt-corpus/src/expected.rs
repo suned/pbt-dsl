@@ -9,6 +9,10 @@ use serde::Deserialize;
 pub struct Manifest {
     pub service: String,
     pub start: Vec<String>,
+    /// The OCI image the service runs in inside a VM, pinned by digest (ADR 0010). The entry's own files
+    /// are added to it at `/sut`.
+    #[serde(default)]
+    pub image: Option<String>,
     pub variants: BTreeMap<String, Variant>,
 }
 

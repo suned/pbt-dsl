@@ -5,16 +5,24 @@
     "rustup@latest",
     "zig@latest",
     "go@latest",
-    "zstd@latest"
+    "zstd@latest",
+    "crane@latest",
+    "erofs-utils@latest"
   ],
   "shell": {
     "scripts": {
-      "test": [
+      "test-pbt": [
         "cargo test --workspace",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
       "test-corpus": [
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
+      ],
+      "test-vm": [
+        "guest/build.sh",
+        "cargo build -p pbt-vmm",
+        "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
+        "cargo test -p pbt-corpus --test kv_store_vm -- --ignored --nocapture --test-threads=3"
       ],
       "lint": [
         "cargo fmt --check",

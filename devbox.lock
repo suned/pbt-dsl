@@ -1,6 +1,124 @@
 {
   "lockfile_version": "1",
   "packages": {
+    "crane@latest": {
+      "last_modified": "2026-10-02T22:55:44Z",
+      "resolved": "github:NixOS/nixpkgs/55ba7f49ef2962b42cbd126522b7df5f95037679#crane",
+      "source": "devbox-search",
+      "version": "0.22.1",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "crane",
+              "path": "/nix/store/sw3216pwrh0dzgmf2glm55n38lynla2z-go-containerregistry-0.22.1-crane",
+              "default": true
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/4c1knyh5anmbfn9clfrk97r29n1jgrgb-go-containerregistry-0.22.1",
+              "default": true
+            },
+            {
+              "name": "gcrane",
+              "path": "/nix/store/89j8k9rcldw4k81jv0l9j6nv94gpx9dy-go-containerregistry-0.22.1-gcrane"
+            }
+          ],
+          "store_path": "/nix/store/sw3216pwrh0dzgmf2glm55n38lynla2z-go-containerregistry-0.22.1-crane"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "crane",
+              "path": "/nix/store/hsxgpcanq26rz3sdp1qmrq95h7k7c6bp-go-containerregistry-0.22.1-crane",
+              "default": true
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/a6if3cnb023hns8rnmiy2jx5j2pbacns-go-containerregistry-0.22.1",
+              "default": true
+            },
+            {
+              "name": "gcrane",
+              "path": "/nix/store/0yw5hfhi7c34spxwhyw9jhcmdz27nv5q-go-containerregistry-0.22.1-gcrane"
+            }
+          ],
+          "store_path": "/nix/store/hsxgpcanq26rz3sdp1qmrq95h7k7c6bp-go-containerregistry-0.22.1-crane"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "crane",
+              "path": "/nix/store/qycx1x2nhnpiyhj4w56r3sidmqk3834j-go-containerregistry-0.22.1-crane",
+              "default": true
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/qm0xjhrggnycrcr0wfazmz1p5p2gp67l-go-containerregistry-0.22.1",
+              "default": true
+            },
+            {
+              "name": "gcrane",
+              "path": "/nix/store/h5989dw92ibvyv5rjmhr6amb5s17yf0x-go-containerregistry-0.22.1-gcrane"
+            }
+          ],
+          "store_path": "/nix/store/qycx1x2nhnpiyhj4w56r3sidmqk3834j-go-containerregistry-0.22.1-crane"
+        }
+      }
+    },
+    "erofs-utils@latest": {
+      "last_modified": "2026-10-02T22:55:44Z",
+      "resolved": "github:NixOS/nixpkgs/55ba7f49ef2962b42cbd126522b7df5f95037679#erofs-utils",
+      "source": "devbox-search",
+      "version": "1.9.4",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/pa5ap53d2i4752qjmfv9ydy3h1xfc584-erofs-utils-1.9.4",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/igpc4kdwvcp56qcj7scqacd72ka4b7g7-erofs-utils-1.9.4-man",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/pa5ap53d2i4752qjmfv9ydy3h1xfc584-erofs-utils-1.9.4"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/gc582zqhnw3c7x3hmbchcggz1h53zy87-erofs-utils-1.9.4",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/lg3b4d3ldq2rysa7dp72cyzsfbjn8sa9-erofs-utils-1.9.4-man",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/gc582zqhnw3c7x3hmbchcggz1h53zy87-erofs-utils-1.9.4"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/3bjxxyakd21wg3pllc3xkbbz624hqn9x-erofs-utils-1.9.4",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/c4mhb9x2fx4xw1iyhdm16797s0jn06jp-erofs-utils-1.9.4-man",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/3bjxxyakd21wg3pllc3xkbbz624hqn9x-erofs-utils-1.9.4"
+        }
+      }
+    },
     "github:NixOS/nixpkgs/nixpkgs-unstable": {
       "last_modified": "2026-10-24T11:44:37Z",
       "resolved": "github:NixOS/nixpkgs/d3b13ad75cc492690728f9307e443dec9ef9a20e?lastModified=1792842277&narHash=sha256-pGPnZGi8y9d76xNeracniXO3dsYVROEmMkMc8jD0Ihc%3D"

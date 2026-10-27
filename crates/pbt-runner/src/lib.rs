@@ -1,15 +1,30 @@
-//! Runs a SUT as a plain child process, without isolation.
+//! SUT runners. The `Sut` trait is what protocol adapters see of a running SUT: a way to open a byte
+//! stream to it. `Process` runs a SUT as a plain child process, without isolation; `pbt-vm` runs one in
+//! a microVM (ADR 0007).
 //!
-//! This is a stand-in for the virtualization layer (ADR 0007 is still proposed). The SUT must print
-//! `listening on <port>` as its first line on stdout (ADR 0006). Dropping a `Process` kills it.
+//! A process SUT must print `listening on <port>` as its first line on stdout (ADR 0006). Dropping a
+//! `Process` kills it.
 
-use std::io::{self, BufRead, BufReader};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+
+/// A byte stream to a SUT.
+pub trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+
+/// How long a stream to a SUT may wait for the SUT before failing.
+pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A running SUT.
+pub trait Sut {
+    /// Opens a new byte stream to the SUT's port.
+    fn connect(&self) -> io::Result<Box<dyn Stream>>;
+}
 
 #[derive(Debug)]
 pub struct Process {
@@ -66,6 +81,15 @@ impl Process {
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+}
+
+impl Sut for Process {
+    fn connect(&self) -> io::Result<Box<dyn Stream>> {
+        let stream = TcpStream::connect_timeout(&self.addr, IO_TIMEOUT)?;
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        Ok(Box::new(stream))
     }
 }
 

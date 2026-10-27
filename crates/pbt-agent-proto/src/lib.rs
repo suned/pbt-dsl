@@ -22,15 +22,33 @@ pub enum Request {
     SetClock {
         unix_ns: i64,
     },
-    /// Runs a program in the work directory to completion.
+    /// Builds the SUT's root filesystem from read-only image layers on `disks` (such as `/dev/vda`),
+    /// bottom layer first (ADR 0010). From then on, programs run `chroot`ed into it.
+    PrepareRoot {
+        disks: Vec<String>,
+    },
+    /// Runs a program to completion.
+    ///
+    /// Without a prepared root, a program runs in `WORK_DIR` with the agent's environment. With one, it runs
+    /// in `cwd` (default `/`) inside the root. A non-empty `env` (`NAME=value` entries) replaces the
+    /// environment.
     Run {
         argv: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: Vec<String>,
     },
-    /// Starts a SUT in the work directory and waits for it to print `listening on <port>`.
+    /// Starts a SUT like `Run`, and waits for it to print `listening on <port>`.
     Spawn {
         argv: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: Vec<String>,
     },
-    /// Lists the changes made under the work directory since boot.
+    /// Lists the changes made since boot: under the prepared root if there is one, otherwise under the work
+    /// directory.
     FileEffects,
     /// Forwards connections on `FORWARD_PORT` to `port` on the guest's loopback interface.
     Forward {
@@ -51,7 +69,7 @@ pub enum Reply {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FileEffect {
-    /// The path relative to the work directory.
+    /// The path relative to the prepared root or the work directory.
     pub path: String,
     pub change: Change,
 }

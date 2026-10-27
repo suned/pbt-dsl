@@ -24,6 +24,16 @@ pub struct VmConfig {
     pub memory_mib: u64,
     /// The machine identity file. A saved state restores only into a VM with the same identity.
     pub machine_id: PathBuf,
+    /// Read-only disk images, attached as `/dev/vda`, `/dev/vdb`, …: the SUT's image layers (ADR 0010).
+    pub disks: Vec<PathBuf>,
+}
+
+/// How to start a SUT inside a VM.
+#[derive(Debug, Clone)]
+pub struct Start {
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: Vec<String>,
 }
 
 /// The kernel command line: the console, and the guest's static address on the VM network.
@@ -47,6 +57,38 @@ impl Vm {
         vm.control("start")?;
         vm.wait_for_agent(Duration::from_secs(10))?;
         Ok(vm)
+    }
+
+    /// Boots a VM, prepares the root from the image layers on its disks (if any), starts the SUT, forwards
+    /// its port, and saves the VM to `state`. Restoring `state` then gives a VM whose SUT is ready.
+    pub fn snapshot(config: &VmConfig, start: &Start, state: &Path) -> io::Result<()> {
+        let mut vm = Vm::boot(config, Vec::new())?;
+        if !config.disks.is_empty() {
+            let disks = (0..config.disks.len())
+                .map(|i| format!("/dev/vd{}", (b'a' + i as u8) as char))
+                .collect();
+            expect_done(vm.agent().request(&Request::PrepareRoot { disks })?)?;
+        }
+        let port = match vm.agent().request(&Request::Spawn {
+            argv: start.argv.clone(),
+            cwd: start.cwd.clone(),
+            env: start.env.clone(),
+        })? {
+            Reply::Spawned { port } => port,
+            other => {
+                return Err(io::Error::other(format!(
+                    "start {:?}: {other:?}",
+                    start.argv
+                )));
+            }
+        };
+        expect_done(vm.agent().request(&Request::Forward { port })?)?;
+        // Close the agent connection first, so that no host connection is open in the saved state: a
+        // restored guest would otherwise start with a vsock connection whose host side no longer exists.
+        vm.agent = None;
+        std::thread::sleep(Duration::from_millis(50));
+        vm.pause()?;
+        vm.save(state)
     }
 
     /// Starts a VM from a saved state, resumes it, and waits until its agent answers.
@@ -85,6 +127,12 @@ impl Vm {
             .arg(dir.join("console.log"))
             .arg("--net")
             .arg(dir.join("net"))
+            .args(
+                config
+                    .disks
+                    .iter()
+                    .flat_map(|d| [std::ffi::OsStr::new("--disk"), d.as_os_str()]),
+            )
             .arg("--vsock")
             .arg(dir.join("vsock"))
             .stdin(Stdio::piped())
@@ -131,7 +179,7 @@ impl Vm {
     fn wait_for_agent(&mut self, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Ok(mut agent) = self.connect(CONTROL_PORT).map(Agent::new)
+            if let Ok(mut agent) = self.connect_vsock(CONTROL_PORT).map(Agent::new)
                 && agent
                     .request(&Request::Ping)
                     .is_ok_and(|r| r == Reply::Pong)
@@ -150,7 +198,7 @@ impl Vm {
     }
 
     /// Opens a stream to a vsock port in the guest.
-    pub fn connect(&self, port: u32) -> io::Result<UnixStream> {
+    pub fn connect_vsock(&self, port: u32) -> io::Result<UnixStream> {
         let stream = UnixStream::connect(self.dir.join("vsock"))?;
         let mut writer = stream.try_clone()?;
         writeln!(writer, "connect {port}")?;
@@ -168,7 +216,7 @@ impl Vm {
 
     /// Opens a stream to the SUT's port, through the agent's forwarder.
     pub fn connect_sut(&self) -> io::Result<UnixStream> {
-        self.connect(FORWARD_PORT)
+        self.connect_vsock(FORWARD_PORT)
     }
 
     pub fn agent(&mut self) -> &mut Agent {
@@ -196,6 +244,15 @@ impl Vm {
     /// The guest's console output so far.
     pub fn console(&self) -> String {
         std::fs::read_to_string(self.dir.join("console.log")).unwrap_or_default()
+    }
+}
+
+impl pbt_runner::Sut for Vm {
+    fn connect(&self) -> io::Result<Box<dyn pbt_runner::Stream>> {
+        let stream = self.connect_sut()?;
+        stream.set_read_timeout(Some(pbt_runner::IO_TIMEOUT))?;
+        stream.set_write_timeout(Some(pbt_runner::IO_TIMEOUT))?;
+        Ok(Box::new(stream))
     }
 }
 
@@ -240,9 +297,18 @@ impl Agent {
     pub fn run(&mut self, argv: &[&str]) -> io::Result<String> {
         match self.request(&Request::Run {
             argv: argv.iter().map(|s| s.to_string()).collect(),
+            cwd: None,
+            env: Vec::new(),
         })? {
             Reply::Ran { status: 0, stdout } => Ok(stdout),
             other => Err(io::Error::other(format!("{argv:?}: {other:?}"))),
         }
+    }
+}
+
+fn expect_done(reply: Reply) -> io::Result<()> {
+    match reply {
+        Reply::Done => Ok(()),
+        other => Err(io::Error::other(format!("{other:?}"))),
     }
 }

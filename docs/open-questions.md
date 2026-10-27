@@ -23,7 +23,8 @@ starting points, not recommendations.
 - **Host platforms.** Linux-only isolation with a VM on macOS, or native support on several platforms. ADR 0007
   proposes native support: Firecracker on Linux, Virtualization.framework on macOS.
 - **Stateful dependencies.** How to run databases and similar services the SUT needs. Are they part of the
-  SUT's sandbox, mocked, or both?
+  SUT's sandbox, mocked, or both? [ADR 0010](adr/0010-package-suts-as-oci-images.md) packages the SUT itself
+  as an OCI image; how its dependencies are packaged is still open.
 - **Resource measurement precision.** What "memory" means (RSS, peak, cgroup accounting), and how to keep
   measurement noise from causing flaky resource-bound failures.
 
