@@ -48,7 +48,7 @@ def delete(key: str) -> tuple[int, str]:
         return 404, ""
     if VARIANT != "delete-noop":
         del store[key]
-        size -= 1
+    size -= 1
     return 204, ""
 
 

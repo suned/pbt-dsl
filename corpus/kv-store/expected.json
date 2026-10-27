@@ -20,7 +20,7 @@
       }
     },
     "delete-noop": {
-      "description": "DELETE answers 204 but leaves the key in the store.",
+      "description": "DELETE answers 204 and decrements the size, but leaves the key in the store.",
       "violation": "response",
       "minimal_case": [
         { "op": "put", "key": "a", "value": "" },

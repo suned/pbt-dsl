@@ -1,0 +1,90 @@
+//! Stateful testing: generate commands from a model, run them against the SUT, and check each response.
+
+use std::cell::RefCell;
+
+use crate::choices::Choices;
+use crate::generate::more;
+use crate::search::{self, Config, Outcome, RunResult, Violation};
+
+pub trait StateMachine {
+    type Model;
+    type Command: Clone;
+    type Sut;
+    type Response;
+
+    fn init_model(&self) -> Self::Model;
+
+    fn gen_command(&self, model: &Self::Model, c: &mut Choices) -> Self::Command;
+
+    fn run(&self, sut: &mut Self::Sut, command: &Self::Command) -> Self::Response;
+
+    /// Checks a response against the model, and advances the model past the command.
+    fn check(
+        &self,
+        model: &mut Self::Model,
+        command: &Self::Command,
+        response: &Self::Response,
+    ) -> Result<(), Violation>;
+}
+
+/// The result of a stateful run, with the commands of the shrunk case when it failed.
+#[derive(Debug)]
+pub struct Report<C> {
+    pub result: RunResult,
+    pub steps: Vec<C>,
+}
+
+/// Runs command sequences of up to `max_steps` commands, each against a fresh SUT from `new_sut`.
+pub fn check<M: StateMachine>(
+    machine: &M,
+    new_sut: impl FnMut() -> M::Sut,
+    config: &Config,
+    max_steps: usize,
+) -> Report<M::Command> {
+    let new_sut = RefCell::new(new_sut);
+    let last_steps = RefCell::new(Vec::new());
+    let mut test = |c: &mut Choices| {
+        let mut steps = last_steps.borrow_mut();
+        steps.clear();
+        run_case(
+            machine,
+            &mut *new_sut.borrow_mut(),
+            max_steps,
+            c,
+            &mut steps,
+        )
+    };
+    let result = search::run(config, &mut test);
+    let steps = match &result {
+        RunResult::Passed { .. } => Vec::new(),
+        RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => {
+            search::replay(&mut test, &f.choices);
+            last_steps.borrow().clone()
+        }
+    };
+    Report { result, steps }
+}
+
+fn run_case<M: StateMachine>(
+    machine: &M,
+    new_sut: &mut impl FnMut() -> M::Sut,
+    max_steps: usize,
+    c: &mut Choices,
+    steps: &mut Vec<M::Command>,
+) -> Outcome {
+    let mut model = machine.init_model();
+    let mut sut = new_sut();
+    for _ in 0..max_steps {
+        // The "one more command?" choice is inside the command's span, so deleting the span deletes the
+        // whole command.
+        let Some(command) = c.span(|c| more(c, 9).then(|| machine.gen_command(&model, c))) else {
+            break;
+        };
+        let response = machine.run(&mut sut, &command);
+        steps.push(command.clone());
+        if let Err(v) = machine.check(&mut model, &command, &response) {
+            return Outcome::Fail(v);
+        }
+    }
+    Outcome::Pass
+}

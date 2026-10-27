@@ -8,10 +8,20 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 |---|---|---|
 | [`kv-store`](kv-store/SPEC.md) | stateful model, commands, invariant | Python (stdlib) |
 
-Check that every entry's variants behave as its `expected.json` says:
+Two kinds of test use the corpus:
 
-```sh
-devbox run test-corpus
-```
+- **The framework's acceptance tests**, in `crates/pbt-corpus/tests/`. For each entry they generate and
+  shrink test cases against every variant, and check that the correct version raises no violation and
+  that every bug is caught with the expected kind, shrunk to no larger than its known minimal case. The
+  entry's specification is written in Rust (`crates/pbt-corpus/src/`) until the DSL exists.
 
-This checks the corpus, not the framework.
+  ```sh
+  devbox run -- cargo test -p pbt-corpus -- --nocapture   # prints detection and shrinking metrics
+  ```
+
+- **Each entry's self-check** (`test_*.py`), which replays the recorded minimal cases to confirm that
+  `expected.json` is right. It checks the corpus, not the framework.
+
+  ```sh
+  devbox run test-corpus
+  ```

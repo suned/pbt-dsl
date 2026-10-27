@@ -8,8 +8,8 @@ the resources it may use and the side effects it may have. The framework runs th
 virtualized environment, sends it generated requests over its network interface, checks every response and
 observed effect against the specification, and shrinks any failure to a minimal reproducing case.
 
-> **Status:** pre-implementation. The repository holds the project's vision, its recorded decisions and the
-> first reference service for verifying the framework. Read [`AGENTS.md`](AGENTS.md) before contributing,
+> **Status:** early implementation. A first vertical slice (PBT runtime, HTTP client and plain-process
+> runner) catches every planted bug in the first reference service. Read [`AGENTS.md`](AGENTS.md) before contributing,
 > and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
@@ -119,6 +119,12 @@ Translate between abstract operations and the SUT's wire protocol. HTTP and Grap
 README.md            this file: what the project is and how it is built
 AGENTS.md            working agreement for coding agents (CLAUDE.md points here)
 devbox.json          development dependencies and project scripts (devbox.lock pins them)
+Cargo.toml           Rust workspace
+crates/
+  pbt-runtime/       generation, stateful command sequences, choice-sequence shrinking (ADR 0008)
+  pbt-http/          minimal HTTP/1.1 client, the first protocol adapter
+  pbt-runner/        runs the SUT as a plain process, a stand-in for the virtualization layer
+  pbt-corpus/        stand-in specifications for corpus entries, and the corpus acceptance tests
 corpus/              reference services with planted bugs, the framework's acceptance suite
   README.md          the list of entries and how to check them
   kv-store/          in-memory key-value store over HTTP (Python)
@@ -131,8 +137,10 @@ scripts/
   new-adr.sh         creates the next numbered ADR from the template
 ```
 
-Framework source code does not exist yet. The implementation language is Rust
-([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
+The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)). There is no
+DSL and no virtualization yet: corpus specifications are written in Rust against the runtime's internal API
+([ADR 0004](docs/adr/0004-verify-framework-with-planted-bug-corpus.md)), and the SUT runs as an ordinary
+process.
 
 ## Development environment
 
@@ -142,7 +150,9 @@ run commands through devbox:
 
 ```sh
 devbox shell              # a shell with every project tool on PATH
+devbox run test           # all Rust tests, including the corpus acceptance tests, then test-corpus
 devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
+devbox run lint           # rustfmt and clippy
 ```
 
 ## Decisions and design records

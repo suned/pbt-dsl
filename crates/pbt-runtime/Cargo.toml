@@ -1,0 +1,9 @@
+[package]
+name = "pbt-runtime"
+description = "Generation, stateful command sequences and choice-sequence shrinking (ADR 0008)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+proptest = "1"

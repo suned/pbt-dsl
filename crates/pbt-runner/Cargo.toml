@@ -1,0 +1,6 @@
+[package]
+name = "pbt-runner"
+description = "Runs a SUT as a plain process, without isolation"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

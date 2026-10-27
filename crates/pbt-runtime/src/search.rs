@@ -1,0 +1,255 @@
+//! Running test cases, shrinking failures and confirming them (ADR 0008).
+
+use std::collections::HashMap;
+
+use crate::choices::{Choices, Record};
+use crate::rng::case_seed;
+
+/// The kinds of violation a run can report (ADR 0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Response,
+    Invariant,
+    SideEffect,
+    ResourceBound,
+    Timeout,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Response => "response",
+            Kind::Invariant => "invariant",
+            Kind::SideEffect => "side_effect",
+            Kind::ResourceBound => "resource_bound",
+            Kind::Timeout => "timeout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    pub kind: Kind,
+    /// A stable name for the check that failed. Shrinking keeps a candidate only if the same check fails.
+    pub check: String,
+    pub expected: String,
+    pub observed: String,
+}
+
+impl Violation {
+    fn same_failure(&self, other: &Violation) -> bool {
+        self.kind == other.kind && self.check == other.check
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Pass,
+    Fail(Violation),
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub seed: u64,
+    pub max_cases: usize,
+    /// The most test cases that shrinking may run. Cached candidates do not count.
+    pub max_shrinks: usize,
+    /// How many times the shrunk case is replayed before it is reported.
+    pub confirmations: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            seed: 0,
+            max_cases: 100,
+            max_shrinks: 1000,
+            confirmations: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// The shrunk choice sequence. Replaying it reproduces the failure.
+    pub choices: Vec<u64>,
+    pub violation: Violation,
+    /// The number of test cases run up to and including the first failing one.
+    pub cases_to_detect: usize,
+    /// The number of test cases shrinking ran.
+    pub shrink_attempts: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunResult {
+    Passed {
+        cases: usize,
+    },
+    Failed(Failure),
+    /// The shrunk case failed only `reproduced` times out of the confirmation replays.
+    Nondeterministic {
+        failure: Failure,
+        reproduced: usize,
+    },
+}
+
+/// Runs random test cases until one fails or the budget is spent, then shrinks and confirms the failure.
+pub fn run(config: &Config, test: impl FnMut(&mut Choices) -> Outcome) -> RunResult {
+    let mut exec = Executor::new(test);
+    for case in 0..config.max_cases {
+        let mut choices = Choices::random(case_seed(config.seed, case as u64));
+        let Outcome::Fail(violation) = (exec.test)(&mut choices) else {
+            continue;
+        };
+        let (record, violation) = shrink(
+            &mut exec,
+            choices.into_record(),
+            violation,
+            config.max_shrinks,
+        );
+        let failure = Failure {
+            choices: record.drawn,
+            violation,
+            cases_to_detect: case + 1,
+            shrink_attempts: exec.runs,
+        };
+        let reproduced = (0..config.confirmations)
+            .filter(|_| match replay(&mut exec.test, &failure.choices).0 {
+                Outcome::Fail(v) => v.same_failure(&failure.violation),
+                Outcome::Pass => false,
+            })
+            .count();
+        return if reproduced == config.confirmations {
+            RunResult::Failed(failure)
+        } else {
+            RunResult::Nondeterministic {
+                failure,
+                reproduced,
+            }
+        };
+    }
+    RunResult::Passed {
+        cases: config.max_cases,
+    }
+}
+
+/// Runs a test case from a recorded choice sequence.
+pub fn replay(
+    test: &mut impl FnMut(&mut Choices) -> Outcome,
+    choices: &[u64],
+) -> (Outcome, Record) {
+    let mut c = Choices::replay(choices);
+    let outcome = test(&mut c);
+    (outcome, c.into_record())
+}
+
+struct Executor<F> {
+    test: F,
+    cache: HashMap<Vec<u64>, (Outcome, Record)>,
+    runs: usize,
+}
+
+impl<F: FnMut(&mut Choices) -> Outcome> Executor<F> {
+    fn new(test: F) -> Self {
+        Executor {
+            test,
+            cache: HashMap::new(),
+            runs: 0,
+        }
+    }
+
+    fn run(&mut self, choices: &[u64]) -> (Outcome, Record) {
+        if let Some(hit) = self.cache.get(choices) {
+            return hit.clone();
+        }
+        self.runs += 1;
+        let result = replay(&mut self.test, choices);
+        self.cache.insert(choices.to_vec(), result.clone());
+        self.cache.insert(result.1.drawn.clone(), result.clone());
+        result
+    }
+}
+
+/// Shortlex order: shorter sequences are smaller, and equal lengths compare lexicographically.
+pub fn shortlex_lt(a: &[u64], b: &[u64]) -> bool {
+    a.len() < b.len() || (a.len() == b.len() && a < b)
+}
+
+fn shrink<F: FnMut(&mut Choices) -> Outcome>(
+    exec: &mut Executor<F>,
+    mut best: Record,
+    mut violation: Violation,
+    budget: usize,
+) -> (Record, Violation) {
+    'improve: loop {
+        for candidate in candidates(&best) {
+            if exec.runs >= budget {
+                break 'improve;
+            }
+            let (outcome, record) = exec.run(&candidate);
+            if let Outcome::Fail(v) = outcome
+                && v.same_failure(&violation)
+                && shortlex_lt(&record.drawn, &best.drawn)
+            {
+                best = record;
+                violation = v;
+                continue 'improve;
+            }
+        }
+        break;
+    }
+    (best, violation)
+}
+
+/// Every edit the shrinker tries on `record`, in the order it tries them. A record for which none of these
+/// gives a smaller sequence that fails the same way is locally minimal.
+pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
+    let drawn = &record.drawn;
+    let mut out = Vec::new();
+
+    // 1. Delete each span, largest first.
+    let mut spans = record.spans.clone();
+    spans.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for s in spans {
+        out.push([&drawn[..s.start], &drawn[s.end..]].concat());
+    }
+
+    // 2. Delete blocks of 8, 4, 2 and 1 choices.
+    for k in [8, 4, 2, 1] {
+        for i in (0..drawn.len().saturating_sub(k - 1)).rev() {
+            out.push([&drawn[..i], &drawn[i + k..]].concat());
+        }
+    }
+
+    // 3. Lower single choices.
+    for (i, &v) in drawn.iter().enumerate() {
+        for lower in lowered(v) {
+            let mut c = drawn.clone();
+            c[i] = lower;
+            out.push(c);
+        }
+    }
+
+    // 4. Lower pairs of equal choices together, which keeps values that must stay equal equal.
+    for i in 0..drawn.len() {
+        for j in i + 1..drawn.len() {
+            if drawn[i] == drawn[j] {
+                for lower in lowered(drawn[i]) {
+                    let mut c = drawn.clone();
+                    c[i] = lower;
+                    c[j] = lower;
+                    out.push(c);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn lowered(v: u64) -> Vec<u64> {
+    let mut values = vec![0, v / 2, v.saturating_sub(1)];
+    values.retain(|&x| x < v);
+    values.dedup();
+    values
+}
