@@ -44,3 +44,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0005](0005-manage-development-dependencies-with-devbox.md) | Manage development dependencies with devbox | Accepted |
 | [0006](0006-layout-of-a-reference-corpus-entry.md) | Layout of a reference corpus entry | Proposed |
 | [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md) | Run each SUT in a microVM behind a per-platform VM driver | Proposed |
+| [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) | Write the PBT runtime with choice-sequence shrinking | Accepted |

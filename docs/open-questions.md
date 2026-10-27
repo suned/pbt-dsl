@@ -29,14 +29,12 @@ starting points, not recommendations.
 
 ## PBT runtime
 
-- **Shrinking strategy.** Type-directed shrinking (QuickCheck/proptest style) or shrinking over the
-  random choice sequence (Hypothesis style). The second composes better across generators and command
-  sequences.
-- **Build or depend.** Write the runtime or build on an existing crate.
 - **Concurrency testing.** Whether to support parallel command execution with linearizability checking, and
   when.
-- **Determinism and replay.** What a reproducible failure artifact contains (seed, choice sequence, recorded
-  environment) and how to replay it when the SUT itself is nondeterministic.
+- **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
+  responses) on top of the seed and choice sequence that
+  [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) requires, and how to replay a
+  failure when the SUT itself is nondeterministic.
 
 ## DSL
 

@@ -43,6 +43,15 @@ Each corpus entry is a directory `corpus/<service>/` containing:
   correct variant agrees with the spec on every minimal case, and each bug variant fails exactly as
   `expected.json` says. These checks do not test the framework.
 
+**Comparing a shrunk case with the minimal case.** The concrete strings in a minimal case are examples. What
+counts as the smallest string depends on the order in which a generator ranks characters, and that order
+is the framework's choice, not the corpus's. The framework's shrunk case is therefore compared by shape:
+
+- the same number of steps, with the same operation in each step;
+- the same pattern of equality between arguments (for example, two steps that use the same key, or two
+  values that differ);
+- each string argument no longer than the one in the minimal case.
+
 State is reset by restarting the process. Entries provide no reset hook, so the state-reset question stays
 open.
 
@@ -55,6 +64,9 @@ entries is chosen per entry, for what it exercises.
   port, and compare its report with the expected kind and minimal case.
 - Operation names in `expected.json` are specific to each service. They are not a shared operation format
   and not DSL syntax.
-- A minimal case is "known minimal" only by argument (the smallest key and values that still fail). The
-  entry's checks confirm that it fails and ends at the failing step, not that no smaller case exists.
+- A minimal case is "known minimal" only by argument (the fewest steps and shortest strings that still
+  fail). The entry's checks confirm that it fails and ends at the failing step, not that no smaller case
+  exists.
+- Shape comparison does not reward a shrinker for reaching a particular string, such as `"a"` rather than
+  `"0"`. If exact strings ever matter, a later ADR can fix the character order.
 - Entries in languages other than Python and Rust remain open, as do runtime-specific interception concerns.
