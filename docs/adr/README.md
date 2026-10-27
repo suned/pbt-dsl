@@ -45,3 +45,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0006](0006-layout-of-a-reference-corpus-entry.md) | Layout of a reference corpus entry | Accepted |
 | [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md) | Run each SUT in a microVM behind a per-platform VM driver | Proposed |
 | [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) | Write the PBT runtime with choice-sequence shrinking | Accepted |
+| [0009](0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md) | Pin the Rust toolchain with rustup inside devbox | Proposed |

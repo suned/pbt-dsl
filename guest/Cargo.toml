@@ -1,0 +1,7 @@
+# The guest's own workspace: everything here is built for aarch64-unknown-linux-musl.
+[workspace]
+resolver = "3"
+members = ["agent"]
+
+[profile.release]
+strip = true

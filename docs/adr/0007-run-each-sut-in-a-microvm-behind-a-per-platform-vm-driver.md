@@ -81,6 +81,45 @@ This ADR stays `Proposed` until a spike shows, with the probe program from ADR 0
 
 The spike sets concrete limits for (1) once there are measurements to base them on.
 
+## Spike results: Virtualization.framework (2026-10-27)
+
+Run with `devbox run spike-vz` on an Apple Silicon Mac with macOS 26.6. The guest is a Kata Containers 4.3.1
+arm64 kernel (6.18) with an initrd holding the agent and the probes, 2 vCPUs and 512 MiB. The SUT for the
+timings is the Go probe's echo server. The Firecracker half has not been run yet.
+
+| # | Criterion | Result |
+|---|---|---|
+| 1 | Boot and restore times | **Met.** From launch to the SUT answering through the agent's forwarder: cold boot median 160 ms (p95 179 ms, n=5), restore median 138–142 ms (p95 150–171 ms, n=20). Saving took about 110 ms and wrote 16.5 MiB. |
+| 2 | Outbound connections and mocks | **Met.** Connections from the Go, musl and glibc probes to two mocked endpoints and one unmocked endpoint were logged exactly, in order. The mocks answered, and the unmocked connection was refused. |
+| 3 | Clock control | **Met.** After the agent set `CLOCK_REALTIME` to 2001-01-01 and then jumped it by one day, all three probes read the target within 2 ms. |
+| 4 | File effects | **Met.** A script that creates, modifies and deletes files, and also creates and then removes one, produced exactly one created, one modified and one deleted effect. |
+
+The limit for criterion 1 is set from these numbers: a reset (restore until the SUT answers) must stay under
+250 ms at the median on a developer machine. At that cost a shrink of a few hundred attempts takes about a
+minute.
+
+Findings that the design has to take into account:
+
+- **A saved state restores only into an identical configuration.** Virtualization.framework gives each
+  network device a new random MAC address by default, which makes restore fail with "invalid argument". The
+  driver now sets a fixed MAC address. The machine identifier must also be the same, so the runner keeps
+  it in a file.
+- **Save refuses to overwrite a file**, so the runner removes an old state file first.
+- **The guest clock does not move while a state is saved.** After a restore, the guest reads the time of
+  the save, not the host's time. This suits test cases (every restore starts from the same instant), and
+  the agent sets the clock whenever a test needs a particular time.
+- **Every restore starts from the same guest state**, including the kernel's random number generator and
+  TCP sequence numbers. This makes runs more reproducible. It also means that nothing inside the guest can
+  tell two restores apart.
+- **No Linux builder is needed on macOS.** The kernel is a pinned download, the glibc runtime is substituted
+  from the nix binary cache, and the agent and probes are cross-compiled (rustup with `rust-lld`, zig, Go).
+- **Restore is only a little faster than a cold boot** for this small guest, because the guest boots in
+  about 160 ms. The gap will grow with SUTs that start slowly, such as an interpreter or the JVM, because
+  restore skips the SUT's own startup.
+- **A VM costs more per test case than a plain process.** The kv-store corpus entry, at about 1,300 test
+  cases per run, would spend about three minutes in resets, against about 20 seconds with plain processes.
+  The plain-process runner stays useful for corpus entries that need no isolation.
+
 ## Consequences
 
 - If accepted, this settles the isolation mechanism and host platform questions. It also answers most of

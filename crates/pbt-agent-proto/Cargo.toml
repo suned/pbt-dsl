@@ -1,0 +1,9 @@
+[package]
+name = "pbt-agent-proto"
+description = "Messages between the framework and the guest agent: JSON lines over vsock (ADR 0007)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

@@ -8,6 +8,9 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 |---|---|---|
 | [`kv-store`](kv-store/SPEC.md) | stateful model, commands, invariant | Python (stdlib) |
 
+The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
+virtualization layer (ADR 0004), in C and Go.
+
 Two kinds of test use the corpus:
 
 - **The framework's acceptance tests**, in `crates/pbt-corpus/tests/`. For each entry they generate and

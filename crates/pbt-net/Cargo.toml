@@ -1,0 +1,11 @@
+[package]
+name = "pbt-net"
+description = "Host-side network handling for SUT VMs: Ethernet frames, a connection log and TCP mocks (ADR 0007)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std", "medium-ethernet", "proto-ipv4", "socket-tcp",
+] }

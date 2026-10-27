@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Builds the guest image for the VM runner (ADR 0007) into guest/out/: the kernel `Image` and
+# `initrd.cpio.gz`, holding the agent as /init and the virtualization probes (corpus/probe).
+# Run it through devbox: `devbox run build-guest`.
+set -euo pipefail
+
+guest="$(cd "$(dirname "$0")" && pwd)"
+repo="$(dirname "$guest")"
+cache="$guest/.cache"
+out="$guest/out"
+staging="$out/staging"
+mkdir -p "$cache" "$out"
+
+# The kernel: Kata Containers' arm64 guest kernel, which builds in virtio, vsock and overlayfs.
+kata_version=4.3.1
+kernel_name=vmlinux-6.18.56-208
+kernel_sha256=dece388830720fe8bddb41552fff5f486240aeece5acc0aebc1812761e3e3f66
+kernel="$cache/$kernel_name"
+if [ ! -f "$kernel" ]; then
+  echo "fetching $kernel_name from the Kata $kata_version release (streams about 680 MB)"
+  curl -fsSL "https://github.com/kata-containers/kata-containers/releases/download/$kata_version/kata-static-$kata_version-arm64.tar.zst" \
+    | zstd -dc \
+    | tar -xOf - "./opt/kata/share/kata-containers/$kernel_name" > "$kernel.tmp"
+  mv "$kernel.tmp" "$kernel"
+fi
+echo "$kernel_sha256  $kernel" | shasum -a 256 -c --quiet
+cp "$kernel" "$out/Image"
+
+# The glibc runtime for the dynamic probe, substituted from the nix binary cache (no Linux builder).
+nixpkgs=github:NixOS/nixpkgs/55ba7f49ef2962b42cbd126522b7df5f95037679
+glibc="$(nix build --max-jobs 0 --no-link --print-out-paths "$nixpkgs#legacyPackages.aarch64-linux.glibc.out")"
+
+rm -rf "$staging"
+mkdir -p "$staging"/{bin,lib,proc,sys,dev,run,tmp,work,work-base}
+cp "$glibc/lib/ld-linux-aarch64.so.1" "$glibc/lib/libc.so.6" "$staging/lib/"
+chmod 755 "$staging"/lib/*
+
+# The agent, as /init.
+(cd "$guest" && cargo build --release --quiet)
+cp "$guest/target/aarch64-unknown-linux-musl/release/pbt-agent" "$staging/init"
+
+# The probes: static musl and dynamic glibc from the same C source, and a static Go build.
+export ZIG_LOCAL_CACHE_DIR="$cache/zig" ZIG_GLOBAL_CACHE_DIR="$cache/zig"
+zig cc -target aarch64-linux-musl -static -O2 -o "$staging/bin/probe-musl" "$repo/corpus/probe/probe.c"
+zig cc -target aarch64-linux-gnu.2.38 -O2 -Wl,-rpath,/lib -o "$staging/bin/probe-glibc" "$repo/corpus/probe/probe.c"
+(cd "$repo/corpus/probe" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOCACHE="$cache/go" \
+  go build -trimpath -o "$staging/bin/probe-go" probe.go)
+
+# Files in the work directory's lower layer, so tests can modify and delete files that existed at boot.
+echo "base" > "$staging/work-base/existing.txt"
+echo "base" > "$staging/work-base/doomed.txt"
+
+python3 "$guest/mkinitrd.py" "$staging" "$out/initrd.cpio.gz"
+echo "built $out/Image and $out/initrd.cpio.gz ($(du -h "$out/initrd.cpio.gz" | cut -f1))"

@@ -9,7 +9,9 @@ virtualized environment, sends it generated requests over its network interface,
 observed effect against the specification, and shrinks any failure to a minimal reproducing case.
 
 > **Status:** early implementation. A first vertical slice (PBT runtime, HTTP client and plain-process
-> runner) catches every planted bug in the first reference service. Read [`AGENTS.md`](AGENTS.md) before contributing,
+> runner) catches every planted bug in the first reference service. A microVM runner for macOS passes the
+> Virtualization.framework half of the [ADR 0007](docs/adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md)
+> spike. Read [`AGENTS.md`](AGENTS.md) before contributing,
 > and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
@@ -119,15 +121,24 @@ Translate between abstract operations and the SUT's wire protocol. HTTP and Grap
 README.md            this file: what the project is and how it is built
 AGENTS.md            working agreement for coding agents (CLAUDE.md points here)
 devbox.json          development dependencies and project scripts (devbox.lock pins them)
+rust-toolchain.toml  the pinned Rust toolchain and its targets (ADR 0009)
 Cargo.toml           Rust workspace
 crates/
   pbt-runtime/       generation, stateful command sequences, choice-sequence shrinking (ADR 0008)
   pbt-http/          minimal HTTP/1.1 client, the first protocol adapter
-  pbt-runner/        runs the SUT as a plain process, a stand-in for the virtualization layer
+  pbt-runner/        runs the SUT as a plain process, without isolation
+  pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
+  pbt-vmm/           the macOS VM driver (Virtualization.framework); must be signed
+  pbt-net/           the VM's network: connection log and TCP mocks (smoltcp)
+  pbt-agent-proto/   messages between the framework and the guest agent
   pbt-corpus/        stand-in specifications for corpus entries, and the corpus acceptance tests
+guest/               the guest image: its own Cargo workspace, built for aarch64 Linux (musl)
+  agent/             the guest agent, /init of every VM
+  build.sh           builds the kernel and initrd into guest/out/
 corpus/              reference services with planted bugs, the framework's acceptance suite
   README.md          the list of entries and how to check them
   kv-store/          in-memory key-value store over HTTP (Python)
+  probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
     README.md        how to write an ADR, plus the index of all ADRs
@@ -138,9 +149,10 @@ scripts/
 ```
 
 The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)). There is no
-DSL and no virtualization yet: corpus specifications are written in Rust against the runtime's internal API
-([ADR 0004](docs/adr/0004-verify-framework-with-planted-bug-corpus.md)), and the SUT runs as an ordinary
-process.
+DSL yet: corpus specifications are written in Rust against the runtime's internal API
+([ADR 0004](docs/adr/0004-verify-framework-with-planted-bug-corpus.md)). The corpus acceptance tests still
+run the SUT as an ordinary process. The microVM runner (`pbt-vm`) exists for macOS and is exercised by the
+ADR 0007 spike, but no corpus entry needs it yet.
 
 ## Development environment
 
@@ -152,7 +164,10 @@ run commands through devbox:
 devbox shell              # a shell with every project tool on PATH
 devbox run test           # all Rust tests, including the corpus acceptance tests, then test-corpus
 devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
-devbox run lint           # rustfmt and clippy
+devbox run lint           # rustfmt and clippy, including the guest crate
+devbox run build-guest    # build the guest kernel and initrd into guest/out/
+devbox run build-vmm      # build and sign the macOS VM driver
+devbox run spike-vz       # build both, then run the ADR 0007 spike tests in real VMs (macOS only)
 ```
 
 ## Decisions and design records

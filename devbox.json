@@ -2,10 +2,10 @@
   "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.17.5/.schema/devbox.schema.json",
   "packages": [
     "python@3.12",
-    "rustc@latest",
-    "cargo@latest",
-    "clippy@latest",
-    "rustfmt@latest"
+    "rustup@latest",
+    "zig@latest",
+    "go@latest",
+    "zstd@latest"
   ],
   "shell": {
     "scripts": {
@@ -18,7 +18,21 @@
       ],
       "lint": [
         "cargo fmt --check",
-        "cargo clippy --workspace --all-targets -- -D warnings"
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        "cd guest && cargo fmt --check && cargo clippy -- -D warnings"
+      ],
+      "build-guest": [
+        "guest/build.sh"
+      ],
+      "build-vmm": [
+        "cargo build -p pbt-vmm",
+        "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm"
+      ],
+      "spike-vz": [
+        "guest/build.sh",
+        "cargo build -p pbt-vmm",
+        "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
+        "cargo test -p pbt-vm --test spike -- --ignored --nocapture --test-threads=1"
       ]
     }
   }

@@ -15,10 +15,17 @@ session.
 
 - Every development dependency is declared in `devbox.json` and pinned in `devbox.lock`
   ([ADR 0005](docs/adr/0005-manage-development-dependencies-with-devbox.md)). Never install tools globally
-  or with a language-specific version manager.
+  or with a language-specific version manager. The one exception is Rust: devbox installs `rustup`, and
+  `rust-toolchain.toml` pins the toolchain and its targets
+  ([ADR 0009](docs/adr/0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md)).
 - Add a tool with `devbox add <package>` and commit both files.
 - Run commands with `devbox run -- <command>`, or a project script with `devbox run <script>`. Put recurring
   commands in `devbox.json` as scripts and list them in the README.
+- `devbox run` always runs from the repository root, whatever the current directory. Code under `guest/`
+  is built for the guest (`aarch64-unknown-linux-musl`) and must be built from inside `guest/`, so that
+  its `.cargo/config.toml` applies.
+- The VM driver `pbt-vmm` only runs when signed with the virtualization entitlement. Build it with
+  `devbox run build-vmm`, which signs it with macOS's own `codesign`.
 
 ## Decisions are recorded, not implied
 

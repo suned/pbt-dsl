@@ -1,0 +1,11 @@
+[package]
+name = "pbt-agent"
+description = "The guest agent: /init of every SUT VM (ADR 0007)"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pbt-agent-proto = { path = "../../crates/pbt-agent-proto" }
+libc = "0.2"
+serde_json = "1"
