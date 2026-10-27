@@ -75,3 +75,10 @@ starting points, not recommendations.
 
 - **Failure output.** How minimized failures, observed effects and resource measurements are shown, and
   whether there are machine-readable formats for CI.
+
+## Distribution
+
+- **Shipping the VM driver and the guest.** How `pbt run` gets the VM driver (signed on macOS) and the
+  guest kernel and initrd on a machine that does not build the project: bundled into the binary, installed
+  next to it, or downloaded on first use. [ADR 0014](adr/0014-command-line-interface.md) finds them in the
+  development locations, or through `PBT_VMM` and `PBT_GUEST`, until this is decided.

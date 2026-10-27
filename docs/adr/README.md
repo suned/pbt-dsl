@@ -50,3 +50,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0011](0011-form-of-the-dsl-and-its-model-language.md) | Form of the DSL and its model language | Accepted |
 | [0012](0012-syntax-of-the-dsl-version-1.md) | Syntax of the DSL, version 1 | Accepted |
 | [0013](0013-run-configuration.md) | Run configuration | Accepted |
+| [0014](0014-command-line-interface.md) | Command-line interface | Accepted |
