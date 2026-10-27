@@ -25,6 +25,10 @@ starting points, not recommendations.
 - **Stateful dependencies.** How to run databases and similar services the SUT needs. Are they part of the
   SUT's sandbox, mocked, or both? [ADR 0010](adr/0010-package-suts-as-oci-images.md) packages the SUT itself
   as an OCI image; how its dependencies are packaged is still open.
+- **Local images.** How to test an image that is not in a registry (an OCI layout directory, or a local
+  container daemon's images), so that developing a service does not require pushing it.
+  [ADR 0010](adr/0010-package-suts-as-oci-images.md) reads images from a registry, and
+  [ADR 0013](adr/0013-run-configuration.md)'s `layer` is the workaround for now.
 - **Resource measurement precision.** What "memory" means (RSS, peak, cgroup accounting), and how to keep
   measurement noise from causing flaky resource-bound failures.
 
@@ -50,11 +54,6 @@ starting points, not recommendations.
   checked, and a run-time report of rules that no test case exercised.
 - **Before and after in one statement.** How an `afterwards` line refers to both the state before and the
   state after an action, as in a counter that goes up by one. ADR 0012 has no notation for it yet.
-- **Run configuration.** Where and how a user says how to run their service: the image, an optional
-  override of the start command and environment, the port number behind each port name the specification
-  declares, and how to tell that the service is ready. ADR 0012 keeps this out of the specification and
-  sets two principles: the service decides its ports, and the framework does not assume how the service
-  is started. Corpus entries use `expected.json` and the `listening on <port>` announcement for now.
 
 ## Protocol adapters
 

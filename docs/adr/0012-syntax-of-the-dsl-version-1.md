@@ -1,6 +1,6 @@
 # 0012. Syntax of the DSL, version 1
 
-- **Status:** Accepted
+- **Status:** Accepted; option 8 revised by [0013](0013-run-configuration.md) (the service's setup is in the specification)
 - **Date:** 2026-10-27
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

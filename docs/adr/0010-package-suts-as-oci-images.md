@@ -1,6 +1,6 @@
 # 0010. Package SUTs as OCI images
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [0013](0013-run-configuration.md) (where the image is named, and that it may be a tag)
 - **Date:** 2026-10-27
 - **Deciders:** project owner
 - **Related:** [0006](0006-layout-of-a-reference-corpus-entry.md), [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md)

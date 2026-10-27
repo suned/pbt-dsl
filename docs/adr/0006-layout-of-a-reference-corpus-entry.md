@@ -1,6 +1,6 @@
 # 0006. Layout of a reference corpus entry
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [0013](0013-run-configuration.md) (where the start command lives)
 - **Date:** 2026-10-26
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0005](0005-manage-development-dependencies-with-devbox.md),
