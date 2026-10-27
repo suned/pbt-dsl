@@ -48,3 +48,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0009](0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md) | Pin the Rust toolchain with rustup inside devbox | Accepted |
 | [0010](0010-package-suts-as-oci-images.md) | Package SUTs as OCI images | Accepted |
 | [0011](0011-form-of-the-dsl-and-its-model-language.md) | Form of the DSL and its model language | Accepted |
+| [0012](0012-syntax-of-the-dsl-version-1.md) | Syntax of the DSL, version 1 | Accepted |

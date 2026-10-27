@@ -40,8 +40,21 @@ starting points, not recommendations.
 ## DSL
 
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
-- **Concrete syntax.** The syntax of the external language decided in
-  [ADR 0011](adr/0011-form-of-the-dsl-and-its-model-language.md), starting with what `kv-store` needs.
+- **Generation language.** How specifications describe data beyond version 1's `text`, `text matching`,
+  `earlier` and `or`: fixed lists of values, boundary values, weights, invalid inputs, and structured data
+  such as JSON.
+- **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
+  value its `random` definitions can produce, using types inferred from those definitions (never written by
+  the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
+  hard for arbitrary conditions. Related: whether `otherwise` becomes optional once explicit cases are
+  checked, and a run-time report of rules that no test case exercised.
+- **Before and after in one statement.** How an `afterwards` line refers to both the state before and the
+  state after an action, as in a counter that goes up by one. ADR 0012 has no notation for it yet.
+- **Run configuration.** Where and how a user says how to run their service: the image, an optional
+  override of the start command and environment, the port number behind each port name the specification
+  declares, and how to tell that the service is ready. ADR 0012 keeps this out of the specification and
+  sets two principles: the service decides its ports, and the framework does not assume how the service
+  is started. Corpus entries use `expected.json` and the `listening on <port>` announcement for now.
 
 ## Protocol adapters
 

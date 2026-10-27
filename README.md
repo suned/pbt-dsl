@@ -46,12 +46,12 @@ over the network, so that:
 | **Generator** | Describes a space of input values and how to draw from it. |
 | **Property** | A rule that must hold for every generated input, such as a round trip or "never returns 5xx". |
 | **Model** | A simplified, executable description of the SUT's state used by stateful tests. |
-| **Command** | One operation in a stateful test: a precondition, a request, a model update and a postcondition. |
-| **Invariant** | A rule that must hold after every command, checked against the SUT, the model, or both. |
+| **Action** | One operation in a stateful test: a request, the expected response, and the model's state afterwards. |
+| **Invariant** | A rule that must hold after every action, checked against the SUT, the model, or both. |
 | **Effect expectation** | What the SUT may or must do outside its responses: file access, outbound network calls. |
 | **Resource bound** | Limits on latency, CPU time, memory or similar, per request or per run. |
 | **Environment control** | Things the framework sets for the SUT: the clock, mocked external services, injected faults. |
-| **Shrinking** | Reducing a failing input or command sequence to a minimal case that still fails. |
+| **Shrinking** | Reducing a failing input or action sequence to a minimal case that still fails. |
 
 ## Architecture
 
@@ -59,13 +59,13 @@ The framework has four main components. Their boundaries are meant to stay stabl
 
 ```
             ┌──────────────────────────── specification (DSL) ────────────────────────────┐
-            │  generators · properties · models & commands · invariants · resource bounds  │
+            │  generators · properties · models & actions · invariants · resource bounds   │
             │  effect expectations · environment setup (clock, mocks, faults)              │
             └───────────────────────────────────────┬──────────────────────────────────────┘
                                                      │ compiled to
                                                      ▼
 ┌───────────────────────────────── PBT runtime ─────────────────────────────────┐
-│  generation · stateful command sequencing · shrinking · seeds & replay         │
+│  generation · stateful action sequencing · shrinking · seeds & replay          │
 └───────────────┬───────────────────────────────────────────────▲───────────────┘
                 │ operations                                    │ responses + observations
                 ▼                                               │
@@ -98,10 +98,10 @@ The isolation mechanism (containers, microVMs, syscall interception or a combina
 
 ### 2. PBT runtime
 
-Generates data, runs properties and stateful command sequences, and shrinks failures. It needs:
+Generates data, runs properties and stateful action sequences, and shrinks failures. It needs:
 
 - reproducible runs from a seed, and replay of any recorded failure;
-- shrinking that works across command sequences and generated data together;
+- shrinking that works across action sequences and generated data together;
 - awareness that every test case is expensive, because each one is real network round trips against a
   real process.
 
@@ -111,13 +111,14 @@ The surface users write. It must be able to express:
 
 - data generators, including ones derived from API schemas such as OpenAPI or a GraphQL schema;
 - stateless properties over requests and responses;
-- stateful models, commands with preconditions and postconditions, and invariants;
+- stateful models, actions with preconditions and postconditions, and invariants;
 - expected resource requirements and timeouts;
 - expected and forbidden side effects;
 - environment setup: clock behaviour, external service mocks and faults.
 
 The DSL is an external language of the project's own, designed for humans to read and agents to write
-([ADR 0011](docs/adr/0011-form-of-the-dsl-and-its-model-language.md)). Its concrete syntax is not decided yet.
+([ADR 0011](docs/adr/0011-form-of-the-dsl-and-its-model-language.md)). The syntax of version 1, which covers
+what `corpus/kv-store` needs, is decided in [ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md).
 
 ### 4. Protocol adapters
 
@@ -132,7 +133,7 @@ devbox.json          development dependencies and project scripts (devbox.lock p
 rust-toolchain.toml  the pinned Rust toolchain and its targets (ADR 0009)
 Cargo.toml           Rust workspace
 crates/
-  pbt-runtime/       generation, stateful command sequences, choice-sequence shrinking (ADR 0008)
+  pbt-runtime/       generation, stateful action sequences, choice-sequence shrinking (ADR 0008)
   pbt-http/          minimal HTTP/1.1 client, the first protocol adapter
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
