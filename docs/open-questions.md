@@ -39,12 +39,9 @@ starting points, not recommendations.
 
 ## DSL
 
-- **Form.** External language with its own parser, Rust embedded DSL (macros or builders), a data format
-  (YAML, KDL or similar), or bindings from another language. This determines who can write specifications
-  and how expressive the model language can be.
-- **Model language.** How users write the reference model: a small expression language, Rust code, or
-  something else.
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
+- **Concrete syntax.** The syntax of the external language decided in
+  [ADR 0011](adr/0011-form-of-the-dsl-and-its-model-language.md), starting with what `kv-store` needs.
 
 ## Protocol adapters
 

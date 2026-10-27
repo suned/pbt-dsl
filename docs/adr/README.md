@@ -47,3 +47,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) | Write the PBT runtime with choice-sequence shrinking | Accepted |
 | [0009](0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md) | Pin the Rust toolchain with rustup inside devbox | Accepted |
 | [0010](0010-package-suts-as-oci-images.md) | Package SUTs as OCI images | Accepted |
+| [0011](0011-form-of-the-dsl-and-its-model-language.md) | Form of the DSL and its model language | Accepted |

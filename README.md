@@ -16,6 +16,13 @@ observed effect against the specification, and shrinks any failure to a minimal 
 
 ## Why
 
+The project is built first and foremost for developers who work with coding agents. When an agent writes
+the code, a human still has to know that the code does what was intended. pbt-dsl moves that review from
+the code and its tests to the specification: the agent writes and maintains a specification in the DSL,
+the framework checks the service against it, and the human reviews the specification. The DSL is
+therefore designed to be read: a specification should make the intended behaviour clear at a glance
+([ADR 0011](docs/adr/0011-form-of-the-dsl-and-its-model-language.md)).
+
 Example-based tests check the cases someone thought of. Property-based tests check *rules* against many
 generated cases and report the smallest one that breaks a rule. Stateful PBT extends this to systems with
 memory: it generates *sequences* of operations, runs them against both the real system and a simple model,
@@ -109,7 +116,8 @@ The surface users write. It must be able to express:
 - expected and forbidden side effects;
 - environment setup: clock behaviour, external service mocks and faults.
 
-The form of the DSL (an external language, an embedded Rust DSL, a data format, or a mix) is not decided yet.
+The DSL is an external language of the project's own, designed for humans to read and agents to write
+([ADR 0011](docs/adr/0011-form-of-the-dsl-and-its-model-language.md)). Its concrete syntax is not decided yet.
 
 ### 4. Protocol adapters
 
