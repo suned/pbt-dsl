@@ -83,7 +83,7 @@ The spike sets concrete limits for (1) once there are measurements to base them 
 
 ## Spike results: Virtualization.framework (2026-10-27)
 
-Run with `devbox run spike-vz` on an Apple Silicon Mac with macOS 26.6. The guest is a Kata Containers 4.3.1
+Run with `devbox run spike-vz` (since renamed `devbox run test-virt`) on an Apple Silicon Mac with macOS 26.6. The guest is a Kata Containers 4.3.1
 arm64 kernel (6.18) with an initrd holding the agent and the probes, 2 vCPUs and 512 MiB. The SUT for the
 timings is the Go probe's echo server. The Firecracker half has not been run yet.
 

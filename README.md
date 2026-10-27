@@ -170,7 +170,7 @@ devbox run test-corpus    # check that every corpus entry behaves as its expecte
 devbox run lint           # rustfmt and clippy, including the guest crate
 devbox run build-guest    # build the guest kernel and initrd into guest/out/
 devbox run build-vmm      # build and sign the macOS VM driver
-devbox run spike-vz       # build both, then run the ADR 0007 spike tests in real VMs (macOS only)
+devbox run test-virt     # the virtualization layer's probe tests in real VMs: clock, files, network, timings (macOS)
 ```
 
 ## Decisions and design records

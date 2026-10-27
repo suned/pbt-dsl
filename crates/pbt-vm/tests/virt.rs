@@ -1,6 +1,10 @@
-//! The ADR 0007 spike, Virtualization.framework half: the four acceptance criteria, measured with the
-//! virtualization probe (corpus/probe). macOS only, and ignored by default because it needs the signed VM
-//! driver and the guest image. Run it with `devbox run spike-vz`.
+//! The virtualization layer's own tests (ADR 0004): the virtualization probe (corpus/probe) performs
+//! scripted actions in a real VM, and the effects the framework observes must match them. They cover the
+//! four acceptance criteria of ADR 0007: clock control, file effects, outbound connections and mocks, and
+//! boot and restore times.
+//!
+//! macOS only, and ignored by default because they need the signed VM driver and the guest image. Run them
+//! with `devbox run test-virt`.
 #![cfg(target_os = "macos")]
 
 use std::io::{Read, Write};
@@ -20,8 +24,8 @@ fn repo() -> PathBuf {
 
 fn config(name: &str) -> VmConfig {
     let repo = repo();
-    let ids = repo.join("target/spike");
-    std::fs::create_dir_all(&ids).expect("create target/spike");
+    let ids = repo.join("target/virt");
+    std::fs::create_dir_all(&ids).expect("create target/virt");
     VmConfig {
         vmm: repo.join("target/debug/pbt-vmm"),
         kernel: repo.join("guest/out/Image"),
@@ -201,7 +205,7 @@ fn boot_and_restore_times() {
     }
 
     // Save a VM whose SUT is up and forwarded.
-    let state = repo().join("target/spike/timing.vzstate");
+    let state = repo().join("target/virt/timing.vzstate");
     let mut vm = Vm::boot(&config, vec![]).unwrap();
     vm.agent()
         .request(&Request::Spawn {

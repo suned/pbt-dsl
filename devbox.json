@@ -18,6 +18,12 @@
       "test-corpus": [
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
+      "test-virt": [
+        "guest/build.sh",
+        "cargo build -p pbt-vmm",
+        "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
+        "cargo test -p pbt-vm --test virt -- --ignored --nocapture --test-threads=1"
+      ],
       "test-vm": [
         "guest/build.sh",
         "cargo build -p pbt-vmm",
@@ -35,12 +41,6 @@
       "build-vmm": [
         "cargo build -p pbt-vmm",
         "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm"
-      ],
-      "spike-vz": [
-        "guest/build.sh",
-        "cargo build -p pbt-vmm",
-        "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
-        "cargo test -p pbt-vm --test spike -- --ignored --nocapture --test-threads=1"
       ]
     }
   }
