@@ -134,6 +134,7 @@ rust-toolchain.toml  the pinned Rust toolchain and its targets (ADR 0009)
 Cargo.toml           Rust workspace
 crates/
   pbt-runtime/       generation, stateful action sequences, choice-sequence shrinking (ADR 0008)
+  pbt-dsl/           the specification language: parser, checker, interpreter, formatter, `pbt` CLI
   pbt-http/          minimal HTTP/1.1 client, the first protocol adapter
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
@@ -141,13 +142,13 @@ crates/
   pbt-vmm/           the macOS VM driver (Virtualization.framework); must be signed
   pbt-net/           the VM's network: connection log and TCP mocks (smoltcp)
   pbt-agent-proto/   messages between the framework and the guest agent
-  pbt-corpus/        stand-in specifications for corpus entries, and the corpus acceptance tests
+  pbt-corpus/        the corpus acceptance tests
 guest/               the guest image: its own Cargo workspace, built for aarch64 Linux (musl)
   agent/             the guest agent, /init of every VM
   build.sh           builds the kernel and initrd into guest/out/
 corpus/              reference services with planted bugs, the framework's acceptance suite
   README.md          the list of entries and how to check them
-  kv-store/          in-memory key-value store over HTTP (Python)
+  kv-store/          in-memory key-value store over HTTP (Python), specified in kv-store.pbt
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
@@ -158,9 +159,9 @@ scripts/
   new-adr.sh         creates the next numbered ADR from the template
 ```
 
-The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)). There is no
-DSL yet: corpus specifications are written in Rust against the runtime's internal API
-([ADR 0004](docs/adr/0004-verify-framework-with-planted-bug-corpus.md)). The corpus acceptance tests run
+The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
+Specifications are `.pbt` files in the DSL ([ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md)),
+such as `corpus/kv-store/kv-store.pbt`. The corpus acceptance tests run
 the SUT either as an ordinary process (`devbox run test-pbt`) or, on macOS, in a microVM restored from a
 snapshot for every test case, with the service packaged as an OCI image
 ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`).
@@ -176,10 +177,18 @@ devbox shell              # a shell with every project tool on PATH
 devbox run test-pbt       # the PBT framework: Rust tests, corpus acceptance with plain processes, test-corpus
 devbox run test-vm        # the corpus acceptance tests with every test case in a microVM (macOS only)
 devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
-devbox run lint           # rustfmt and clippy, including the guest crate
+devbox run lint           # rustfmt and clippy, including the guest crate, and the layout of every .pbt file
 devbox run build-guest    # build the guest kernel and initrd into guest/out/
 devbox run build-vmm      # build and sign the macOS VM driver
 devbox run test-virt     # the virtualization layer's probe tests in real VMs: clock, files, network, timings (macOS)
+```
+
+The `pbt` command checks and formats specifications without running anything:
+
+```sh
+devbox run -- cargo run -q -p pbt-dsl --bin pbt -- check corpus/kv-store/kv-store.pbt
+devbox run -- cargo run -q -p pbt-dsl --bin pbt -- fmt corpus/kv-store/kv-store.pbt          # rewrite in canonical layout
+devbox run -- cargo run -q -p pbt-dsl --bin pbt -- fmt --check corpus/kv-store/kv-store.pbt  # only report
 ```
 
 ## Decisions and design records

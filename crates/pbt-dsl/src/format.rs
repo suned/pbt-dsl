@@ -1,0 +1,245 @@
+//! The canonical layout (ADR 0012): two-space indentation, a blank line between declarations (consecutive
+//! `state` lines and consecutive `random` lines stay together), one rule per line with the `->` of an
+//! action's rules aligned, and comments kept on their own lines.
+
+use crate::syntax::*;
+
+pub fn file(f: &File) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&ItemKind> = None;
+    for item in &f.items {
+        if let Some(p) = prev {
+            let grouped = item.comments.is_empty()
+                && matches!(
+                    (p, &item.kind),
+                    (ItemKind::State { .. }, ItemKind::State { .. })
+                        | (ItemKind::Random { .. }, ItemKind::Random { .. })
+                );
+            if !grouped {
+                out.push('\n');
+            }
+        }
+        comments(&mut out, &item.comments, "");
+        self::item(&mut out, &item.kind);
+        prev = Some(&item.kind);
+    }
+    if !f.trailing.is_empty() {
+        if prev.is_some() {
+            out.push('\n');
+        }
+        comments(&mut out, &f.trailing, "");
+    }
+    out
+}
+
+fn comments(out: &mut String, comments: &[String], indent: &str) {
+    for c in comments {
+        out.push_str(indent);
+        out.push_str("//");
+        out.push_str(c);
+        out.push('\n');
+    }
+}
+
+fn item(out: &mut String, kind: &ItemKind) {
+    match kind {
+        ItemKind::Service { name, ports } => {
+            out.push_str(&format!("service {} {{\n", name.name));
+            for p in ports {
+                out.push_str(&format!("  port {}\n", p.name));
+            }
+            out.push_str("}\n");
+        }
+        ItemKind::State { name, init } => {
+            out.push_str(&format!("state {} = {}\n", name.name, expr(init)));
+        }
+        ItemKind::Random { name, sources } => {
+            let alts: Vec<String> = sources.iter().map(source).collect();
+            out.push_str(&format!("random {} = {}\n", name.name, alts.join(" or ")));
+        }
+        ItemKind::Action { name, params, body } => {
+            let params: Vec<String> = params
+                .iter()
+                .map(|p| format!("{} from {}", p.name.name, p.from.name))
+                .collect();
+            out.push_str(&format!("action {}({}) {{\n", name.name, params.join(", ")));
+            block(out, body);
+        }
+        ItemKind::Invariant { name, body } => {
+            out.push_str(&format!("invariant {} {{\n", name.name));
+            block(out, body);
+        }
+    }
+}
+
+fn source(s: &Source) -> String {
+    match &s.kind {
+        SourceKind::Earlier(name) => format!("earlier {}", name.name),
+        SourceKind::Text => "text".into(),
+        SourceKind::Matching(re, _) => format!("text matching /{re}/"),
+    }
+}
+
+fn block(out: &mut String, b: &Block) {
+    // The width of the longest rule head (`when …` or `otherwise`) in each run of consecutive rules.
+    let head = |s: &Stmt| match &s.kind {
+        StmtKind::When(cond, _) => Some(format!("when {}", expr(cond))),
+        StmtKind::Otherwise(_) => Some("otherwise".to_string()),
+        _ => None,
+    };
+    let mut widths = vec![0; b.stmts.len()];
+    let mut i = 0;
+    while i < b.stmts.len() {
+        let mut j = i;
+        while j < b.stmts.len() && head(&b.stmts[j]).is_some() {
+            j += 1;
+        }
+        let width = (i..j)
+            .map(|k| head(&b.stmts[k]).map_or(0, |h| h.chars().count()))
+            .max()
+            .unwrap_or(0);
+        for w in &mut widths[i..j] {
+            *w = width;
+        }
+        i = j.max(i + 1);
+    }
+
+    for (stmt, width) in b.stmts.iter().zip(widths) {
+        comments(out, &stmt.comments, "  ");
+        out.push_str("  ");
+        match &stmt.kind {
+            StmtKind::Request(r) => {
+                let RequestForm::Http { method, path, body } = &r.form;
+                out.push_str(&format!(
+                    "request {} {} {} on {}",
+                    r.protocol.name,
+                    method.name,
+                    expr(path),
+                    r.port.name
+                ));
+                if let Some(body) = body {
+                    out.push_str(&format!(" with body {}", expr(body)));
+                }
+            }
+            StmtKind::Expect(e) => out.push_str(&format!("expect {}", fields(e))),
+            StmtKind::When(..) | StmtKind::Otherwise(_) => {
+                let (StmtKind::When(_, e) | StmtKind::Otherwise(e)) = &stmt.kind else {
+                    unreachable!()
+                };
+                let h = head(stmt).expect("a rule");
+                out.push_str(&format!("{h:width$} -> expect {}", fields(e)));
+            }
+            StmtKind::Afterwards(e) => out.push_str(&format!("afterwards {}", expr(e))),
+        }
+        out.push('\n');
+    }
+    comments(out, &b.trailing, "  ");
+    out.push_str("}\n");
+}
+
+fn fields(e: &Expect) -> String {
+    e.fields
+        .iter()
+        .map(|(name, value)| format!("{} {}", name.name, expr(value)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// An expression in canonical form, with only the parentheses its meaning needs.
+pub fn expr(e: &Expr) -> String {
+    prec_expr(e, 0)
+}
+
+const NOT: u8 = 3;
+const POSTFIX: u8 = 5;
+
+fn precedence(e: &Expr) -> u8 {
+    match &e.kind {
+        ExprKind::Binary(op, ..) => op.precedence(),
+        ExprKind::Not(_) => NOT,
+        _ => POSTFIX + 1,
+    }
+}
+
+fn prec_expr(e: &Expr, min: u8) -> String {
+    let s = match &e.kind {
+        ExprKind::Num(n) => n.to_string(),
+        ExprKind::Name(n) => n.clone(),
+        ExprKind::EmptyMap => "empty map".into(),
+        ExprKind::Count(inner) => format!("count({})", expr(inner)),
+        ExprKind::Index(m, k) => format!("{}[{}]", prec_expr(m, POSTFIX), expr(k)),
+        ExprKind::Not(inner) => format!("not {}", prec_expr(inner, NOT)),
+        ExprKind::Binary(op, l, r) => {
+            let p = op.precedence();
+            // `and` and `or` group to the left; comparisons do not chain.
+            let (lmin, rmin) = if p == 4 { (p + 1, p + 1) } else { (p, p + 1) };
+            format!(
+                "{} {} {}",
+                prec_expr(l, lmin),
+                op.as_str(),
+                prec_expr(r, rmin)
+            )
+        }
+        ExprKind::Str(parts) => {
+            let mut s = String::from("\"");
+            for part in parts {
+                match part {
+                    StrPart::Lit(text) => {
+                        for c in text.chars() {
+                            match c {
+                                '"' => s.push_str("\\\""),
+                                '\\' => s.push_str("\\\\"),
+                                '{' => s.push_str("\\{"),
+                                '}' => s.push_str("\\}"),
+                                '\n' => s.push_str("\\n"),
+                                '\t' => s.push_str("\\t"),
+                                c => s.push(c),
+                            }
+                        }
+                    }
+                    StrPart::Interp(inner) => {
+                        s.push('{');
+                        s.push_str(&expr(inner));
+                        s.push('}');
+                    }
+                }
+            }
+            s.push('"');
+            s
+        }
+    };
+    if precedence(e) < min {
+        format!("({s})")
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse;
+
+    fn fmt(src: &str) -> String {
+        file(&parse(src).unwrap())
+    }
+
+    #[test]
+    fn messy_input_becomes_canonical() {
+        let messy = "// A store.\nservice s{port api}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){request http PUT \"/kv/{key}\" on api with body key\nwhen key in a->expect status 200,body \"\"\n// New keys.\notherwise->expect status 201\nafterwards a[key]=key}\ninvariant size{request http GET \"/size\" on api\nexpect status 200, body \"{count(a)}\"}\n";
+        let want = "// A store.\nservice s {\n  port api\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  request http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant size {\n  request http GET \"/size\" on api\n  expect status 200, body \"{count(a)}\"\n}\n";
+        assert_eq!(fmt(messy), want);
+        assert_eq!(fmt(want), want);
+    }
+
+    #[test]
+    fn parentheses_only_where_needed() {
+        let src = "state x = (a or b) and not (c = d) and (e or f or g)\n";
+        assert_eq!(
+            fmt(src),
+            "state x = (a or b) and not c = d and (e or f or g)\n"
+        );
+        let src = "state x = not (a and b)\n";
+        assert_eq!(fmt(src), src);
+    }
+}

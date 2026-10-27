@@ -1,17 +1,17 @@
 [package]
 name = "pbt-corpus"
-description = "Stand-in specifications for the reference corpus, and the corpus acceptance tests"
+description = "The reference corpus acceptance tests, and helpers for them"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-pbt-runtime.workspace = true
-pbt-http.workspace = true
-pbt-runner.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+pbt-dsl = { path = "../pbt-dsl" }
+pbt-runtime.workspace = true
+pbt-runner.workspace = true
 pbt-image = { path = "../pbt-image" }
 pbt-vm = { path = "../pbt-vm" }

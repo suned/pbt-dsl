@@ -1,22 +1,26 @@
-//! Acceptance test for `corpus/kv-store` (ADR 0004), with the SUT as a plain process: the correct version
-//! raises no violation across many seeds, and every planted bug is caught with the expected kind and
-//! shrunk to no larger than its known minimal case. Metrics are printed; run with `--nocapture` to see
-//! them.
+//! Acceptance test for `corpus/kv-store` (ADR 0004), driven by its specification `kv-store.pbt`, with the
+//! SUT as a plain process: the correct version raises no violation across many seeds, and every planted
+//! bug is caught with the expected kind and shrunk to no larger than its known minimal case. Metrics are
+//! printed; run with `--nocapture` to see them.
 //!
 //! Budgets can be raised with `PBT_CASES` (test cases per run) and `PBT_SEEDS` (runs of the correct
 //! version).
 
 mod common;
 
-use pbt_corpus::expected::{Manifest, entry_dir};
-use pbt_corpus::kv_store::KvStore;
-use pbt_runner::Sut;
+use std::time::Duration;
 
+use pbt_corpus::expected::{Manifest, entry_dir};
+use pbt_runner::{Process, Sut};
+
+/// Starts a fresh SUT as a plain process for every test case.
 fn process(manifest: &Manifest, variant: &str) -> Box<dyn FnMut() -> Box<dyn Sut>> {
-    Box::new(KvStore::process_sut(
-        manifest.argv(variant),
-        entry_dir("kv-store"),
-    ))
+    let (argv, dir) = (manifest.argv(variant), entry_dir("kv-store"));
+    Box::new(move || {
+        let process = Process::start(&argv, &dir, Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("start {argv:?}: {e}"));
+        Box::new(process) as Box<dyn Sut>
+    })
 }
 
 #[test]

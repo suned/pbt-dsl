@@ -1,0 +1,24 @@
+//! The specification language (ADR 0011), version 1 (ADR 0012): parser, checker, interpreter and
+//! formatter. A checked specification is a `Spec`, which runs as a state machine for `pbt-runtime`.
+
+mod check;
+pub mod diag;
+pub mod format;
+mod interpret;
+mod lexer;
+pub mod parser;
+mod pattern;
+mod protocol;
+mod random;
+pub mod syntax;
+mod value;
+
+pub use interpret::{Call, Model, Ports, Response, Spec};
+pub use value::Value;
+
+/// Parses `src` and returns it in canonical layout, or the rendered parse error. Formatting does not need
+/// a specification to pass the checker.
+pub fn format_source(name: &str, src: &str) -> Result<String, String> {
+    let file = parser::parse(src).map_err(|d| diag::render(name, src, &[d]))?;
+    Ok(format::file(&file))
+}

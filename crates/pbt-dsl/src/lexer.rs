@@ -1,0 +1,318 @@
+//! Splits a specification into tokens. Newlines are not tokens: every statement starts with a keyword, so
+//! the parser never needs them. Comments are tokens, because the formatter keeps them.
+
+use crate::diag::Diagnostic;
+use crate::syntax::Span;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tok {
+    Ident(String),
+    Num(i64),
+    Str(Vec<StrTok>),
+    /// A regular expression after `matching`, without its slashes.
+    Regex(String),
+    /// A `//` comment on a line of its own, with its text after the slashes.
+    Comment(String),
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Eq,
+    Ne,
+    Arrow,
+    Eof,
+}
+
+/// A piece of a string literal: literal text, or the source range of a `{…}` interpolation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StrTok {
+    Lit(String),
+    Interp(Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub tok: Tok,
+    pub span: Span,
+}
+
+pub fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
+    Lexer {
+        src,
+        pos: 0,
+        tokens: Vec::new(),
+        line_has_token: false,
+    }
+    .run()
+}
+
+struct Lexer<'a> {
+    src: &'a str,
+    pos: usize,
+    tokens: Vec<Token>,
+    /// Whether a token has been seen on the current line, which makes a comment a trailing one.
+    line_has_token: bool,
+}
+
+impl Lexer<'_> {
+    fn peek(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn peek2(&self) -> Option<char> {
+        self.src[self.pos..].chars().nth(1)
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn push(&mut self, tok: Tok, start: usize) {
+        self.tokens.push(Token {
+            tok,
+            span: start..self.pos,
+        });
+        self.line_has_token = true;
+    }
+
+    fn after_matching(&self) -> bool {
+        matches!(self.tokens.last(), Some(Token { tok: Tok::Ident(w), .. }) if w == "matching")
+    }
+
+    fn run(mut self) -> Result<Vec<Token>, Diagnostic> {
+        while let Some(c) = self.peek() {
+            let start = self.pos;
+            match c {
+                '\n' => {
+                    self.bump();
+                    self.line_has_token = false;
+                }
+                c if c.is_whitespace() => {
+                    self.bump();
+                }
+                '/' if self.peek2() == Some('/') => {
+                    if self.line_has_token {
+                        let end = self.src[start..]
+                            .find('\n')
+                            .map_or(self.src.len(), |i| start + i);
+                        return Err(Diagnostic::new(
+                            start..end,
+                            "a comment must be on a line of its own",
+                        ));
+                    }
+                    let end = self.src[start..]
+                        .find('\n')
+                        .map_or(self.src.len(), |i| start + i);
+                    let text = self.src[start + 2..end].trim_end().to_string();
+                    self.pos = end;
+                    self.tokens.push(Token {
+                        tok: Tok::Comment(text),
+                        span: start..end,
+                    });
+                }
+                '/' if self.after_matching() => self.regex()?,
+                '"' => self.string()?,
+                c if c.is_ascii_digit() => {
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.bump();
+                    }
+                    let n = self.src[start..self.pos].parse().map_err(|_| {
+                        Diagnostic::new(start..self.pos, "this number is too large")
+                    })?;
+                    self.push(Tok::Num(n), start);
+                }
+                c if c.is_ascii_alphabetic() || c == '_' => {
+                    while self
+                        .peek()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        self.bump();
+                    }
+                    let word = self.src[start..self.pos].to_string();
+                    self.push(Tok::Ident(word), start);
+                }
+                _ => {
+                    self.bump();
+                    let tok = match c {
+                        '{' => Tok::LBrace,
+                        '}' => Tok::RBrace,
+                        '(' => Tok::LParen,
+                        ')' => Tok::RParen,
+                        '[' => Tok::LBracket,
+                        ']' => Tok::RBracket,
+                        ',' => Tok::Comma,
+                        '=' => Tok::Eq,
+                        '!' if self.peek() == Some('=') => {
+                            self.bump();
+                            Tok::Ne
+                        }
+                        '-' if self.peek() == Some('>') => {
+                            self.bump();
+                            Tok::Arrow
+                        }
+                        '/' => {
+                            return Err(Diagnostic::new(
+                                start..self.pos,
+                                "unexpected `/`: a regular expression can only follow `matching`",
+                            ));
+                        }
+                        _ => {
+                            return Err(Diagnostic::new(
+                                start..self.pos,
+                                format!("unexpected character `{c}`"),
+                            ));
+                        }
+                    };
+                    self.push(tok, start);
+                }
+            }
+        }
+        let end = self.src.len();
+        self.tokens.push(Token {
+            tok: Tok::Eof,
+            span: end..end,
+        });
+        Ok(self.tokens)
+    }
+
+    fn regex(&mut self) -> Result<(), Diagnostic> {
+        let start = self.pos;
+        self.bump();
+        loop {
+            match self.bump() {
+                Some('\\') => {
+                    if matches!(self.bump(), None | Some('\n')) {
+                        break;
+                    }
+                }
+                Some('/') => {
+                    let text = self.src[start + 1..self.pos - 1].to_string();
+                    self.push(Tok::Regex(text), start);
+                    return Ok(());
+                }
+                None | Some('\n') => break,
+                Some(_) => {}
+            }
+        }
+        Err(Diagnostic::new(
+            start..self.pos,
+            "this regular expression has no closing `/`",
+        ))
+    }
+
+    fn string(&mut self) -> Result<(), Diagnostic> {
+        let start = self.pos;
+        self.bump();
+        let mut parts = Vec::new();
+        let mut lit = String::new();
+        loop {
+            let at = self.pos;
+            match self.bump() {
+                Some('"') => break,
+                Some('\\') => {
+                    let c = match self.bump() {
+                        Some('n') => '\n',
+                        Some('t') => '\t',
+                        Some(c @ ('\\' | '"' | '{' | '}')) => c,
+                        _ => {
+                            return Err(Diagnostic::new(
+                                at..self.pos,
+                                "unknown escape; the escapes are \\n, \\t, \\\\, \\\", \\{ and \\}",
+                            ));
+                        }
+                    };
+                    lit.push(c);
+                }
+                Some('{') => {
+                    if !lit.is_empty() {
+                        parts.push(StrTok::Lit(std::mem::take(&mut lit)));
+                    }
+                    let inner = self.pos;
+                    loop {
+                        match self.bump() {
+                            Some('}') => break,
+                            Some('"') => {
+                                return Err(Diagnostic::new(
+                                    self.pos - 1..self.pos,
+                                    "strings inside `{…}` are not supported",
+                                ));
+                            }
+                            None | Some('\n') => {
+                                return Err(Diagnostic::new(
+                                    at..self.pos,
+                                    "this `{` has no closing `}`",
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    parts.push(StrTok::Interp(inner..self.pos - 1));
+                }
+                None | Some('\n') => {
+                    return Err(Diagnostic::new(
+                        start..at,
+                        "this string has no closing `\"`",
+                    ));
+                }
+                Some(c) => lit.push(c),
+            }
+        }
+        if !lit.is_empty() {
+            parts.push(StrTok::Lit(lit));
+        }
+        self.push(Tok::Str(parts), start);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(src: &str) -> Vec<Tok> {
+        lex(src).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    #[test]
+    fn strings_split_into_parts() {
+        let src = r#""/kv/{key}\{""#;
+        let t = toks(src);
+        let Tok::Str(parts) = &t[0] else { panic!() };
+        assert_eq!(parts[0], StrTok::Lit("/kv/".into()));
+        let StrTok::Interp(span) = &parts[1] else {
+            panic!()
+        };
+        assert_eq!(&src[span.clone()], "key");
+        assert_eq!(parts[2], StrTok::Lit("{".into()));
+    }
+
+    #[test]
+    fn regex_only_after_matching() {
+        assert_eq!(
+            toks("text matching /a\\/b/"),
+            [
+                Tok::Ident("text".into()),
+                Tok::Ident("matching".into()),
+                Tok::Regex("a\\/b".into()),
+                Tok::Eof
+            ]
+        );
+        assert!(lex("x / y").is_err());
+    }
+
+    #[test]
+    fn trailing_comments_are_rejected() {
+        let e = lex("state x = 1 // no").unwrap_err();
+        assert_eq!(e.message, "a comment must be on a line of its own");
+    }
+
+    #[test]
+    fn operators() {
+        assert_eq!(toks("= != ->"), [Tok::Eq, Tok::Ne, Tok::Arrow, Tok::Eof]);
+    }
+}

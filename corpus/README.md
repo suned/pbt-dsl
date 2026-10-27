@@ -6,7 +6,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 
 | Entry | Exercises | Language |
 |---|---|---|
-| [`kv-store`](kv-store/SPEC.md) | stateful model, commands, invariant | Python (stdlib) |
+| [`kv-store`](kv-store/SPEC.md) | stateful model, actions, invariant | Python (stdlib) |
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.
@@ -16,7 +16,8 @@ Two kinds of test use the corpus:
 - **The framework's acceptance tests**, in `crates/pbt-corpus/tests/`. For each entry they generate and
   shrink test cases against every variant, and check that the correct version raises no violation and
   that every bug is caught with the expected kind, shrunk to no larger than its known minimal case. The
-  entry's specification is written in Rust (`crates/pbt-corpus/src/`) until the DSL exists.
+  entry's specification is the `.pbt` file in its directory, such as `kv-store/kv-store.pbt`
+  ([ADR 0012](../docs/adr/0012-syntax-of-the-dsl-version-1.md)).
 
   ```sh
   devbox run -- cargo test -p pbt-corpus -- --nocapture   # plain processes; prints the metrics

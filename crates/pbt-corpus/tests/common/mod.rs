@@ -1,8 +1,9 @@
-//! Assertions shared by the kv-store acceptance tests, whichever runner starts the SUT.
+//! Assertions shared by the kv-store acceptance tests, whichever runner starts the SUT. The specification
+//! is `corpus/kv-store/kv-store.pbt`.
 
 use pbt_corpus::expected::{Manifest, Step, entry_dir};
-use pbt_corpus::kv_store::{Command, KvStore};
 use pbt_corpus::shape::{Size, same_shape};
+use pbt_dsl::{Call, Spec};
 use pbt_runner::Sut;
 use pbt_runtime::stateful::{self, Report};
 use pbt_runtime::{Config, RunResult};
@@ -19,19 +20,34 @@ pub fn env_or(name: &str, default: usize) -> usize {
 /// Makes the SUT factory for a variant: a fresh SUT per test case.
 pub type Runner = dyn Fn(&Manifest, &str) -> Box<dyn FnMut() -> Box<dyn Sut>>;
 
+fn spec() -> Spec {
+    Spec::load(&entry_dir("kv-store").join("kv-store.pbt")).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// A call in the form `expected.json` uses.
+fn to_step(call: &Call) -> Step {
+    Step {
+        op: call.action.clone(),
+        key: call.text_arg("key").map(Into::into),
+        value: call.text_arg("value").map(Into::into),
+    }
+}
+
 fn run(
     runner: &Runner,
     manifest: &Manifest,
     variant: &str,
     seed: u64,
     max_cases: usize,
-) -> Report<Command> {
+) -> Report<Call> {
     let config = Config {
         seed,
         max_cases,
         ..Config::default()
     };
-    stateful::check(&KvStore, runner(manifest, variant), &config, MAX_STEPS)
+    let spec = spec();
+    let mut new_sut = runner(manifest, variant);
+    stateful::check(&spec, || spec.ports(new_sut()), &config, MAX_STEPS)
 }
 
 pub fn render(steps: &[Step]) -> String {
@@ -55,7 +71,7 @@ pub fn assert_no_violation(runner: &Runner, variant: &str, seeds: usize, cases: 
     let cases = env_or("PBT_CASES", cases);
     for seed in 0..env_or("PBT_SEEDS", seeds) as u64 {
         let report = run(runner, &manifest, variant, seed, cases);
-        let steps: Vec<Step> = report.steps.iter().map(Command::to_step).collect();
+        let steps: Vec<Step> = report.steps.iter().map(to_step).collect();
         match report.result {
             RunResult::Passed { cases } => {
                 println!("[{variant}] seed {seed}: {cases} cases, no violation")
@@ -80,7 +96,7 @@ pub fn assert_caught(runner: &Runner, variant: &str, cases: usize) {
     let minimal = &expected.minimal_case;
 
     let report = run(runner, &manifest, variant, 0, env_or("PBT_CASES", cases));
-    let steps: Vec<Step> = report.steps.iter().map(Command::to_step).collect();
+    let steps: Vec<Step> = report.steps.iter().map(to_step).collect();
     let failure = match report.result {
         RunResult::Failed(f) => f,
         other => panic!("[{variant}] bug not caught: {other:?}"),

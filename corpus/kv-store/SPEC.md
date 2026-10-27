@@ -1,6 +1,6 @@
 # kv-store
 
-An in-memory key-value store over HTTP. It exercises stateful testing: a model, commands and an invariant.
+An in-memory key-value store over HTTP. It exercises stateful testing: a model, actions and an invariant.
 
 ## Interface
 

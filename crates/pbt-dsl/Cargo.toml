@@ -1,0 +1,15 @@
+[package]
+name = "pbt-dsl"
+description = "The specification language: parser, checker, interpreter and formatter (ADR 0011, 0012)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pbt-runtime.workspace = true
+pbt-http.workspace = true
+pbt-runner.workspace = true
+
+[dev-dependencies]
+proptest = "1"
+regex = "1"
