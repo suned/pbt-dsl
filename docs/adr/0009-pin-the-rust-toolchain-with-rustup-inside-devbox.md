@@ -1,6 +1,6 @@
 # 0009. Pin the Rust toolchain with rustup inside devbox
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-10-27
 - **Deciders:** project owner
 - **Related:** [0005](0005-manage-development-dependencies-with-devbox.md), [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md)
