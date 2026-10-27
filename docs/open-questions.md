@@ -11,6 +11,8 @@ starting points, not recommendations.
 - **Isolation mechanism.** Containers (Linux namespaces and cgroups), microVMs (e.g. Firecracker), a
   user-space kernel (e.g. gVisor), syscall interception (seccomp, ptrace, eBPF), or a combination. Effect
   observation, clock control, state reset and host platform support all depend on this.
+  [ADR 0007](adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md) proposes a microVM per
+  SUT, pending a spike.
 - **Clock control.** How to give the SUT a controllable wall clock. Linux time namespaces offset only
   `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, not `CLOCK_REALTIME`. Options include library interposition
   (libfaketime-style, which misses static binaries and direct syscalls), syscall interception, and a
@@ -18,7 +20,8 @@ starting points, not recommendations.
 - **State reset between test cases.** Restart the process, snapshot and restore (filesystem, VM or process
   checkpoint with CRIU), or a reset hook the SUT provides. This affects cost per test case and so shrinking
   speed.
-- **Host platforms.** Linux-only isolation with a VM on macOS, or native support on several platforms.
+- **Host platforms.** Linux-only isolation with a VM on macOS, or native support on several platforms. ADR 0007
+  proposes native support: Firecracker on Linux, Virtualization.framework on macOS.
 - **Stateful dependencies.** How to run databases and similar services the SUT needs. Are they part of the
   SUT's sandbox, mocked, or both?
 - **Resource measurement precision.** What "memory" means (RSS, peak, cgroup accounting), and how to keep
