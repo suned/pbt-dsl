@@ -134,7 +134,8 @@ rust-toolchain.toml  the pinned Rust toolchain and its targets (ADR 0009)
 Cargo.toml           Rust workspace
 crates/
   pbt-runtime/       generation, stateful action sequences, choice-sequence shrinking (ADR 0008)
-  pbt-dsl/           the specification language: parser, checker, interpreter, formatter, `pbt` CLI
+  pbt/               the `pbt` command and the library behind `pbt run` (ADR 0014)
+  pbt-dsl/           the specification language: parser, checker, interpreter, formatter
   pbt-http/          minimal HTTP/1.1 client, the first protocol adapter
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
@@ -161,10 +162,11 @@ scripts/
 
 The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
 Specifications are `.pbt` files in the DSL ([ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md)),
-such as `corpus/kv-store/kv-store.pbt`. The corpus acceptance tests run
-the SUT either as an ordinary process (`devbox run test-pbt`) or, on macOS, in a microVM restored from a
-snapshot for every test case, with the service packaged as an OCI image
-([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`).
+such as `corpus/kv-store/kv-store.pbt`. A specification's `service` block says how its service is set up
+([ADR 0013](docs/adr/0013-run-configuration.md)). `pbt run` and the corpus acceptance tests run the SUT
+either, on macOS, in a microVM restored from a snapshot for every test case, with the service packaged as
+an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`), or as an
+ordinary process (`--no-isolation`, `devbox run test-pbt`).
 
 ## Development environment
 
@@ -183,13 +185,20 @@ devbox run build-vmm      # build and sign the macOS VM driver
 devbox run test-virt     # the virtualization layer's probe tests in real VMs: clock, files, network, timings (macOS)
 ```
 
-The `pbt` command checks and formats specifications without running anything:
+The `pbt` command ([ADR 0014](docs/adr/0014-command-line-interface.md)) checks, formats and runs
+specifications. `pbt run` in a VM needs the guest and the signed VM driver (`devbox run build-guest` and
+`devbox run build-vmm`):
 
 ```sh
-devbox run -- cargo run -q -p pbt-dsl --bin pbt -- check corpus/kv-store/kv-store.pbt
-devbox run -- cargo run -q -p pbt-dsl --bin pbt -- fmt corpus/kv-store/kv-store.pbt          # rewrite in canonical layout
-devbox run -- cargo run -q -p pbt-dsl --bin pbt -- fmt --check corpus/kv-store/kv-store.pbt  # only report
+devbox run -- cargo run -q -p pbt -- check corpus/kv-store/kv-store.pbt
+devbox run -- cargo run -q -p pbt -- fmt corpus/kv-store/kv-store.pbt          # rewrite in canonical layout
+devbox run -- cargo run -q -p pbt -- fmt --check corpus/kv-store/kv-store.pbt  # only report
+devbox run -- cargo run -q -p pbt -- run corpus/kv-store/kv-store.pbt          # in microVMs (macOS)
+devbox run -- cargo run -q -p pbt -- run corpus/kv-store/kv-store.pbt --no-isolation --free-ports
 ```
+
+It exits with 0 when the specification holds, 1 on a violation, 2 when the specification or command line
+is wrong, and 3 when the service could not be set up.
 
 ## Decisions and design records
 

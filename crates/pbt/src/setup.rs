@@ -1,0 +1,319 @@
+//! Setting up the service a specification describes (ADR 0013): in a VM from its image, or as a host
+//! process without isolation.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use pbt_dsl::{Ports, ServiceConfig, Spec};
+use pbt_runner::{Launch, Process};
+
+use crate::RunOptions;
+
+/// Makes a fresh, ready service for every test case.
+pub type Factory<'a> = Box<dyn FnMut() -> Ports + 'a>;
+
+/// What a run tested against, for the report.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum SetupError {
+    /// The specification or the options do not allow the run (exit 2).
+    Spec(String),
+    /// The service could not be set up (exit 3).
+    Setup(String),
+}
+
+/// A test case's service could not be set up during a run. The factory panics with this payload, which
+/// `run` reports with exit code 3.
+#[derive(Debug, Clone)]
+pub struct SetupFailure(pub String);
+
+static NEXT_SNAPSHOT: AtomicUsize = AtomicUsize::new(0);
+
+/// Prepares the service and returns a factory that gives a fresh, ready service for each test case.
+pub fn sut_factory<'a>(
+    spec: &'a Spec,
+    dir: &Path,
+    options: &RunOptions,
+) -> Result<(Factory<'a>, Setup), SetupError> {
+    let service = spec.service().clone();
+    let Some(&(_, port)) = service.ports.first() else {
+        return Err(SetupError::Spec(format!(
+            "`{}` declares no port",
+            service.name
+        )));
+    };
+    if options.free_ports && !options.no_isolation {
+        return Err(SetupError::Spec(
+            "--free-ports only applies with --no-isolation".into(),
+        ));
+    }
+    if options.no_isolation {
+        process(spec, service, dir, options)
+    } else {
+        vm(spec, service, port, dir, options)
+    }
+}
+
+fn process<'a>(
+    spec: &'a Spec,
+    service: ServiceConfig,
+    dir: &Path,
+    options: &RunOptions,
+) -> Result<(Factory<'a>, Setup), SetupError> {
+    if service.command.is_none() {
+        return Err(SetupError::Spec(format!(
+            "`{}` has no `command`. Without a VM the service runs as a host process, and the image's own command is not available there",
+            service.name
+        )));
+    }
+    if options.free_ports && !service.mentions_ports() {
+        return Err(SetupError::Spec(format!(
+            "--free-ports needs `{}`'s `command` or `env` to use its port by name, such as \"{{{}}}\"",
+            service.name, service.ports[0].0
+        )));
+    }
+    let cwd = host_workdir(&service, dir)?;
+    let free_ports = options.free_ports;
+    let extra = options.extra_args.clone();
+    let factory = move || {
+        let ports: BTreeMap<String, u16> = if free_ports {
+            service
+                .ports
+                .iter()
+                .map(|(name, _)| {
+                    let p = pbt_runner::free_port().unwrap_or_else(|e| {
+                        std::panic::panic_any(SetupFailure(format!("no free port: {e}")))
+                    });
+                    (name.clone(), p)
+                })
+                .collect()
+        } else {
+            service.port_numbers()
+        };
+        let mut argv = service.command(&ports).expect("checked above");
+        argv.extend(extra.iter().cloned());
+        let launch = Launch {
+            argv,
+            cwd: cwd.clone(),
+            env: service.env(&ports),
+            port: ports[&service.ports[0].0],
+            ready_timeout: service.ready_timeout,
+        };
+        let process = Process::start(&launch)
+            .unwrap_or_else(|e| std::panic::panic_any(SetupFailure(e.to_string())));
+        spec.ports(Box::new(process))
+    };
+    Ok((
+        Box::new(factory),
+        Setup {
+            description: "no isolation: host processes, without effects or clock control".into(),
+        },
+    ))
+}
+
+/// The working directory on the host. A `workdir` inside a layer's path is that place in the layer's
+/// directory; a relative one is relative to the specification's directory.
+fn host_workdir(service: &ServiceConfig, dir: &Path) -> Result<PathBuf, SetupError> {
+    let Some(workdir) = &service.workdir else {
+        return Ok(dir.to_path_buf());
+    };
+    if !workdir.starts_with('/') {
+        return Ok(dir.join(workdir));
+    }
+    for (layer_dir, at) in &service.layers {
+        let at = at.trim_end_matches('/');
+        if let Some(rest) = workdir.strip_prefix(at)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return Ok(dir.join(layer_dir).join(rest.trim_start_matches('/')));
+        }
+    }
+    Err(SetupError::Spec(format!(
+        "`workdir` {workdir} is not inside a `layer`, so it does not exist on the host"
+    )))
+}
+
+fn vm<'a>(
+    spec: &'a Spec,
+    service: ServiceConfig,
+    port: u16,
+    dir: &Path,
+    options: &RunOptions,
+) -> Result<(Factory<'a>, Setup), SetupError> {
+    if !cfg!(target_os = "macos") {
+        return Err(SetupError::Setup(
+            "there is no VM driver for this platform yet; use --no-isolation".into(),
+        ));
+    }
+    let setup = |e: String| SetupError::Setup(e);
+    let (vmm, guest) = vm_files().map_err(setup)?;
+    let cache = cache_dir(options);
+
+    eprintln!("{}: resolving {}", service.name, service.image);
+    let pinned = pbt_image::resolve(&service.image)
+        .map_err(|e| setup(format!("image {}: {e}", service.image)))?;
+    let layers: Vec<pbt_image::Layer> = service
+        .layers
+        .iter()
+        .map(|(d, at)| pbt_image::Layer {
+            dir: dir.join(d),
+            prefix: at.trim_start_matches('/').to_string(),
+        })
+        .collect();
+    eprintln!("{}: preparing {pinned}", service.name);
+    let image = pbt_image::prepare(&pinned, "linux/arm64", &layers, &cache.join("images"))
+        .map_err(|e| setup(format!("image {pinned}: {e}")))?;
+
+    let ports = service.port_numbers();
+    let mut argv = service.command(&ports).unwrap_or_else(|| image.cmd.clone());
+    argv.extend(options.extra_args.iter().cloned());
+    if argv.is_empty() {
+        return Err(SetupError::Spec(format!(
+            "the image {pinned} has no start command, so `{}` needs a `command`",
+            service.name
+        )));
+    }
+    let mut env: Vec<String> = image.env.clone();
+    for (name, value) in service.env(&ports) {
+        env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != name);
+        env.push(format!("{name}={value}"));
+    }
+    let cwd = service.workdir.clone().unwrap_or(image.working_dir.clone());
+
+    let vms = cache.join("vm");
+    std::fs::create_dir_all(&vms).map_err(|e| setup(format!("{}: {e}", vms.display())))?;
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT_SNAPSHOT.fetch_add(1, Ordering::SeqCst)
+    );
+    let config = pbt_vm::VmConfig {
+        vmm,
+        kernel: guest.join("Image"),
+        initrd: guest.join("initrd.cpio.gz"),
+        cpus: 1,
+        memory_mib: 256,
+        machine_id: vms.join(format!("{id}.machine-id")),
+        disks: image.layers.clone(),
+    };
+    let start = pbt_vm::Start {
+        argv,
+        cwd: Some(cwd),
+        env,
+        port,
+        ready_timeout: service.ready_timeout,
+    };
+    let state = vms.join(format!("{id}.vzstate"));
+    eprintln!("{}: starting the service and saving the VM", service.name);
+    pbt_vm::Vm::snapshot(&config, &start, &state)
+        .map_err(|e| setup(format!("the service did not start: {e}")))?;
+
+    let saved = Saved {
+        files: vec![state, config.machine_id.clone()],
+    };
+    let factory = move || {
+        let state = &saved.files[0];
+        let vm = pbt_vm::Vm::restore(&config, state, Vec::new()).unwrap_or_else(|e| {
+            std::panic::panic_any(SetupFailure(format!("restore {}: {e}", state.display())))
+        });
+        spec.ports(Box::new(vm))
+    };
+    Ok((
+        Box::new(factory),
+        Setup {
+            description: format!("image {pinned}"),
+        },
+    ))
+}
+
+/// A saved VM's files, removed when the run that made them is over.
+struct Saved {
+    files: Vec<PathBuf>,
+}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        for f in &self.files {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// The VM driver and the directory with the guest kernel and initrd: from `PBT_VMM` and `PBT_GUEST`, or
+/// the development locations (ADR 0014).
+fn vm_files() -> Result<(PathBuf, PathBuf), String> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let vmm = std::env::var_os("PBT_VMM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join("target/debug/pbt-vmm"));
+    let guest = std::env::var_os("PBT_GUEST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo.join("guest/out"));
+    if !vmm.exists() {
+        return Err(format!(
+            "the VM driver {} does not exist; build it with `devbox run build-vmm`, or set PBT_VMM",
+            vmm.display()
+        ));
+    }
+    if !guest.join("Image").exists() || !guest.join("initrd.cpio.gz").exists() {
+        return Err(format!(
+            "the guest kernel and initrd are not in {}; build them with `devbox run build-guest`, or set PBT_GUEST",
+            guest.display()
+        ));
+    }
+    Ok((vmm, guest))
+}
+
+fn cache_dir(options: &RunOptions) -> PathBuf {
+    options
+        .cache
+        .clone()
+        .or_else(|| std::env::var_os("PBT_CACHE").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").map_or(PathBuf::from("."), PathBuf::from);
+            home.join(".cache/pbt")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn service(workdir: Option<&str>) -> ServiceConfig {
+        ServiceConfig {
+            name: "s".into(),
+            image: "i".into(),
+            layers: vec![(".".into(), "/sut".into())],
+            workdir: workdir.map(Into::into),
+            command: None,
+            env: Vec::new(),
+            ports: vec![("api".into(), 1)],
+            ready_timeout: std::time::Duration::from_secs(1),
+        }
+    }
+
+    #[test]
+    fn a_workdir_inside_a_layer_is_the_layer_directory_on_the_host() {
+        let dir = Path::new("/spec");
+        assert_eq!(host_workdir(&service(None), dir).unwrap(), dir);
+        assert_eq!(
+            host_workdir(&service(Some("/sut")), dir).unwrap(),
+            Path::new("/spec/.")
+        );
+        assert_eq!(
+            host_workdir(&service(Some("/sut/app")), dir).unwrap(),
+            Path::new("/spec/./app")
+        );
+        assert_eq!(
+            host_workdir(&service(Some("run")), dir).unwrap(),
+            Path::new("/spec/run")
+        );
+        assert!(host_workdir(&service(Some("/sutx")), dir).is_err());
+        assert!(host_workdir(&service(Some("/opt")), dir).is_err());
+    }
+}

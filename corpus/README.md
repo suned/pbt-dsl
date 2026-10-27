@@ -24,8 +24,9 @@ Two kinds of test use the corpus:
   devbox run test-vm                                      # every test case in a microVM (macOS)
   ```
 
-  In a VM, the service runs in the OCI image named by `image` in `expected.json`, with the entry's files
-  at `/sut` ([ADR 0010](../docs/adr/0010-package-suts-as-oci-images.md)).
+  The service is set up by the specification's `service` block, through the same code as `pbt run`
+  ([ADR 0013](../docs/adr/0013-run-configuration.md)): in a VM from its OCI image, or as a host process
+  with free ports. The tests select a variant by appending `--variant <name>` to the block's `command`.
 
 - **Each entry's self-check** (`test_*.py`), which replays the recorded minimal cases to confirm that
   `expected.json` is right. It checks the corpus, not the framework.

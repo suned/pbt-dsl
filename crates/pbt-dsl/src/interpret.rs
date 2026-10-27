@@ -7,7 +7,7 @@ use pbt_runner::Sut;
 use pbt_runtime::stateful::StateMachine;
 use pbt_runtime::{Choices, Kind, Violation};
 
-use crate::check::{self, ActionDef, Program, Update};
+use crate::check::{self, ActionDef, Program, ServiceConfig, Update};
 use crate::diag;
 use crate::parser;
 use crate::protocol::http;
@@ -70,8 +70,8 @@ impl Spec {
         Spec::parse(&path.display().to_string(), &src)
     }
 
-    /// The name of the service the specification describes.
-    pub fn service(&self) -> &str {
+    /// The service the specification describes, and how to set it up (ADR 0013).
+    pub fn service(&self) -> &ServiceConfig {
         &self.program.service
     }
 
@@ -121,6 +121,9 @@ struct EvalError(String);
 fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
     Ok(match &e.kind {
         ExprKind::Num(n) => Value::Num(*n),
+        ExprKind::List(_) | ExprKind::Duration(..) => {
+            unreachable!("checked: lists and durations appear only in the service block")
+        }
         ExprKind::Name(n) => env.lookup(n).clone(),
         ExprKind::EmptyMap => Value::Map(BTreeMap::new()),
         ExprKind::Str(parts) => Value::Text(interpolate(parts, env, |s| s.to_string())?),
@@ -180,8 +183,14 @@ fn interpolate(
     Ok(out)
 }
 
+/// A mistake in the specification that only shows while it runs, such as `store[key]` for a key that is
+/// not in `store`. It stops the run as a panic with this payload, so that a caller can report it as a
+/// problem with the specification rather than with the service.
+#[derive(Debug, Clone)]
+pub struct SpecMistake(pub String);
+
 fn spec_error(action: &str, e: EvalError) -> ! {
-    panic!("mistake in the specification, in `{action}`: {}", e.0)
+    std::panic::panic_any(SpecMistake(format!("in `{action}`: {}", e.0)))
 }
 
 impl StateMachine for Spec {

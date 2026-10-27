@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -51,7 +52,24 @@ struct Config {
     cmd: Option<Vec<String>>,
 }
 
-/// Prepares `reference` (which must be pinned by digest) for `platform`, such as `linux/arm64`, with
+/// Pins `reference` to a digest. A reference that already names a digest is returned as it is. A tag is
+/// resolved through the registry to the digest it names now (for a multi-platform image, the index's
+/// digest), and returned as `name:tag@digest` (ADR 0013).
+pub fn resolve(reference: &str) -> io::Result<String> {
+    if reference.contains('@') {
+        return Ok(reference.to_string());
+    }
+    let out = run(Command::new("crane").args(["digest", reference]))?;
+    let digest = String::from_utf8_lossy(&out).trim().to_string();
+    if !digest.starts_with("sha256:") {
+        return Err(io::Error::other(format!(
+            "could not resolve {reference}: {digest:?}"
+        )));
+    }
+    Ok(format!("{reference}@{digest}"))
+}
+
+/// Prepares `reference` (which must be pinned by digest; see `resolve`) for `platform`, such as `linux/arm64`, with
 /// `extra` layers on top, caching under `cache`.
 pub fn prepare(
     reference: &str,
@@ -85,7 +103,7 @@ pub fn prepare(
             .args(["export", "--platform", platform, reference, "-"])
             .stdout(Stdio::piped())
             .spawn()?;
-        let tmp = base.with_extension("erofs.tmp");
+        let tmp = temporary(&base);
         let status = Command::new("mkfs.erofs")
             .args(REPRODUCIBLE)
             .arg("--tar=f")
@@ -126,7 +144,7 @@ fn directory_layer(layer: &Layer, cache: &Path) -> io::Result<PathBuf> {
     if path.exists() {
         return Ok(path);
     }
-    let tmp = path.with_extension("erofs.tmp");
+    let tmp = temporary(&path);
     let mut mkfs = Command::new("mkfs.erofs")
         .args(REPRODUCIBLE)
         .arg("--tar=f")
@@ -206,8 +224,19 @@ fn run(command: &mut Command) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// A temporary name next to `path`, unique to this writer, to be renamed to `path` once complete. Several
+/// runs may prepare the same image at once; with a shared temporary name, one would rename a file that
+/// another is still writing.
+fn temporary(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}-{n}.tmp", std::process::id()));
+    PathBuf::from(name)
+}
+
 fn write_atomically(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = temporary(path);
     fs::write(&tmp, data)?;
     fs::rename(tmp, path)
 }

@@ -43,11 +43,33 @@ fn comments(out: &mut String, comments: &[String], indent: &str) {
 
 fn item(out: &mut String, kind: &ItemKind) {
     match kind {
-        ItemKind::Service { name, ports } => {
+        ItemKind::Service {
+            name,
+            entries,
+            trailing,
+        } => {
             out.push_str(&format!("service {} {{\n", name.name));
-            for p in ports {
-                out.push_str(&format!("  port {}\n", p.name));
+            // A fixed order, so that every service block reads the same way. Comments move with their entry.
+            let mut entries: Vec<&ServiceEntry> = entries.iter().collect();
+            entries.sort_by_key(|e| ENTRY_ORDER.iter().position(|w| *w == e.kind.word()));
+            for e in entries {
+                comments(out, &e.comments, "  ");
+                let line = match &e.kind {
+                    EntryKind::Image(v)
+                    | EntryKind::Workdir(v)
+                    | EntryKind::Command(v)
+                    | EntryKind::ReadyTimeout(v) => format!("{} = {}", e.kind.word(), expr(v)),
+                    EntryKind::Layer { dir, at } => format!("layer {} at {}", expr(dir), expr(at)),
+                    EntryKind::Env { name, value } => {
+                        format!("env {} = {}", name.name, expr(value))
+                    }
+                    EntryKind::Port { name, number } => {
+                        format!("port {} = {}", name.name, expr(number))
+                    }
+                };
+                out.push_str(&format!("  {line}\n"));
             }
+            comments(out, trailing, "  ");
             out.push_str("}\n");
         }
         ItemKind::State { name, init } => {
@@ -71,6 +93,16 @@ fn item(out: &mut String, kind: &ItemKind) {
         }
     }
 }
+
+const ENTRY_ORDER: &[&str] = &[
+    "image",
+    "layer",
+    "workdir",
+    "command",
+    "env",
+    "port",
+    "ready_timeout",
+];
 
 fn source(s: &Source) -> String {
     match &s.kind {
@@ -167,6 +199,11 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         ExprKind::Name(n) => n.clone(),
         ExprKind::EmptyMap => "empty map".into(),
         ExprKind::Count(inner) => format!("count({})", expr(inner)),
+        ExprKind::List(items) => {
+            let items: Vec<String> = items.iter().map(expr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        ExprKind::Duration(n, unit) => format!("{n}{}", unit.as_str()),
         ExprKind::Index(m, k) => format!("{}[{}]", prec_expr(m, POSTFIX), expr(k)),
         ExprKind::Not(inner) => format!("not {}", prec_expr(inner, NOT)),
         ExprKind::Binary(op, l, r) => {
@@ -226,8 +263,8 @@ mod tests {
 
     #[test]
     fn messy_input_becomes_canonical() {
-        let messy = "// A store.\nservice s{port api}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){request http PUT \"/kv/{key}\" on api with body key\nwhen key in a->expect status 200,body \"\"\n// New keys.\notherwise->expect status 201\nafterwards a[key]=key}\ninvariant size{request http GET \"/size\" on api\nexpect status 200, body \"{count(a)}\"}\n";
-        let want = "// A store.\nservice s {\n  port api\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  request http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant size {\n  request http GET \"/size\" on api\n  expect status 200, body \"{count(a)}\"\n}\n";
+        let messy = "// A store.\nservice s{port api=1 image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){request http PUT \"/kv/{key}\" on api with body key\nwhen key in a->expect status 200,body \"\"\n// New keys.\notherwise->expect status 201\nafterwards a[key]=key}\ninvariant size{request http GET \"/size\" on api\nexpect status 200, body \"{count(a)}\"}\n";
+        let want = "// A store.\nservice s {\n  image = \"i\"\n  port api = 1\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  request http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant size {\n  request http GET \"/size\" on api\n  expect status 200, body \"{count(a)}\"\n}\n";
         assert_eq!(fmt(messy), want);
         assert_eq!(fmt(want), want);
     }

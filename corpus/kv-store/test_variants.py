@@ -47,8 +47,7 @@ class Model:
 
 class Server:
     def __init__(self, variant: str) -> None:
-        argv = [a.format(port=0, variant=variant) for a in MANIFEST["start"]]
-        argv[0] = sys.executable
+        argv = [sys.executable, "server.py", "--port", "0", "--variant", variant]
         self.proc = subprocess.Popen(argv, cwd=HERE, stdout=subprocess.PIPE, text=True)
         line = self.proc.stdout.readline()
         if not line.startswith("listening on "):

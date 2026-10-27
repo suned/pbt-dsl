@@ -4,16 +4,17 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use pbt_agent_proto::{CONTROL_PORT, Change, FORWARD_PORT, FileEffect, Reply, Request, WORK_DIR};
 
@@ -175,17 +176,33 @@ fn handle(request: Request) -> io::Result<Reply> {
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             }
         }
-        Request::Spawn { argv, cwd, env } => {
-            let mut child = command(&argv, cwd, &env)?.stdout(Stdio::piped()).spawn()?;
-            let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-            let first = lines.next().transpose()?.unwrap_or_default();
-            thread::spawn(move || for _ in lines {});
+        Request::Spawn {
+            argv,
+            cwd,
+            env,
+            ports,
+            ready_timeout_ms,
+        } => {
+            let mut child = command(&argv, cwd, &env)?
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let output = Arc::new(Mutex::new(Vec::new()));
+            for stream in [
+                Box::new(child.stdout.take().expect("piped stdout")) as Box<dyn Read + Send>,
+                Box::new(child.stderr.take().expect("piped stderr")),
+            ] {
+                let output = Arc::clone(&output);
+                thread::spawn(move || keep_tail(stream, &output));
+            }
+            let ready =
+                wait_until_ready(&mut child, &ports, Duration::from_millis(ready_timeout_ms));
             SUTS.lock().expect("SUT list").push(child);
-            let port = first
-                .strip_prefix("listening on ")
-                .and_then(|p| p.trim().parse().ok())
-                .ok_or_else(|| io::Error::other(format!("unexpected first line {first:?}")))?;
-            Reply::Spawned { port }
+            if let Err(why) = ready {
+                let output = String::from_utf8_lossy(&output.lock().expect("output")).into_owned();
+                return Err(io::Error::other(format!("{why}. Its output:\n{output}")));
+            }
+            Reply::Ready
         }
         Request::FileEffects => {
             let (upper, lowers) = match *ROOT_LAYERS.lock().expect("root layers") {
@@ -205,6 +222,53 @@ fn handle(request: Request) -> io::Result<Reply> {
             Reply::Done
         }
     })
+}
+
+/// How much of a SUT's output is kept for error messages.
+const OUTPUT_TAIL: usize = 64 * 1024;
+
+/// Reads `stream` to its end, keeping the last `OUTPUT_TAIL` bytes in `tail`.
+fn keep_tail(mut stream: Box<dyn Read + Send>, tail: &Mutex<Vec<u8>>) {
+    let mut buf = [0; 4096];
+    while let Ok(n @ 1..) = stream.read(&mut buf) {
+        let mut tail = tail.lock().expect("output");
+        tail.extend_from_slice(&buf[..n]);
+        let excess = tail.len().saturating_sub(OUTPUT_TAIL);
+        tail.drain(..excess);
+    }
+}
+
+/// Waits until every port accepts a connection, the SUT exits, or `timeout` passes.
+fn wait_until_ready(child: &mut Child, ports: &[u16], timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut waiting: Vec<u16> = ports.to_vec();
+    loop {
+        // A connection to itself (the kernel chose the target port as the source) does not count.
+        waiting.retain(|&p| {
+            !TcpStream::connect(("127.0.0.1", p))
+                .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
+        });
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let list = waiting
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "the service exited ({status}) before port {list} accepted connections"
+            ));
+        }
+        if Instant::now() > deadline {
+            return Err(format!(
+                "port {list} did not accept connections within {:?}",
+                timeout
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Mounts each disk as a read-only EROFS layer, stacks them with a tmpfs upper layer at `ROOT`, and gives

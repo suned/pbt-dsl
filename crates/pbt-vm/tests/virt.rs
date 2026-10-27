@@ -194,9 +194,11 @@ fn boot_and_restore_times() {
                 argv: vec!["/bin/probe-go".into(), "serve".into(), "8080".into()],
                 cwd: None,
                 env: vec![],
+                ports: vec![8080],
+                ready_timeout_ms: 5000,
             })
             .unwrap();
-        assert_eq!(spawned, Reply::Spawned { port: 8080 });
+        assert_eq!(spawned, Reply::Ready);
         vm.agent()
             .request(&Request::Forward { port: 8080 })
             .unwrap();
@@ -212,6 +214,8 @@ fn boot_and_restore_times() {
             argv: vec!["/bin/probe-go".into(), "serve".into(), "8080".into()],
             cwd: None,
             env: vec![],
+            ports: vec![8080],
+            ready_timeout_ms: 5000,
         })
         .unwrap();
     vm.agent()

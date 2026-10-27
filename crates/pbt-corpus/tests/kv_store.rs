@@ -8,20 +8,8 @@
 
 mod common;
 
-use std::time::Duration;
-
+use common::Mode;
 use pbt_corpus::expected::{Manifest, entry_dir};
-use pbt_runner::{Process, Sut};
-
-/// Starts a fresh SUT as a plain process for every test case.
-fn process(manifest: &Manifest, variant: &str) -> Box<dyn FnMut() -> Box<dyn Sut>> {
-    let (argv, dir) = (manifest.argv(variant), entry_dir("kv-store"));
-    Box::new(move || {
-        let process = Process::start(&argv, &dir, Duration::from_secs(10))
-            .unwrap_or_else(|e| panic!("start {argv:?}: {e}"));
-        Box::new(process) as Box<dyn Sut>
-    })
-}
 
 #[test]
 fn manifest_lists_exactly_the_tested_variants() {
@@ -41,25 +29,25 @@ fn manifest_lists_exactly_the_tested_variants() {
 
 #[test]
 fn correct() {
-    common::assert_no_violation(&process, "correct", 5, 100);
+    common::assert_no_violation(Mode::Process, "correct", 5, 100);
 }
 
 #[test]
 fn delete_noop() {
-    common::assert_caught(&process, "delete-noop", 500);
+    common::assert_caught(Mode::Process, "delete-noop", 500);
 }
 
 #[test]
 fn empty_value_crash() {
-    common::assert_caught(&process, "empty-value-crash", 500);
+    common::assert_caught(Mode::Process, "empty-value-crash", 500);
 }
 
 #[test]
 fn size_overcount() {
-    common::assert_caught(&process, "size-overcount", 500);
+    common::assert_caught(Mode::Process, "size-overcount", 500);
 }
 
 #[test]
 fn stale_overwrite() {
-    common::assert_caught(&process, "stale-overwrite", 500);
+    common::assert_caught(Mode::Process, "stale-overwrite", 500);
 }

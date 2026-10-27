@@ -16,12 +16,83 @@ use crate::syntax::*;
 /// A checked specification.
 #[derive(Debug, Clone)]
 pub struct Program {
-    pub service: String,
-    /// The service's one port (version 1 allows one).
+    pub service: ServiceConfig,
+    /// The service's one port (one is supported for now).
     pub port: String,
     pub states: Vec<(String, Expr)>,
     pub randoms: Vec<RandomDef>,
     pub actions: Vec<ActionDef>,
+}
+
+/// How to set up and start the service (ADR 0013).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceConfig {
+    pub name: String,
+    /// An image reference, by digest or by tag.
+    pub image: String,
+    /// Local directories added to the image: each directory, relative to the specification, and where it
+    /// appears in the service's filesystem.
+    pub layers: Vec<(String, String)>,
+    pub workdir: Option<String>,
+    pub command: Option<Vec<Template>>,
+    pub env: Vec<(String, Template)>,
+    pub ports: Vec<(String, u16)>,
+    pub ready_timeout: std::time::Duration,
+}
+
+/// A string in `command` or `env`, which may refer to ports by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Template(pub Vec<TemplatePart>);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplatePart {
+    Lit(String),
+    Port(String),
+}
+
+impl Template {
+    /// The string with each port replaced by its number in `ports`.
+    pub fn render(&self, ports: &BTreeMap<String, u16>) -> String {
+        self.0
+            .iter()
+            .map(|p| match p {
+                TemplatePart::Lit(s) => s.clone(),
+                TemplatePart::Port(name) => ports[name].to_string(),
+            })
+            .collect()
+    }
+
+    fn mentions_port(&self) -> bool {
+        self.0.iter().any(|p| matches!(p, TemplatePart::Port(_)))
+    }
+}
+
+impl ServiceConfig {
+    /// The declared port numbers, by name.
+    pub fn port_numbers(&self) -> BTreeMap<String, u16> {
+        self.ports.iter().cloned().collect()
+    }
+
+    /// The command with the given port numbers, if the specification sets one.
+    pub fn command(&self, ports: &BTreeMap<String, u16>) -> Option<Vec<String>> {
+        self.command
+            .as_ref()
+            .map(|c| c.iter().map(|t| t.render(ports)).collect())
+    }
+
+    /// The environment variables the specification sets, with the given port numbers.
+    pub fn env(&self, ports: &BTreeMap<String, u16>) -> Vec<(String, String)> {
+        self.env
+            .iter()
+            .map(|(n, t)| (n.clone(), t.render(ports)))
+            .collect()
+    }
+
+    /// Whether `command` or `env` refer to a port, so that the port number can be chosen at run time.
+    pub fn mentions_ports(&self) -> bool {
+        self.command.iter().flatten().any(Template::mentions_port)
+            || self.env.iter().any(|(_, t)| t.mentions_port())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +136,9 @@ pub enum Update {
     /// `k not in x`
     Remove(String, Expr),
 }
+
+/// How long a service may take to accept connections when `ready_timeout` is not set (ADR 0013).
+pub const DEFAULT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn check(file: &File) -> Result<Program, Vec<Diagnostic>> {
     let mut c = Checker::default();
@@ -148,7 +222,7 @@ impl Checker {
     }
 
     fn file(&mut self, file: &File) -> Program {
-        let mut service: Option<(String, Span)> = None;
+        let mut service: Option<(ServiceConfig, Span)> = None;
         let mut port: Option<String> = None;
         let mut seen: BTreeMap<String, &'static str> = BTreeMap::new();
         let mut declare = |c: &mut Checker, name: &Ident, what: &'static str| {
@@ -165,7 +239,7 @@ impl Checker {
         // Declarations first, so that order in the file does not matter.
         for item in &file.items {
             match &item.kind {
-                ItemKind::Service { name, ports } => {
+                ItemKind::Service { name, entries, .. } => {
                     if service.is_some() {
                         self.error(
                             name.span.clone(),
@@ -173,18 +247,14 @@ impl Checker {
                         );
                         continue;
                     }
-                    service = Some((name.name.clone(), name.span.clone()));
-                    for (i, p) in ports.iter().enumerate() {
-                        declare(self, p, "a port");
-                        if i == 1 {
-                            self.error(
-                                p.span.clone(),
-                                "version 1 supports one port per service (ADR 0012)",
-                            );
+                    for e in entries {
+                        if let EntryKind::Port { name, .. } = &e.kind {
+                            declare(self, name, "a port");
                         }
-                        self.ports.push(p.name.clone());
                     }
-                    port = ports.first().map(|p| p.name.clone());
+                    let config = self.service(name, entries);
+                    port = self.ports.first().cloned();
+                    service = Some((config, name.span.clone()));
                 }
                 ItemKind::State { name, .. } => {
                     declare(self, name, "a state");
@@ -237,15 +307,28 @@ impl Checker {
         let (service, service_span) = service.unwrap_or_else(|| {
             self.error(
                 0..0,
-                "a specification needs a `service` declaration, such as `service my_service { port api }`",
+                "a specification needs a `service` block, such as `service my_service { image = \"…\" port api = 8080 }`",
             );
-            (String::new(), 0..0)
+            let empty = ServiceConfig {
+                name: String::new(),
+                image: String::new(),
+                layers: Vec::new(),
+                workdir: None,
+                command: None,
+                env: Vec::new(),
+                ports: Vec::new(),
+                ready_timeout: DEFAULT_READY_TIMEOUT,
+            };
+            (empty, 0..0)
         });
         let port = port.unwrap_or_else(|| {
             if !actions.is_empty() {
                 self.error(
                     service_span,
-                    format!("`{service}` declares no port, so its actions cannot send requests; add `port <name>`"),
+                    format!(
+                        "`{}` declares no port, so its actions cannot send requests; add `port <name> = <number>`",
+                        service.name
+                    ),
                 );
             }
             String::new()
@@ -257,6 +340,206 @@ impl Checker {
             randoms,
             actions,
         }
+    }
+
+    /// Checks a `service` block and collects the service's setup.
+    fn service(&mut self, name: &Ident, entries: &[ServiceEntry]) -> ServiceConfig {
+        let mut config = ServiceConfig {
+            name: name.name.clone(),
+            image: String::new(),
+            layers: Vec::new(),
+            workdir: None,
+            command: None,
+            env: Vec::new(),
+            ports: Vec::new(),
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+        };
+        // Ports first, so that `command` and `env` can refer to them wherever they are written.
+        for e in entries {
+            if let EntryKind::Port { name: port, number } = &e.kind {
+                // Declared even when its number is wrong, so that its uses are not reported as well.
+                self.ports.push(port.name.clone());
+                let n = match number.kind {
+                    ExprKind::Num(n) if (1..=65535).contains(&n) => n as u16,
+                    ExprKind::Num(_) => {
+                        self.error(number.span.clone(), "a port number is between 1 and 65535");
+                        continue;
+                    }
+                    _ => {
+                        self.error(
+                            number.span.clone(),
+                            format!(
+                                "`port {}` needs a number, such as `port {} = 8080`",
+                                port.name, port.name
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                if !config.ports.is_empty() {
+                    self.error(
+                        port.span.clone(),
+                        "only one port per service is supported for now",
+                    );
+                }
+                config.ports.push((port.name.clone(), n));
+            }
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let mut env_names: Vec<&str> = Vec::new();
+        for e in entries {
+            let word = e.kind.word();
+            if !matches!(
+                e.kind,
+                EntryKind::Layer { .. } | EntryKind::Env { .. } | EntryKind::Port { .. }
+            ) {
+                if seen.contains(&word) {
+                    self.error(
+                        e.span.clone(),
+                        format!("there is already a `{word}` in this service"),
+                    );
+                    continue;
+                }
+                seen.push(word);
+            }
+            match &e.kind {
+                EntryKind::Image(v) => {
+                    if let Some(image) = self.literal(v, "the image", "\"python:3.12-alpine\"") {
+                        if image.is_empty() {
+                            self.error(v.span.clone(), "the image cannot be empty");
+                        }
+                        config.image = image;
+                    }
+                }
+                EntryKind::Layer { dir, at } => {
+                    let dir = self.literal(dir, "a layer's directory", "\".\"");
+                    let path = self.literal(at, "where a layer appears", "\"/app\"");
+                    if let Some(p) = &path
+                        && !p.starts_with('/')
+                    {
+                        self.error(at.span.clone(), "where a layer appears must be an absolute path, such as \"/app\"");
+                    }
+                    if let (Some(d), Some(p)) = (dir, path) {
+                        config.layers.push((d, p));
+                    }
+                }
+                EntryKind::Workdir(v) => {
+                    config.workdir = self.literal(v, "`workdir`", "\"/app\"");
+                }
+                EntryKind::Command(v) => match &v.kind {
+                    ExprKind::List(items) if !items.is_empty() => {
+                        let parts: Vec<Template> =
+                            items.iter().filter_map(|i| self.template(i)).collect();
+                        if parts.len() == items.len() {
+                            config.command = Some(parts);
+                        }
+                    }
+                    _ => self.error(
+                        v.span.clone(),
+                        "`command` is a list of strings, such as [\"./server\", \"--port\", \"{api}\"]",
+                    ),
+                },
+                EntryKind::Env { name, value } => {
+                    if env_names.contains(&name.name.as_str()) {
+                        self.error(name.span.clone(), format!("`{}` is already set", name.name));
+                        continue;
+                    }
+                    env_names.push(&name.name);
+                    if let Some(t) = self.template(value) {
+                        config.env.push((name.name.clone(), t));
+                    }
+                }
+                EntryKind::Port { .. } => {}
+                EntryKind::ReadyTimeout(v) => match v.kind {
+                    ExprKind::Duration(n, unit) => {
+                        config.ready_timeout = std::time::Duration::from_millis(n * unit.millis());
+                    }
+                    _ => self.error(v.span.clone(), "`ready_timeout` is a duration, such as `10s`"),
+                },
+            }
+        }
+        if config.image.is_empty() && !seen.contains(&"image") {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "`{}` needs an `image`, such as `image = \"python:3.12-alpine\"`",
+                    name.name
+                ),
+            );
+        }
+        config
+    }
+
+    /// A plain string, without `{…}`.
+    fn literal(&mut self, e: &Expr, what: &str, example: &str) -> Option<String> {
+        match &e.kind {
+            ExprKind::Str(parts) if parts.iter().all(|p| matches!(p, StrPart::Lit(_))) => Some(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        StrPart::Lit(s) => s.as_str(),
+                        StrPart::Interp(_) => unreachable!(),
+                    })
+                    .collect(),
+            ),
+            ExprKind::Str(_) => {
+                self.error(e.span.clone(), format!("`{{…}}` cannot be used in {what}"));
+                None
+            }
+            _ => {
+                self.error(
+                    e.span.clone(),
+                    format!("{what} must be a string, such as {example}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// A string in `command` or `env`, whose `{…}` parts may only name ports.
+    fn template(&mut self, e: &Expr) -> Option<Template> {
+        let ExprKind::Str(parts) = &e.kind else {
+            self.error(e.span.clone(), "expected a string");
+            return None;
+        };
+        let mut out = Vec::new();
+        let mut ok = true;
+        for p in parts {
+            match p {
+                StrPart::Lit(s) => out.push(TemplatePart::Lit(s.clone())),
+                StrPart::Interp(inner) => match &inner.kind {
+                    ExprKind::Name(n) if self.ports.contains(n) => {
+                        out.push(TemplatePart::Port(n.clone()))
+                    }
+                    ExprKind::Name(n) => {
+                        let known = self
+                            .ports
+                            .iter()
+                            .map(|p| format!("`{p}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let hint = if known.is_empty() {
+                            "the service declares no ports".to_string()
+                        } else {
+                            format!("the service's ports are {known}")
+                        };
+                        self.error(
+                            inner.span.clone(),
+                            format!("`{n}` is not a port of the service; {hint}"),
+                        );
+                        ok = false;
+                    }
+                    _ => {
+                        self.error(
+                            inner.span.clone(),
+                            "only a port name can be used inside `{…}` here, such as `{api}`",
+                        );
+                        ok = false;
+                    }
+                },
+            }
+        }
+        ok.then_some(Template(out))
     }
 
     fn random(&mut self, name: &Ident, sources: &[Source]) -> RandomDef {
@@ -667,6 +950,20 @@ impl Checker {
     fn infer(&mut self, e: &Expr, scope: &Scope) -> Ty {
         match &e.kind {
             ExprKind::Num(_) => Ty::Num,
+            ExprKind::List(_) => {
+                self.error(
+                    e.span.clone(),
+                    "lists can only be used in a service's `command`",
+                );
+                self.fresh()
+            }
+            ExprKind::Duration(..) => {
+                self.error(
+                    e.span.clone(),
+                    "durations can only be used for a service's `ready_timeout`",
+                );
+                self.fresh()
+            }
             ExprKind::Str(parts) => {
                 for p in parts {
                     if let StrPart::Interp(inner) = p {

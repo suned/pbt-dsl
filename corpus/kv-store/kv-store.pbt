@@ -1,6 +1,11 @@
 // An in-memory key-value store over HTTP.
 service kv_store {
-  port api
+  image = "python:3.12-alpine@sha256:5789aa194f757888f41fa3d48e14b6feaa1b57c0af0b56fcb1372d6474d3bff0"
+  layer "." at "/sut"
+  workdir = "/sut"
+  command = ["python3", "server.py", "--port", "{api}"]
+  port api = 8080
+  ready_timeout = 10s
 }
 
 state store = empty map

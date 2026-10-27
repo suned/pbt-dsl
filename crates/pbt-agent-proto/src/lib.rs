@@ -39,13 +39,17 @@ pub enum Request {
         #[serde(default)]
         env: Vec<String>,
     },
-    /// Starts a SUT like `Run`, and waits for it to print `listening on <port>`.
+    /// Starts a SUT like `Run`, and waits until every one of `ports` accepts a TCP connection on the
+    /// guest's loopback interface (ADR 0013). Fails if the SUT exits first or `ready_timeout_ms` passes,
+    /// with the SUT's output so far in the message.
     Spawn {
         argv: Vec<String>,
         #[serde(default)]
         cwd: Option<String>,
         #[serde(default)]
         env: Vec<String>,
+        ports: Vec<u16>,
+        ready_timeout_ms: u64,
     },
     /// Lists the changes made since boot: under the prepared root if there is one, otherwise under the work
     /// directory.
@@ -61,10 +65,18 @@ pub enum Request {
 pub enum Reply {
     Pong,
     Done,
-    Ran { status: i32, stdout: String },
-    Spawned { port: u16 },
-    FileEffects { effects: Vec<FileEffect> },
-    Error { message: String },
+    Ran {
+        status: i32,
+        stdout: String,
+    },
+    /// The spawned SUT accepts connections on all its ports.
+    Ready,
+    FileEffects {
+        effects: Vec<FileEffect>,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

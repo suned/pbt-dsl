@@ -2,12 +2,14 @@
 //! the parser never needs them. Comments are tokens, because the formatter keeps them.
 
 use crate::diag::Diagnostic;
-use crate::syntax::Span;
+use crate::syntax::{DurationUnit, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
     Ident(String),
     Num(i64),
+    /// A number with a unit, such as `10s`.
+    Duration(u64, DurationUnit),
     Str(Vec<StrTok>),
     /// A regular expression after `matching`, without its slashes.
     Regex(String),
@@ -121,10 +123,28 @@ impl Lexer<'_> {
                     while self.peek().is_some_and(|c| c.is_ascii_digit()) {
                         self.bump();
                     }
-                    let n = self.src[start..self.pos].parse().map_err(|_| {
+                    let n: i64 = self.src[start..self.pos].parse().map_err(|_| {
                         Diagnostic::new(start..self.pos, "this number is too large")
                     })?;
-                    self.push(Tok::Num(n), start);
+                    let unit_start = self.pos;
+                    while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                        self.bump();
+                    }
+                    let tok = match &self.src[unit_start..self.pos] {
+                        "" => Tok::Num(n),
+                        "ms" => Tok::Duration(n as u64, DurationUnit::Ms),
+                        "s" => Tok::Duration(n as u64, DurationUnit::S),
+                        "m" => Tok::Duration(n as u64, DurationUnit::M),
+                        unit => {
+                            return Err(Diagnostic::new(
+                                start..self.pos,
+                                format!(
+                                    "unknown unit `{unit}`; durations use `ms`, `s` or `m`, such as `10s`"
+                                ),
+                            ));
+                        }
+                    };
+                    self.push(tok, start);
                 }
                 c if c.is_ascii_alphabetic() || c == '_' => {
                     while self
@@ -309,6 +329,21 @@ mod tests {
     fn trailing_comments_are_rejected() {
         let e = lex("state x = 1 // no").unwrap_err();
         assert_eq!(e.message, "a comment must be on a line of its own");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(
+            toks("10s 500ms 2m 3"),
+            [
+                Tok::Duration(10, DurationUnit::S),
+                Tok::Duration(500, DurationUnit::Ms),
+                Tok::Duration(2, DurationUnit::M),
+                Tok::Num(3),
+                Tok::Eof
+            ]
+        );
+        assert!(lex("10h").is_err());
     }
 
     #[test]

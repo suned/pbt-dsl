@@ -29,7 +29,9 @@ pub struct Item {
 pub enum ItemKind {
     Service {
         name: Ident,
-        ports: Vec<Ident>,
+        entries: Vec<ServiceEntry>,
+        /// Comments before the closing brace.
+        trailing: Vec<String>,
     },
     State {
         name: Ident,
@@ -48,6 +50,40 @@ pub enum ItemKind {
         name: Ident,
         body: Block,
     },
+}
+
+/// One line of a `service` block: how the service is set up (ADR 0013).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServiceEntry {
+    pub comments: Vec<String>,
+    pub kind: EntryKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EntryKind {
+    Image(Expr),
+    Layer { dir: Expr, at: Expr },
+    Workdir(Expr),
+    Command(Expr),
+    Env { name: Ident, value: Expr },
+    Port { name: Ident, number: Expr },
+    ReadyTimeout(Expr),
+}
+
+impl EntryKind {
+    /// The entry's word, as written.
+    pub fn word(&self) -> &'static str {
+        match self {
+            EntryKind::Image(_) => "image",
+            EntryKind::Layer { .. } => "layer",
+            EntryKind::Workdir(_) => "workdir",
+            EntryKind::Command(_) => "command",
+            EntryKind::Env { .. } => "env",
+            EntryKind::Port { .. } => "port",
+            EntryKind::ReadyTimeout(_) => "ready_timeout",
+        }
+    }
 }
 
 /// `<name> from <random>` in an action's header.
@@ -134,6 +170,33 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
+    List(Vec<Expr>),
+    Duration(u64, DurationUnit),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationUnit {
+    Ms,
+    S,
+    M,
+}
+
+impl DurationUnit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DurationUnit::Ms => "ms",
+            DurationUnit::S => "s",
+            DurationUnit::M => "m",
+        }
+    }
+
+    pub fn millis(self) -> u64 {
+        match self {
+            DurationUnit::Ms => 1,
+            DurationUnit::S => 1_000,
+            DurationUnit::M => 60_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

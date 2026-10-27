@@ -13,7 +13,8 @@ mod random;
 pub mod syntax;
 mod value;
 
-pub use interpret::{Call, Model, Ports, Response, Spec};
+pub use check::{ServiceConfig, Template, TemplatePart};
+pub use interpret::{Call, Model, Ports, Response, Spec, SpecMistake};
 pub use value::Value;
 
 /// Parses `src` and returns it in canonical layout, or the rendered parse error. Formatting does not need

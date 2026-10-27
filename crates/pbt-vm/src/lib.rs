@@ -34,6 +34,9 @@ pub struct Start {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub env: Vec<String>,
+    /// The port the SUT listens on. It is ready once the port accepts connections (ADR 0013).
+    pub port: u16,
+    pub ready_timeout: Duration,
 }
 
 /// The kernel command line: the console, and the guest's static address on the VM network.
@@ -59,8 +62,8 @@ impl Vm {
         Ok(vm)
     }
 
-    /// Boots a VM, prepares the root from the image layers on its disks (if any), starts the SUT, forwards
-    /// its port, and saves the VM to `state`. Restoring `state` then gives a VM whose SUT is ready.
+    /// Boots a VM, prepares the root from the image layers on its disks (if any), starts the SUT, waits
+    /// until its port accepts connections, forwards the port, and saves the VM to `state`. Restoring `state` then gives a VM whose SUT is ready.
     pub fn snapshot(config: &VmConfig, start: &Start, state: &Path) -> io::Result<()> {
         let mut vm = Vm::boot(config, Vec::new())?;
         if !config.disks.is_empty() {
@@ -69,20 +72,20 @@ impl Vm {
                 .collect();
             expect_done(vm.agent().request(&Request::PrepareRoot { disks })?)?;
         }
-        let port = match vm.agent().request(&Request::Spawn {
+        match vm.agent().request(&Request::Spawn {
             argv: start.argv.clone(),
             cwd: start.cwd.clone(),
             env: start.env.clone(),
+            ports: vec![start.port],
+            ready_timeout_ms: start.ready_timeout.as_millis() as u64,
         })? {
-            Reply::Spawned { port } => port,
-            other => {
-                return Err(io::Error::other(format!(
-                    "start {:?}: {other:?}",
-                    start.argv
-                )));
+            Reply::Ready => {}
+            Reply::Error { message } => {
+                return Err(io::Error::other(format!("{:?}: {message}", start.argv)));
             }
-        };
-        expect_done(vm.agent().request(&Request::Forward { port })?)?;
+            other => return Err(io::Error::other(format!("{:?}: {other:?}", start.argv))),
+        }
+        expect_done(vm.agent().request(&Request::Forward { port: start.port })?)?;
         // Close the agent connection first, so that no host connection is open in the saved state: a
         // restored guest would otherwise start with a vsock connection whose host side no longer exists.
         vm.agent = None;

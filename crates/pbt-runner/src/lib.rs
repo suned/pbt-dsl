@@ -2,16 +2,15 @@
 //! stream to it. `Process` runs a SUT as a plain child process, without isolation; `pbt-vm` runs one in
 //! a microVM (ADR 0007).
 //!
-//! A process SUT must print `listening on <port>` as its first line on stdout (ADR 0006). Dropping a
-//! `Process` kills it.
+//! A SUT is ready once its port accepts connections (ADR 0013). Dropping a `Process` kills it.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::Path;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A byte stream to a SUT.
 pub trait Stream: Read + Write + Send {}
@@ -19,6 +18,9 @@ impl<T: Read + Write + Send> Stream for T {}
 
 /// How long a stream to a SUT may wait for the SUT before failing.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How much of a SUT's output is kept for error messages.
+const OUTPUT_TAIL: usize = 64 * 1024;
 
 /// A running SUT.
 pub trait Sut {
@@ -32,55 +34,145 @@ pub struct Process {
     addr: SocketAddr,
 }
 
+/// How to start a SUT as a host process.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+    /// Variables added to the host's environment.
+    pub env: Vec<(String, String)>,
+    pub port: u16,
+    pub ready_timeout: Duration,
+}
+
 impl Process {
-    pub fn start(argv: &[String], cwd: &Path, timeout: Duration) -> io::Result<Self> {
-        let (program, args) = argv
+    /// Starts the SUT and waits until its port accepts connections on 127.0.0.1. Fails if the port is
+    /// already in use, if the SUT exits first, or if `ready_timeout` passes; the error then carries the
+    /// SUT's output so far.
+    pub fn start(launch: &Launch) -> io::Result<Self> {
+        let (program, args) = launch
+            .argv
             .split_first()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
-        let mut child = Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
-
-        // Read the first line on a thread, so a SUT that never prints cannot block us past the timeout.
-        // The thread keeps draining stdout afterwards so the SUT never blocks on a full pipe.
-        let stdout = child.stdout.take().expect("piped stdout");
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut lines = BufReader::new(stdout).lines();
-            let _ = tx.send(lines.next());
-            for _ in lines {}
-        });
-
-        let port = match rx.recv_timeout(timeout) {
-            Ok(Some(Ok(line))) => parse_port(&line),
-            Ok(Some(Err(e))) => Err(e),
-            Ok(None) => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "SUT exited before listening",
-            )),
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "SUT did not announce its port",
-            )),
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, launch.port));
+        if accepts(addr) {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("port {} is already in use on this host", launch.port),
+            ));
+        }
+        // Spawning holds the lock that `free_port` binds under; see there.
+        let spawned = {
+            let _reserved = RESERVED.lock().expect("reserved ports");
+            Command::new(program)
+                .args(args)
+                .current_dir(&launch.cwd)
+                .envs(launch.env.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
         };
-        match port {
-            Ok(port) => Ok(Process {
-                child,
-                addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-            }),
-            Err(e) => {
+        let mut child =
+            spawned.map_err(|e| io::Error::new(e.kind(), format!("start {program}: {e}")))?;
+
+        // Drain the output on threads, so the SUT never blocks on a full pipe, keeping its tail.
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        for stream in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
+            let output = Arc::clone(&output);
+            thread::spawn(move || keep_tail(stream, &output));
+        }
+
+        let deadline = Instant::now() + launch.ready_timeout;
+        loop {
+            if accepts(addr) {
+                return Ok(Process { child, addr });
+            }
+            let why = if let Some(status) = child.try_wait()? {
+                format!(
+                    "the service exited ({status}) before port {} accepted connections",
+                    launch.port
+                )
+            } else if Instant::now() > deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                Err(e)
-            }
+                format!(
+                    "port {} did not accept connections within {:?}",
+                    launch.port, launch.ready_timeout
+                )
+            } else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            // Give the output threads a moment to collect the last of it.
+            thread::sleep(Duration::from_millis(50));
+            let output = String::from_utf8_lossy(&output.lock().expect("output")).into_owned();
+            return Err(io::Error::other(format!("{why}. Its output:\n{output}")));
         }
     }
 
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+}
+
+/// Whether something accepts connections at `addr`. On the loopback interface, connecting to a port in
+/// the ephemeral range that nothing listens on can succeed when the kernel picks the same port as the
+/// source: the socket connects to itself. That does not count.
+fn accepts(addr: SocketAddr) -> bool {
+    TcpStream::connect_timeout(&addr, Duration::from_millis(100))
+        .is_ok_and(|s| s.local_addr().ok() != s.peer_addr().ok())
+}
+
+/// Ports handed out by `free_port` whose `Process` is still running, so that two SUTs of this process
+/// (tests running in parallel) never get the same port before either has bound it.
+static RESERVED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// Where `free_port` looks: below the ephemeral ranges of macOS (49152–65535) and Linux (32768–60999),
+/// so that the operating system does not hand the port to an outgoing connection meanwhile.
+const FREE_PORTS: std::ops::Range<u16> = 20000..32768;
+
+static NEXT_CANDIDATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A port that is free on 127.0.0.1 right now, and not handed out to another SUT of this process. It stays
+/// reserved until the `Process` started on it is dropped.
+///
+/// Candidates are checked against the reserved ports before they are bound: binding a reserved port, even
+/// for a moment, would be a listener that another SUT's readiness check could mistake for its own.
+///
+/// The test bind holds the same lock as spawning a SUT. On macOS a socket is made close-on-exec by a
+/// second call after it is created, so a SUT spawned by another thread in between inherits it, and the
+/// port then stays bound in that SUT after this function has closed its copy.
+pub fn free_port() -> io::Result<u16> {
+    let span = u32::from(FREE_PORTS.end - FREE_PORTS.start);
+    let start = (std::process::id().wrapping_mul(7919))
+        .wrapping_add(NEXT_CANDIDATE.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+    let mut reserved = RESERVED.lock().expect("reserved ports");
+    for i in 0..span {
+        let port = FREE_PORTS.start + ((start.wrapping_add(i)) % span) as u16;
+        if reserved.contains(&port) {
+            continue;
+        }
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            reserved.push(port);
+            return Ok(port);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no free port between 20000 and 32767",
+    ))
+}
+
+fn keep_tail(mut stream: Box<dyn Read + Send>, tail: &Mutex<Vec<u8>>) {
+    let mut buf = [0; 4096];
+    while let Ok(n @ 1..) = stream.read(&mut buf) {
+        let mut tail = tail.lock().expect("output");
+        tail.extend_from_slice(&buf[..n]);
+        let excess = tail.len().saturating_sub(OUTPUT_TAIL);
+        tail.drain(..excess);
     }
 }
 
@@ -97,16 +189,9 @@ impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        RESERVED
+            .lock()
+            .expect("reserved ports")
+            .retain(|&p| p != self.addr.port());
     }
-}
-
-fn parse_port(line: &str) -> io::Result<u16> {
-    line.strip_prefix("listening on ")
-        .and_then(|p| p.trim().parse().ok())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected first line {line:?}"),
-            )
-        })
 }

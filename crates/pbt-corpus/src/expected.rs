@@ -8,11 +8,6 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
     pub service: String,
-    pub start: Vec<String>,
-    /// The OCI image the service runs in inside a VM, pinned by digest (ADR 0010). The entry's own files
-    /// are added to it at `/sut`.
-    #[serde(default)]
-    pub image: Option<String>,
     pub variants: BTreeMap<String, Variant>,
 }
 
@@ -48,13 +43,5 @@ impl Manifest {
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
-    }
-
-    /// The start command for `variant`. Port 0 makes the SUT pick a free port and announce it.
-    pub fn argv(&self, variant: &str) -> Vec<String> {
-        self.start
-            .iter()
-            .map(|a| a.replace("{port}", "0").replace("{variant}", variant))
-            .collect()
     }
 }

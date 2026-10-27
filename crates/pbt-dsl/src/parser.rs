@@ -138,18 +138,25 @@ impl<'a> Parser<'a> {
         if self.eat_word("service") {
             let name = self.ident("a service name")?;
             self.expect_tok(Tok::LBrace, "`{`")?;
-            let mut ports = Vec::new();
-            while self.eat_word("port") {
-                ports.push(self.ident("a port name")?);
+            let mut entries = Vec::new();
+            loop {
+                let comments = self.comments();
+                if self.peek().tok == Tok::RBrace {
+                    self.next();
+                    return Ok(ItemKind::Service {
+                        name,
+                        entries,
+                        trailing: comments,
+                    });
+                }
+                let start = self.peek().span.start;
+                let kind = self.service_entry()?;
+                entries.push(ServiceEntry {
+                    comments,
+                    kind,
+                    span: start..self.prev_end(),
+                });
             }
-            if !self.comments().is_empty() {
-                return Err(Diagnostic::new(
-                    self.tokens[self.pos - 1].span.clone(),
-                    "comments inside a service declaration are not supported",
-                ));
-            }
-            self.expect_tok(Tok::RBrace, "`port` or `}`")?;
-            Ok(ItemKind::Service { name, ports })
         } else if self.eat_word("state") {
             let name = self.ident("a state name")?;
             self.expect_tok(Tok::Eq, "`=`")?;
@@ -189,6 +196,66 @@ impl<'a> Parser<'a> {
         } else {
             Err(self.unexpected("`service`, `state`, `random`, `action` or `invariant`"))
         }
+    }
+
+    fn service_entry(&mut self) -> Result<EntryKind> {
+        let word = match &self.peek().tok {
+            Tok::Ident(w) => w.clone(),
+            _ => String::new(),
+        };
+        let value = |p: &mut Self| -> Result<Expr> {
+            p.expect_tok(Tok::Eq, "`=`")?;
+            p.expr()
+        };
+        let kind = match word.as_str() {
+            "image" => {
+                self.next();
+                EntryKind::Image(value(self)?)
+            }
+            "layer" => {
+                self.next();
+                let dir = self.expr()?;
+                self.expect_word("at")?;
+                EntryKind::Layer {
+                    dir,
+                    at: self.expr()?,
+                }
+            }
+            "workdir" => {
+                self.next();
+                EntryKind::Workdir(value(self)?)
+            }
+            "command" => {
+                self.next();
+                EntryKind::Command(value(self)?)
+            }
+            "env" => {
+                self.next();
+                let name = self.ident("an environment variable name")?;
+                EntryKind::Env {
+                    name,
+                    value: value(self)?,
+                }
+            }
+            "port" => {
+                self.next();
+                let name = self.ident("a port name")?;
+                EntryKind::Port {
+                    name,
+                    number: value(self)?,
+                }
+            }
+            "ready_timeout" => {
+                self.next();
+                EntryKind::ReadyTimeout(value(self)?)
+            }
+            _ => {
+                return Err(self.unexpected(
+                    "`image`, `layer`, `workdir`, `command`, `env`, `port`, `ready_timeout` or `}`",
+                ));
+            }
+        };
+        Ok(kind)
     }
 
     fn source(&mut self) -> Result<Source> {
@@ -388,6 +455,23 @@ impl<'a> Parser<'a> {
                     kind: inner.kind,
                     span: t.span.start..end,
                 });
+            }
+            Tok::Duration(n, unit) => {
+                self.next();
+                ExprKind::Duration(*n, *unit)
+            }
+            Tok::LBracket => {
+                self.next();
+                let mut items = Vec::new();
+                while self.peek().tok != Tok::RBracket {
+                    items.push(self.expr()?);
+                    if self.peek().tok != Tok::Comma {
+                        break;
+                    }
+                    self.next();
+                }
+                self.expect_tok(Tok::RBracket, "`,` or `]`")?;
+                ExprKind::List(items)
             }
             Tok::Ident(w) if w == "empty" => {
                 self.next();

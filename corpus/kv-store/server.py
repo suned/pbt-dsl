@@ -9,7 +9,13 @@ import re
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VARIANTS = ("correct", "empty-value-crash", "delete-noop", "stale-overwrite", "size-overcount")
+VARIANTS = (
+    "correct",
+    "empty-value-crash",
+    "delete-noop",
+    "stale-overwrite",
+    "size-overcount",
+)
 KEY = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 VARIANT = "correct"
@@ -79,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
             return (200, str(size)) if method == "GET" else (405, "")
         if not self.path.startswith("/kv/"):
             return 404, ""
-        key = self.path[len("/kv/"):]
+        key = self.path[len("/kv/") :]
         if not KEY.fullmatch(key):
             raise BadRequest
         if method == "PUT":
