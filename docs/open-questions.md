@@ -67,7 +67,10 @@ starting points, not recommendations.
   written in, and when. Non-Rust targets (a static Go binary, glibc and musl binaries, Node, the JVM)
   exercise interception paths that Rust alone does not. Each one adds build and maintenance cost. The first
   entry is in Python ([ADR 0006](adr/0006-layout-of-a-reference-corpus-entry.md)). Which runtimes come next,
-  and when, is still open.
+  and when, is still open. Packaging is part of the same question: so far every entry adds its source to a
+  published interpreter image, and none is a binary built on the host and added with `layer`, or an image
+  built for the service. Testing several toolchains and packaging styles side by side, as one effort, may
+  serve better than spreading them over entries chosen for other reasons.
 - **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
   contributors on macOS run the corpus locally. Depends on the host platform question above.
 

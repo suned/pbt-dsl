@@ -1,0 +1,79 @@
+{
+  "service": "accounts",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "zero-deposit": {
+      "description": "The amount check uses < 0 instead of <= 0, so a deposit of 0 is accepted.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "open" },
+        { "op": "deposit", "account": 1, "amount": 0 }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": { "status": 400, "body": { "error": "invalid_amount" } },
+        "observed": { "status": 200, "body": { "balance": 0 } }
+      }
+    },
+    "exact-withdraw": {
+      "description": "The funds check uses >= instead of >, so withdrawing the whole balance is refused.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "open" },
+        { "op": "deposit", "account": 1, "amount": 1 },
+        { "op": "withdraw", "account": 1, "amount": 1 }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 200, "body": { "balance": 0 } },
+        "observed": { "status": 409, "body": { "error": "insufficient_funds" } }
+      }
+    },
+    "self-transfer": {
+      "description": "A transfer reads both balances before writing either, so a transfer to the same account adds the amount to it.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "open" },
+        { "op": "deposit", "account": 1, "amount": 1 },
+        { "op": "transfer", "from": 1, "to": 1, "amount": 1 }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 200, "body": { "from_balance": 1, "to_balance": 1 } },
+        "observed": { "status": 200, "body": { "from_balance": 2, "to_balance": 2 } }
+      }
+    },
+    "reused-id": {
+      "description": "A new account's id is the number of open accounts plus one, so after a close it can be the id of an open account.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "open" },
+        { "op": "open" },
+        { "op": "close", "account": 1 },
+        { "op": "open" }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": { "status": 201, "body": { "id": "new", "balance": 0 } },
+        "observed": { "status": 201, "body": { "id": 2, "balance": 0 } }
+      }
+    },
+    "thousands": {
+      "description": "Balances of 1000 or more are returned as text with a thousands separator, such as \"1,000\".",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "open" },
+        { "op": "deposit", "account": 1, "amount": 1000 }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": { "status": 200, "body": { "balance": 1000 } },
+        "observed": { "status": 200, "body": { "balance": "1,000" } }
+      }
+    }
+  }
+}

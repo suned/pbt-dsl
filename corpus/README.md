@@ -7,6 +7,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | Entry | Exercises | Language |
 |---|---|---|
 | [`kv-store`](kv-store/SPEC.md) | stateful model, actions, invariant | Python (stdlib) |
+| [`accounts`](accounts/SPEC.md) | JSON bodies, numbers, ids assigned by the service, actions on two accounts | Python (stdlib) |
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.
