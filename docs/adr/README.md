@@ -52,3 +52,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0013](0013-run-configuration.md) | Run configuration | Accepted |
 | [0014](0014-command-line-interface.md) | Command-line interface | Accepted |
 | [0015](0015-syntax-of-the-dsl-version-2.md) | Syntax of the DSL, version 2 | Accepted |
+| [0016](0016-test-command-line-programs-as-well-as-network-services.md) | Test command-line programs as well as network services | Proposed |

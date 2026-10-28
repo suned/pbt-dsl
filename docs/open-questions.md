@@ -65,6 +65,10 @@ starting points, not recommendations.
 
 - **Adapter interface.** The boundary between the runtime and adapters, so new protocols (gRPC, WebSocket)
   can be added without changing the core.
+- **Command-line programs as SUTs.** Whether the framework tests non-interactive command-line programs
+  (one action per invocation: arguments, input and files in; exit status, output streams and file effects
+  out) as well as network services, which would let `pbt` test itself. ADR 0003 allows only network
+  protocols. [ADR 0016](adr/0016-test-command-line-programs-as-well-as-network-services.md) proposes it.
 
 ## Verification of the framework
 
