@@ -259,13 +259,13 @@ impl Lexer<'_> {
                             Some('"') => {
                                 return Err(Diagnostic::new(
                                     self.pos - 1..self.pos,
-                                    "strings inside `{…}` are not supported",
+                                    "strings inside `{…}` are not supported. `{` starts an interpolation, such as `{key}`; for a literal `{`, write `\\{`",
                                 ));
                             }
                             None | Some('\n') => {
                                 return Err(Diagnostic::new(
                                     at..self.pos,
-                                    "this `{` has no closing `}`",
+                                    "this `{` has no closing `}`. `{` starts an interpolation, such as `{key}`; for a literal `{`, write `\\{`",
                                 ));
                             }
                             Some(_) => {}

@@ -1,27 +1,30 @@
 //! The canonical layout (ADR 0012): two-space indentation, a blank line between declarations (consecutive
-//! `state` lines and consecutive `random` lines stay together), one rule per line with the `->` of an
+//! `state` lines and consecutive `random` lines stay together, unless the author separated them with a
+//! blank line), one rule per line with the `->` of an
 //! action's rules aligned, and comments kept on their own lines.
 
 use crate::syntax::*;
 
-pub fn file(f: &File) -> String {
+/// Lays out `f`, which was parsed from `src`.
+pub fn file(f: &File, src: &str) -> String {
     let mut out = String::new();
-    let mut prev: Option<&ItemKind> = None;
+    let mut prev: Option<&Item> = None;
     for item in &f.items {
         if let Some(p) = prev {
             let grouped = item.comments.is_empty()
                 && matches!(
-                    (p, &item.kind),
+                    (&p.kind, &item.kind),
                     (ItemKind::State { .. }, ItemKind::State { .. })
                         | (ItemKind::Random { .. }, ItemKind::Random { .. })
-                );
+                )
+                && !src[p.span.end..item.span.start].contains("\n\n");
             if !grouped {
                 out.push('\n');
             }
         }
         comments(&mut out, &item.comments, "");
         self::item(&mut out, &item.kind);
-        prev = Some(&item.kind);
+        prev = Some(item);
     }
     if !f.trailing.is_empty() {
         if prev.is_some() {
@@ -258,7 +261,7 @@ mod tests {
     use crate::parser::parse;
 
     fn fmt(src: &str) -> String {
-        file(&parse(src).unwrap())
+        file(&parse(src).unwrap(), src)
     }
 
     #[test]
@@ -267,6 +270,13 @@ mod tests {
         let want = "// A store.\nservice s {\n  image = \"i\"\n  port api = 1\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  request http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant size {\n  request http GET \"/size\" on api\n  expect status 200, body \"{count(a)}\"\n}\n";
         assert_eq!(fmt(messy), want);
         assert_eq!(fmt(want), want);
+    }
+
+    #[test]
+    fn a_blank_line_separates_groups_of_states_and_randoms() {
+        let src = "state a = 0\nstate b = 0\n\n  \nstate c = 0\nrandom k = text\n\n// Values.\nrandom v = text\nrandom w = text\n";
+        let want = "state a = 0\nstate b = 0\n\nstate c = 0\n\nrandom k = text\n\n// Values.\nrandom v = text\nrandom w = text\n";
+        assert_eq!(fmt(src), want);
     }
 
     #[test]

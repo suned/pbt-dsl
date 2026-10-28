@@ -21,5 +21,5 @@ pub use value::Value;
 /// a specification to pass the checker.
 pub fn format_source(name: &str, src: &str) -> Result<String, String> {
     let file = parser::parse(src).map_err(|d| diag::render(name, src, &[d]))?;
-    Ok(format::file(&file))
+    Ok(format::file(&file, src))
 }

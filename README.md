@@ -197,6 +197,10 @@ devbox run -- cargo run -q -p pbt -- run corpus/kv-store/kv-store.pbt          #
 devbox run -- cargo run -q -p pbt -- run corpus/kv-store/kv-store.pbt --no-isolation --free-ports
 ```
 
+With `--no-isolation` the service's `command` runs on the host. A `workdir` inside a `layer`'s path, such
+as kv-store's `/sut`, becomes that layer's directory on the host. A relative `workdir` is relative to the
+specification's directory.
+
 It exits with 0 when the specification holds, 1 on a violation, 2 when the specification or command line
 is wrong, and 3 when the service could not be set up.
 
