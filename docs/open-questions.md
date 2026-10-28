@@ -25,6 +25,8 @@ starting points, not recommendations.
 - **Stateful dependencies.** How to run databases and similar services the SUT needs. Are they part of the
   SUT's sandbox, mocked, or both? [ADR 0010](adr/0010-package-suts-as-oci-images.md) packages the SUT itself
   as an OCI image; how its dependencies are packaged is still open.
+  [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md) proposes running them together or
+  imitating them from their own specification.
 - **Local images.** How to test an image that is not in a registry (an OCI layout directory, or a local
   container daemon's images), so that developing a service does not require pushing it.
   [ADR 0010](adr/0010-package-suts-as-oci-images.md) reads images from a registry, and
