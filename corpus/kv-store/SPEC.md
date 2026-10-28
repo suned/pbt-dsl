@@ -1,6 +1,6 @@
 # kv-store
 
-An in-memory key-value store over HTTP. It exercises stateful testing: a model, actions and an invariant.
+An in-memory key-value store over HTTP. It exercises stateful testing: a model and actions.
 
 ## Interface
 
@@ -23,7 +23,7 @@ The store starts empty and is lost when the process exits. After any sequence of
 
 - `GET /kv/<key>` returns the value of the latest `PUT` to that key, unless a `DELETE` of that key came after
   it;
-- **invariant:** `GET /size` equals the number of keys that `GET` would return `200` for;
+- `GET /size` equals the number of keys that `GET` would return `200` for;
 - no request returns a `5xx` status.
 
 ## Running

@@ -90,9 +90,18 @@ fn item(out: &mut String, kind: &ItemKind) {
             out.push_str(&format!("action {}({}) {{\n", name.name, params.join(", ")));
             block(out, body);
         }
-        ItemKind::Invariant { name, body } => {
+        ItemKind::Invariant {
+            name,
+            conditions,
+            trailing,
+        } => {
             out.push_str(&format!("invariant {} {{\n", name.name));
-            block(out, body);
+            for c in conditions {
+                comments(out, &c.comments, "  ");
+                out.push_str(&format!("  {}\n", expr(&c.expr)));
+            }
+            comments(out, trailing, "  ");
+            out.push_str("}\n");
         }
     }
 }
@@ -295,6 +304,7 @@ fn precedence(e: &Expr) -> u8 {
         ExprKind::Binary(op, ..) => op.precedence(),
         ExprKind::Not(_) => NOT,
         ExprKind::Neg(_) => NEG,
+        ExprKind::ForEach(_) => 0,
         ExprKind::Num(n) if *n < 0 => NEG,
         _ => POSTFIX + 1,
     }
@@ -321,6 +331,8 @@ fn prec_expr(e: &Expr, min: u8) -> String {
             format!("{{{}}}", parts.join(", "))
         }
         ExprKind::Count(inner) => format!("count({})", expr(inner)),
+        ExprKind::ForEach(b) => format!("{} {}", prec_expr(&b.body, 1), binder(b)),
+        ExprKind::Sum(b) => format!("sum of {} {}", prec_expr(&b.body, 1), binder(b)),
         ExprKind::List(items) => {
             let items: Vec<String> = items.iter().map(expr).collect();
             format!("[{}]", items.join(", "))
@@ -374,6 +386,15 @@ fn prec_expr(e: &Expr, min: u8) -> String {
     }
 }
 
+/// `for each <name> in <collection>`.
+fn binder(b: &Binder) -> String {
+    format!(
+        "for each {} in {}",
+        b.name.name,
+        prec_expr(&b.collection, POSTFIX)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,8 +406,8 @@ mod tests {
 
     #[test]
     fn messy_input_becomes_canonical() {
-        let messy = "// A store.\nservice s{port api=1 image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){request http PUT \"/kv/{key}\" on api with body key\nwhen key in a->expect status 200,body \"\"\n// New keys.\notherwise->expect status 201\nafterwards a[key]=key}\ninvariant size{request http GET \"/size\" on api\nexpect status 200, body \"{count(a)}\"}\n";
-        let want = "// A store.\nservice s {\n  image = \"i\"\n  port api = 1\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  request http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant size {\n  request http GET \"/size\" on api\n  expect status 200, body \"{count(a)}\"\n}\n";
+        let messy = "// A store.\nservice s{port api=1 image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){request http PUT \"/kv/{key}\" on api with body key\nwhen key in a->expect status 200,body \"\"\n// New keys.\notherwise->expect status 201\nafterwards a[key]=key}\ninvariant small{\n// At most one.\ncount(a)<=1\nb>= 0 for each k in a}\n";
+        let want = "// A store.\nservice s {\n  image = \"i\"\n  port api = 1\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  request http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant small {\n  // At most one.\n  count(a) <= 1\n  b >= 0 for each k in a\n}\n";
         assert_eq!(fmt(messy), want);
         assert_eq!(fmt(want), want);
     }
@@ -406,6 +427,18 @@ mod tests {
             "state x = (a or b) and not c = d and (e or f or g)\n"
         );
         let src = "state x = not (a and b)\n";
+        assert_eq!(fmt(src), src);
+    }
+
+    #[test]
+    fn binders() {
+        let src =
+            "state x = (sum of (m[k]) for each k in (m)) = n and (m[k] > 0 for each k in m)\n";
+        assert_eq!(
+            fmt(src),
+            "state x = sum of m[k] for each k in m = n and (m[k] > 0 for each k in m)\n"
+        );
+        let src = "state x = a > 0 and b > 0 for each k in m\n";
         assert_eq!(fmt(src), src);
     }
 }

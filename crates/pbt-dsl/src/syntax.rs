@@ -46,10 +46,20 @@ pub enum ItemKind {
         params: Vec<Param>,
         body: Block,
     },
+    /// Conditions on the model, one per line, checked after every action (ADR 0019).
     Invariant {
         name: Ident,
-        body: Block,
+        conditions: Vec<Condition>,
+        /// Comments before the closing brace.
+        trailing: Vec<String>,
     },
+}
+
+/// One line of an invariant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Condition {
+    pub comments: Vec<String>,
+    pub expr: Expr,
 }
 
 /// One line of a `service` block: how the service is set up (ADR 0013).
@@ -205,6 +215,19 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     List(Vec<Expr>),
     Duration(u64, DurationUnit),
+    /// `<body> for each <name> in <collection>`: the condition holds for every key of a map or element of a
+    /// set (ADR 0019).
+    ForEach(Box<Binder>),
+    /// `sum of <body> for each <name> in <collection>`: the integers added up.
+    Sum(Box<Binder>),
+}
+
+/// The body of `for each` or `sum of`, with the name it binds and what the name ranges over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Binder {
+    pub body: Expr,
+    pub name: Ident,
+    pub collection: Expr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +344,9 @@ pub const KEYWORDS: &[&str] = &[
     "empty",
     "map",
     "count",
+    "sum",
+    "for",
+    "each",
     "text",
     "matching",
     "becomes",

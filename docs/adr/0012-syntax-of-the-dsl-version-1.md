@@ -1,7 +1,8 @@
 # 0012. Syntax of the DSL, version 1
 
 - **Status:** Accepted; option 8 revised by [0013](0013-run-configuration.md) (the service's setup is in the specification);
-  extended by [0015](0015-syntax-of-the-dsl-version-2.md) (`afterwards` lines give values with `becomes` instead of `=`)
+  extended by [0015](0015-syntax-of-the-dsl-version-2.md) (`afterwards` lines give values with `becomes` instead of `=`);
+  invariants replaced by [0019](0019-check-invariants-after-every-action.md) (conditions on the model, checked after every action)
 - **Date:** 2026-10-27
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

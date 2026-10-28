@@ -3,7 +3,8 @@
 This is the reference for `.pbt` specifications as they are today. The reasons behind each choice are in the
 ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language of its own),
 [0012](adr/0012-syntax-of-the-dsl-version-1.md) (version 1), [0013](adr/0013-run-configuration.md) (the
-`service` block) and [0015](adr/0015-syntax-of-the-dsl-version-2.md) (version 2). The examples come from
+`service` block), [0015](adr/0015-syntax-of-the-dsl-version-2.md) (version 2) and
+[0019](adr/0019-check-invariants-after-every-action.md) (invariants). The examples come from
 the corpus: [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt) and
 [`accounts.pbt`](../corpus/accounts/accounts.pbt).
 
@@ -24,7 +25,7 @@ state issued = empty set
 random ids = one of issued or integer between 1 and 1000
 
 action open() { … }
-invariant size { … }
+invariant no_negative_balance { … }
 ```
 
 `pbt check` reports mistakes with their place in the file before anything runs. `pbt fmt` writes the one
@@ -118,7 +119,15 @@ action withdraw(id from ids, amount from amounts) {
   rule matched.
 - **`afterwards`** lines outside the rules apply whatever rule matched.
 
-The framework chooses which actions to perform, with which arguments, and how many per test case.
+The framework chooses which actions to perform, with which arguments, and how many per test case. An
+action that only reads, such as kv-store's `size`, has no `afterwards` lines:
+
+```text
+action size() {
+  request http GET "/size" on api
+  expect status 200, body "{count(store)}"
+}
+```
 
 ## Expectations
 
@@ -202,15 +211,28 @@ action transfer(source from ids, target from ids, amount from amounts) {
 
 ## Invariants
 
-An invariant observes the service without changing it. It is performed like an action, at any point, and
-its failure is reported as an `invariant` violation.
+An invariant is a list of conditions on the model, one per line, that hold before the first action and after
+every action. They are checked when the specification is loaded, against the starting state, and after each
+action whose response met its expectations. The framework never chooses an invariant.
 
 ```text
-invariant size {
-  request http GET "/size" on api
-  expect status 200, body "{count(store)}"
+invariant no_negative_balance {
+  balances[id] >= 0 for each id in balances
+}
+
+invariant balances_add_up {
+  sum of balances[id] for each id in balances = net
 }
 ```
+
+A failure is reported as an `invariant` violation, with the invariant, the action it followed and the
+states it read. An invariant cannot send a request: anything that observes the service is an action, so
+that the framework chooses when it happens, and the service still sees actions back to back.
+
+Model invariants check the specification itself: `balances_add_up` catches a `transfer` that forgets to
+change `source`, at the transfer. When the model holds only values the specification computed, as here, a
+failure means the specification is wrong. When it holds values the service returned, it can also mean the
+service is.
 
 ## Expressions
 
@@ -222,6 +244,13 @@ invariant size {
 | Comparison | `=`, `!=`, and on integers `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Collections | `x[k]` (a map's entry), `k in x`, `k not in x`, `count(x)` |
 | Logic | `and`, `or`, `not` |
+| Every element | `<condition> for each k in x`: the condition holds for every key of the map `x`, or element of the set `x` |
+| Sum | `sum of <integer> for each k in x`: the integers added up, one for each key or element |
+
+`for each` binds most loosely: `a and b for each k in x` states both conditions for every `k`; use
+parentheses for a narrower scope. After `in` comes a name, possibly indexed, so in
+`sum of m[k] for each k in m = n` the sum is compared with `n`. The name `k` can be used only in that
+expression, and must not already be defined.
 
 There are no type annotations: text, integers, conditions, maps and sets are inferred, and mixing them is
 an error before anything runs. Integers and text are never converted, except that interpolation writes an

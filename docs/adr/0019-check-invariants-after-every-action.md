@@ -1,8 +1,8 @@
 # 0019. Check invariants after every action
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-10-28
-- **Deciders:** project owner (pending)
+- **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0011](0011-form-of-the-dsl-and-its-model-language.md),
   [0012](0012-syntax-of-the-dsl-version-1.md), [0014](0014-command-line-interface.md),
   [0015](0015-syntax-of-the-dsl-version-2.md), [open questions: DSL](../open-questions.md#dsl)

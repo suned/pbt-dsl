@@ -260,3 +260,22 @@ fn contradicting_postconditions_are_a_mistake_in_the_specification() {
     assert_eq!(f.violation.check, "transfer");
     assert_eq!(steps, ["open", "deposit 1 1", "transfer 1 1 1"]);
 }
+
+#[test]
+fn a_transfer_that_forgets_its_source_breaks_an_invariant() {
+    let line = "    afterwards balances[source] becomes balances[source] - amount\n";
+    assert!(ACCOUNTS.contains(line));
+    let without = ACCOUNTS.replacen(line, "", 1);
+    let (f, steps) = failure(&without, Bug::None);
+    assert_eq!(f.violation.kind, Kind::Invariant);
+    assert_eq!(f.violation.check, "balances_add_up");
+    assert_eq!(steps, ["open", "open", "deposit 2 1", "transfer 2 1 1"]);
+    assert_eq!(
+        f.violation.expected,
+        "sum of balances[id] for each id in balances = net"
+    );
+    assert_eq!(
+        f.violation.observed,
+        "after `transfer`, balances is {1: 1, 2: 1}, net is 1"
+    );
+}

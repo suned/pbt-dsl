@@ -9,12 +9,12 @@ use pbt_runtime::{Choices, Kind, Violation};
 
 use serde_json::Value as Json;
 
-use crate::check::{self, ActionDef, Program, Scalar, ServiceConfig, Update};
-use crate::diag;
+use crate::check::{self, ActionDef, InvariantDef, Program, Scalar, ServiceConfig, Update};
+use crate::diag::{self, Diagnostic};
 use crate::parser;
 use crate::protocol::http;
 use crate::random;
-use crate::syntax::{BinOp, Expr, ExprKind, StrPart};
+use crate::syntax::{BinOp, Binder, Expr, ExprKind, StrPart};
 use crate::value::Value;
 
 /// A loaded and checked specification.
@@ -69,7 +69,47 @@ impl Spec {
     pub fn parse(name: &str, src: &str) -> Result<Spec, String> {
         let file = parser::parse(src).map_err(|d| diag::render(name, src, &[d]))?;
         let program = check::check(&file).map_err(|ds| diag::render(name, src, &ds))?;
-        Ok(Spec { program })
+        let spec = Spec { program };
+        spec.initial_invariants()
+            .map_err(|d| diag::render(name, src, &[d]))?;
+        Ok(spec)
+    }
+
+    /// The invariants hold before the first action (ADR 0019). The starting state depends only on the
+    /// specification, so this is checked when it is loaded.
+    fn initial_invariants(&self) -> Result<(), Diagnostic> {
+        let env = Env {
+            args: &[],
+            bindings: &[],
+            state: &BTreeMap::new(),
+        };
+        let mut state = BTreeMap::new();
+        for (name, init) in &self.program.states {
+            let v = eval(init, &env).map_err(|e| Diagnostic::new(init.span.clone(), e.0))?;
+            state.insert(name.clone(), v);
+        }
+        let env = Env {
+            args: &[],
+            bindings: &[],
+            state: &state,
+        };
+        for inv in &self.program.invariants {
+            for cond in &inv.conditions {
+                let holds =
+                    truth(cond, &env).map_err(|e| Diagnostic::new(cond.span.clone(), e.0))?;
+                if !holds {
+                    return Err(Diagnostic::new(
+                        cond.span.clone(),
+                        format!(
+                            "`{}` does not hold at the start of a test case, where {}",
+                            inv.name,
+                            read(cond, &state)
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn load(path: &Path) -> Result<Spec, String> {
@@ -82,7 +122,7 @@ impl Spec {
         &self.program.service
     }
 
-    /// The names of the actions and invariants, in the order they are declared.
+    /// The names of the actions, in the order they are declared.
     pub fn actions(&self) -> Vec<&str> {
         self.program
             .actions
@@ -180,6 +220,24 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             })?
         }
         ExprKind::Not(inner) => Value::Bool(!truth(inner, env)?),
+        ExprKind::ForEach(b) => {
+            let mut holds = true;
+            for v in elements(b, env)? {
+                if !each(b, v, env, |env| truth(&b.body, env))? {
+                    holds = false;
+                    break;
+                }
+            }
+            Value::Bool(holds)
+        }
+        ExprKind::Sum(b) => {
+            let mut sum: i64 = 0;
+            for v in elements(b, env)? {
+                let n = each(b, v, env, |env| integer(&b.body, env))?;
+                sum = sum.checked_add(n).ok_or_else(|| overflow(e))?;
+            }
+            Value::Num(sum)
+        }
         ExprKind::Binary(op, l, r) => match op {
             BinOp::Add | BinOp::Sub => {
                 let (a, b) = (integer(l, env)?, integer(r, env)?);
@@ -214,6 +272,69 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             }
         },
     })
+}
+
+/// What a binder's name ranges over: a map's keys or a set's elements.
+fn elements(b: &Binder, env: &Env) -> Result<Vec<Value>, EvalError> {
+    Ok(match eval(&b.collection, env)? {
+        Value::Map(m) => m.into_keys().collect(),
+        Value::Set(s) => s.into_iter().collect(),
+        other => unreachable!("checked: `for each` over {other}"),
+    })
+}
+
+/// Evaluates `f` with the binder's name standing for `value`.
+fn each<T>(
+    b: &Binder,
+    value: Value,
+    env: &Env,
+    f: impl FnOnce(&Env) -> Result<T, EvalError>,
+) -> Result<T, EvalError> {
+    let mut bindings = env.bindings.to_vec();
+    bindings.push((b.name.name.clone(), value));
+    f(&Env {
+        args: env.args,
+        bindings: &bindings,
+        state: env.state,
+    })
+}
+
+/// The states an expression reads, with their values, as a report shows them: `balances is {1: 5}`.
+fn read(e: &Expr, state: &BTreeMap<String, Value>) -> String {
+    fn names(e: &Expr, out: &mut Vec<String>) {
+        let mut sub = |e: &Expr| names(e, out);
+        match &e.kind {
+            ExprKind::Name(n) => {
+                if !out.contains(n) {
+                    out.push(n.clone())
+                }
+            }
+            ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) => sub(x),
+            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+                sub(a);
+                sub(b);
+            }
+            ExprKind::ForEach(b) | ExprKind::Sum(b) => {
+                sub(&b.collection);
+                sub(&b.body);
+            }
+            ExprKind::Str(parts) => {
+                for p in parts {
+                    if let StrPart::Interp(x) = p {
+                        sub(x);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    names(e, &mut found);
+    found
+        .iter()
+        .filter_map(|n| state.get(n).map(|v| format!("{n} is {v}")))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn truth(e: &Expr, env: &Env) -> Result<bool, EvalError> {
@@ -487,11 +608,7 @@ impl StateMachine for Spec {
             observed: e.0,
         };
         let violation = |expected: String, observed: String| Violation {
-            kind: if action.invariant {
-                Kind::Invariant
-            } else {
-                Kind::Response
-            },
+            kind: Kind::Response,
             check: action.name.clone(),
             expected,
             observed,
@@ -597,8 +714,41 @@ impl StateMachine for Spec {
         for change in changes {
             change.apply(&mut model.state);
         }
+        for inv in &self.program.invariants {
+            check_invariant(inv, &action.name, &model.state)?;
+        }
         Ok(())
     }
+}
+
+/// Checks an invariant in the state after `action` (ADR 0019).
+fn check_invariant(
+    inv: &InvariantDef,
+    action: &str,
+    state: &BTreeMap<String, Value>,
+) -> Result<(), Violation> {
+    let env = Env {
+        args: &[],
+        bindings: &[],
+        state,
+    };
+    for cond in &inv.conditions {
+        let holds = truth(cond, &env).map_err(|e| Violation {
+            kind: Kind::Specification,
+            check: inv.name.clone(),
+            expected: String::new(),
+            observed: e.0,
+        })?;
+        if !holds {
+            return Err(Violation {
+                kind: Kind::Invariant,
+                check: inv.name.clone(),
+                expected: crate::format::expr(cond),
+                observed: format!("after `{action}`, {}", read(cond, state)),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl Spec {

@@ -48,7 +48,7 @@
     },
     "size-overcount": {
       "description": "The size counter also goes up when PUT replaces an existing key.",
-      "violation": "invariant",
+      "violation": "response",
       "minimal_case": [
         { "op": "put", "key": "a", "value": "" },
         { "op": "put", "key": "a", "value": "" },

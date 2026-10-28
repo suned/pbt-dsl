@@ -22,6 +22,14 @@ pub struct Program {
     pub states: Vec<(String, Expr)>,
     pub randoms: Vec<RandomDef>,
     pub actions: Vec<ActionDef>,
+    pub invariants: Vec<InvariantDef>,
+}
+
+/// Conditions on the model, checked after every action (ADR 0019).
+#[derive(Debug, Clone)]
+pub struct InvariantDef {
+    pub name: String,
+    pub conditions: Vec<Expr>,
 }
 
 /// How to set up and start the service (ADR 0013).
@@ -103,7 +111,6 @@ pub struct RandomDef {
 #[derive(Debug, Clone)]
 pub struct ActionDef {
     pub name: String,
-    pub invariant: bool,
     /// Each argument's name and the index of the `random` definition it is drawn from.
     pub params: Vec<(String, usize)>,
     pub request: HttpRequest,
@@ -209,9 +216,6 @@ struct RuleSource<'a> {
     expect: &'a Expect,
     posts: Vec<(&'a Post, Span)>,
 }
-
-const NO_AFTERWARDS_IN_INVARIANT: &str =
-    "an invariant observes the service without changing it, so it has no `afterwards`";
 
 const ANY_ONLY_IN_PATTERNS: &str =
     "`any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`";
@@ -338,6 +342,7 @@ impl Checker {
         let mut random_spans = Vec::new();
         let mut actions = Vec::new();
         let mut action_spans = Vec::new();
+        let mut invariants = Vec::new();
         for item in &file.items {
             if let ItemKind::State { name, init } = &item.kind {
                 let scope = Scope {
@@ -365,11 +370,13 @@ impl Checker {
             let checked = match &item.kind {
                 ItemKind::Action { name, params, body } => {
                     action_spans.push(name.span.clone());
-                    self.action(name, params, body, false)
+                    self.action(name, params, body)
                 }
-                ItemKind::Invariant { name, body } => {
-                    action_spans.push(name.span.clone());
-                    self.action(name, &[], body, true)
+                ItemKind::Invariant {
+                    name, conditions, ..
+                } => {
+                    invariants.push(self.invariant(name, conditions));
+                    continue;
                 }
                 _ => continue,
             };
@@ -428,6 +435,33 @@ impl Checker {
             states,
             randoms,
             actions,
+            invariants,
+        }
+    }
+
+    /// Checks an invariant: each line is a condition on the model.
+    fn invariant(&mut self, name: &Ident, conditions: &[Condition]) -> InvariantDef {
+        let scope = Scope {
+            params: &BTreeMap::new(),
+            bindings: None,
+            states: true,
+            context: "",
+        };
+        if conditions.is_empty() {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "`{}` has no conditions; an invariant holds one or more, one per line",
+                    name.name
+                ),
+            );
+        }
+        for c in conditions {
+            self.condition(&c.expr, &scope, "each line of an invariant");
+        }
+        InvariantDef {
+            name: name.name.clone(),
+            conditions: conditions.iter().map(|c| c.expr.clone()).collect(),
         }
     }
 
@@ -796,13 +830,7 @@ impl Checker {
         }
     }
 
-    fn action(
-        &mut self,
-        name: &Ident,
-        params: &[Param],
-        body: &Block,
-        invariant: bool,
-    ) -> Option<ActionDef> {
+    fn action(&mut self, name: &Ident, params: &[Param], body: &Block) -> Option<ActionDef> {
         let errors_before = self.errors.len();
         let mut param_types = BTreeMap::new();
         let mut checked_params = Vec::new();
@@ -853,11 +881,7 @@ impl Checker {
             context: "",
         };
 
-        let what = if invariant {
-            "an invariant"
-        } else {
-            "an action"
-        };
+        let what = "an action";
         let mut request = None;
         let mut rules: Vec<RuleSource> = Vec::new();
         let mut single_expect = false;
@@ -919,7 +943,7 @@ impl Checker {
                             } else if otherwise {
                                 self.error(span.clone(), "`otherwise` must be the last rule");
                             }
-                            if let Some((expect, posts)) = self.outcome(outcome, &span, invariant) {
+                            if let Some((expect, posts)) = self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: Some(cond),
                                     expect,
@@ -937,7 +961,7 @@ impl Checker {
                                 self.error(span.clone(), "there is already an `otherwise` rule");
                             }
                             otherwise = true;
-                            if let Some((expect, posts)) = self.outcome(outcome, &span, invariant) {
+                            if let Some((expect, posts)) = self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: None,
                                     expect,
@@ -950,10 +974,6 @@ impl Checker {
                 }
                 StmtKind::Afterwards(p) => {
                     in_afterwards = true;
-                    if invariant {
-                        self.error(span, NO_AFTERWARDS_IN_INVARIANT);
-                        continue;
-                    }
                     posts.push((p, span));
                 }
             }
@@ -1090,7 +1110,6 @@ impl Checker {
         }
         Some(ActionDef {
             name: name.name.clone(),
-            invariant,
             params: checked_params,
             request: request?,
             rules: checked_rules,
@@ -1103,7 +1122,6 @@ impl Checker {
         &mut self,
         outcome: &'b Outcome,
         span: &Span,
-        invariant: bool,
     ) -> Option<(&'b Expect, Vec<(&'b Post, Span)>)> {
         let block = match outcome {
             Outcome::Line(e) => return Some((e, Vec::new())),
@@ -1125,9 +1143,6 @@ impl Checker {
                         );
                     }
                     expect = Some(e);
-                }
-                StmtKind::Afterwards(_) if invariant => {
-                    self.error(stmt.span.clone(), NO_AFTERWARDS_IN_INVARIANT)
                 }
                 StmtKind::Afterwards(p) => posts.push((p, stmt.span.clone())),
                 _ => self.error(
@@ -1541,6 +1556,14 @@ impl Checker {
                 self.condition(inner, scope, "`not`");
                 Ty::Bool
             }
+            ExprKind::ForEach(b) => {
+                self.binder(b, scope, "`for each`");
+                Ty::Bool
+            }
+            ExprKind::Sum(b) => {
+                self.binder(b, scope, "`sum of`");
+                Ty::Num
+            }
             ExprKind::Binary(op, l, r) => {
                 match op {
                     BinOp::And | BinOp::Or => {
@@ -1598,6 +1621,47 @@ impl Checker {
                 }
                 Ty::Bool
             }
+        }
+    }
+
+    /// Checks `for each` or `sum of`: the name ranges over a map's keys or a set's elements, and the body
+    /// is a condition or an integer.
+    fn binder(&mut self, b: &Binder, scope: &Scope, word: &str) {
+        let collection = self.infer(&b.collection, scope);
+        let element = match self.element(&collection) {
+            Some(t) => t,
+            None => {
+                let found = self.describe(&collection);
+                self.error(
+                    b.collection.span.clone(),
+                    format!("{word} needs a map or a set after `in`, but this is {found}"),
+                );
+                self.fresh()
+            }
+        };
+        let n = &b.name.name;
+        if scope.params.contains_key(n)
+            || scope.bindings.is_some_and(|m| m.contains_key(n))
+            || self.states.contains_key(n)
+            || self.randoms.contains_key(n)
+        {
+            self.error(
+                b.name.span.clone(),
+                format!("`{n}` is already defined; choose another name for each element"),
+            );
+        }
+        let mut params = scope.params.clone();
+        params.insert(n.clone(), element);
+        let inner = Scope {
+            params: &params,
+            bindings: scope.bindings,
+            states: scope.states,
+            context: scope.context,
+        };
+        if word == "`sum of`" {
+            self.integer(&b.body, &inner, word);
+        } else {
+            self.condition(&b.body, &inner, word);
         }
     }
 

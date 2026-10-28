@@ -33,7 +33,7 @@ action delete(key from keys) {
   afterwards key not in store
 }
 
-invariant size {
+action size() {
   request http GET "/size" on api
   expect status 200, body "{count(store)}"
 }

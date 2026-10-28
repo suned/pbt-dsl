@@ -47,7 +47,7 @@ over the network, so that:
 | **Property** | A rule that must hold for every generated input, such as a round trip or "never returns 5xx". |
 | **Model** | A simplified, executable description of the SUT's state used by stateful tests. |
 | **Action** | One operation in a stateful test: a request, the expected response, and the model's state afterwards. |
-| **Invariant** | A rule that must hold after every action, checked against the SUT, the model, or both. |
+| **Invariant** | A rule that must hold after every action, checked without disturbing the SUT: on the model, and later on its effects and resources. |
 | **Effect expectation** | What the SUT may or must do outside its responses: file access, outbound network calls. |
 | **Resource bound** | Limits on latency, CPU time, memory or similar, per request or per run. |
 | **Environment control** | Things the framework sets for the SUT: the clock, mocked external services, injected faults. |

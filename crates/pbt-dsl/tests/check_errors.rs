@@ -207,7 +207,7 @@ fn equality_in_a_postcondition() {
             "afterwards balances[id] becomes 0",
             "afterwards balances[id] = 0"
         ),
-        "accounts.pbt:22:14: error: `=` states that two things are equal; to say what `balances[id]` is after the action, write `balances[id] becomes 0`\n   |\n22 |   afterwards balances[id] = 0\n   |              ^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:25:14: error: `=` states that two things are equal; to say what `balances[id]` is after the action, write `balances[id] becomes 0`\n   |\n25 |   afterwards balances[id] = 0\n   |              ^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -218,7 +218,7 @@ fn binding_never_used() {
             "{\"id\": id, \"balance\": balances[id]}",
             "{\"id\": any other, \"balance\": balances[id]}"
         ),
-        "accounts.pbt:28:61: error: `other` is bound but never used; use it in `where` or an `afterwards` line, or write the value it must have\n   |\n28 |   when id in balances -> expect status 200, body {\"id\": any other, \"balance\": balances[id]}\n   |                                                             ^^^^^\n"
+        "accounts.pbt:31:61: error: `other` is bound but never used; use it in `where` or an `afterwards` line, or write the value it must have\n   |\n31 |   when id in balances -> expect status 200, body {\"id\": any other, \"balance\": balances[id]}\n   |                                                             ^^^^^\n"
     );
 }
 
@@ -229,7 +229,7 @@ fn binding_twice() {
             "{\"id\": any id, \"balance\": 0}",
             "{\"id\": any id, \"balance\": any id}"
         ),
-        "accounts.pbt:21:57: error: `id` is bound twice in this pattern\n   |\n21 |   expect status 201, body {\"id\": any id, \"balance\": any id} where id > 0 and id not in issued\n   |                                                         ^^\n"
+        "accounts.pbt:24:57: error: `id` is bound twice in this pattern\n   |\n24 |   expect status 201, body {\"id\": any id, \"balance\": any id} where id > 0 and id not in issued\n   |                                                         ^^\n"
     );
 }
 
@@ -240,7 +240,7 @@ fn any_in_a_request() {
             "with body {\"amount\": amount}",
             "with body {\"amount\": any amount}"
         ),
-        "accounts.pbt:33:74: error: `any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`\n   |\n33 |   request http POST \"/accounts/{id}/deposit\" on api with body {\"amount\": any amount}\n   |                                                                          ^^^^^^^^^^\n"
+        "accounts.pbt:36:74: error: `any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`\n   |\n36 |   request http POST \"/accounts/{id}/deposit\" on api with body {\"amount\": any amount}\n   |                                                                          ^^^^^^^^^^\n"
     );
 }
 
@@ -248,7 +248,7 @@ fn any_in_a_request() {
 fn json_outside_a_body() {
     assert_eq!(
         accounts_errors("    expect status 204\n", "    expect status {\"a\": 1}\n"),
-        "accounts.pbt:81:19: error: JSON values can only be used as a request's body, after `with body`, or as a response's `body` in an `expect` line\n   |\n81 |     expect status {\"a\": 1}\n   |                   ^^^^^^^^\n"
+        "accounts.pbt:86:19: error: JSON values can only be used as a request's body, after `with body`, or as a response's `body` in an `expect` line\n   |\n86 |     expect status {\"a\": 1}\n   |                   ^^^^^^^^\n"
     );
 }
 
@@ -259,7 +259,7 @@ fn random_of_mixed_kinds() {
             "random amounts = earlier amounts or integer between 1 and 2000",
             "random amounts = earlier amounts or integer between 1 and 2000 or text"
         ),
-        "accounts.pbt:16:67: error: `amounts` draws an integer, but this alternative draws text\n   |\n16 | random amounts = earlier amounts or integer between 1 and 2000 or text\n   |                                                                   ^^^^\n"
+        "accounts.pbt:19:67: error: `amounts` draws an integer, but this alternative draws text\n   |\n19 | random amounts = earlier amounts or integer between 1 and 2000 or text\n   |                                                                   ^^^^\n"
     );
 }
 
@@ -270,7 +270,7 @@ fn arithmetic_on_text() {
             "body {\"balance\": balances[id] + amount}",
             "body {\"balance\": balances[id] + \"1\"}"
         ),
-        "accounts.pbt:36:56: error: `+` needs integers, but this is text\n   |\n36 |     expect status 200, body {\"balance\": balances[id] + \"1\"}\n   |                                                        ^^^\n"
+        "accounts.pbt:39:56: error: `+` needs integers, but this is text\n   |\n39 |     expect status 200, body {\"balance\": balances[id] + \"1\"}\n   |                                                        ^^^\n"
     );
 }
 
@@ -278,7 +278,7 @@ fn arithmetic_on_text() {
 fn one_of_a_random() {
     assert_eq!(
         accounts_errors("random ids = one of issued", "random ids = one of amounts"),
-        "accounts.pbt:15:21: error: `amounts` is a `random` definition; `one of` draws from a state, and `earlier amounts` reuses drawn values\n   |\n15 | random ids = one of amounts or integer between 1 and 1000\n   |                     ^^^^^^^\n"
+        "accounts.pbt:18:21: error: `amounts` is a `random` definition; `one of` draws from a state, and `earlier amounts` reuses drawn values\n   |\n18 | random ids = one of amounts or integer between 1 and 1000\n   |                     ^^^^^^^\n"
     );
 }
 
@@ -286,7 +286,7 @@ fn one_of_a_random() {
 fn rule_block_without_expect() {
     assert_eq!(
         accounts_errors("    expect status 204\n", ""),
-        "accounts.pbt:80:3: error: this rule's block needs an `expect` line\n   |\n80 |   otherwise               -> {\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:85:3: error: this rule's block needs an `expect` line\n   |\n85 |   otherwise               -> {\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -297,7 +297,7 @@ fn duplicate_json_field() {
             "{\"error\": \"balance_not_zero\"}",
             "{\"error\": \"balance_not_zero\", \"error\": \"x\"}"
         ),
-        "accounts.pbt:79:84: error: the field \"error\" appears twice\n   |\n79 |   when balances[id] != 0  -> expect status 409, body {\"error\": \"balance_not_zero\", \"error\": \"x\"}\n   |                                                                                    ^^^^^^^\n"
+        "accounts.pbt:84:84: error: the field \"error\" appears twice\n   |\n84 |   when balances[id] != 0  -> expect status 409, body {\"error\": \"balance_not_zero\", \"error\": \"x\"}\n   |                                                                                    ^^^^^^^\n"
     );
 }
 
@@ -306,5 +306,65 @@ fn nothing_to_choose_at_the_start() {
     assert_eq!(
         Spec::parse("spec.pbt", "service s {\n  image = \"i\"\n  port api = 1\n}\n\nstate seen = empty set\n\nrandom known = one of seen\n\naction check(x from known) {\n  request http GET \"/{x}\" on api\n  expect status 200\n}\n").expect_err("the specification has a mistake"),
         "spec.pbt:10:8: error: no action can be chosen at the start of a test case: every action draws an argument from `earlier` or `one of`, which have nothing to draw yet; give one of them an alternative such as `or text`, or add an action without such arguments\n   |\n10 | action check(x from known) {\n   |        ^^^^^\n"
+    );
+}
+
+#[test]
+fn request_in_an_invariant() {
+    assert_eq!(
+        accounts_errors(
+            "  balances[id] >= 0 for each id in balances\n",
+            "  request http GET \"/accounts\" on api\n"
+        ),
+        "accounts.pbt:92:3: error: an invariant is checked after every action without disturbing the service, so it cannot send a request; to check the service, write an action: `action no_negative_balance() { … }`\n   |\n92 |   request http GET \"/accounts\" on api\n   |   ^^^^^^^\n"
+    );
+}
+
+#[test]
+fn invariant_line_that_is_not_a_condition() {
+    assert_eq!(
+        accounts_errors(
+            "  balances[id] >= 0 for each id in balances\n",
+            "  count(balances)\n"
+        ),
+        "accounts.pbt:92:3: error: each line of an invariant needs a condition, but this is an integer\n   |\n92 |   count(balances)\n   |   ^^^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn for_each_over_an_integer() {
+    assert_eq!(
+        accounts_errors("for each id in balances = net", "for each id in net = net"),
+        "accounts.pbt:96:38: error: `sum of` needs a map or a set after `in`, but this is an integer\n   |\n96 |   sum of balances[id] for each id in net = net\n   |                                      ^^^\n"
+    );
+}
+
+#[test]
+fn for_each_name_already_defined() {
+    assert_eq!(
+        accounts_errors(
+            "balances[id] >= 0 for each id in balances",
+            "balances[issued] >= 0 for each issued in balances"
+        ),
+        "accounts.pbt:92:34: error: `issued` is already defined; choose another name for each element\n   |\n92 |   balances[issued] >= 0 for each issued in balances\n   |                                  ^^^^^^\n"
+    );
+}
+
+#[test]
+fn sum_of_a_condition() {
+    assert_eq!(
+        accounts_errors(
+            "sum of balances[id] for each",
+            "sum of balances[id] > 0 for each"
+        ),
+        "accounts.pbt:96:10: error: `sum of` needs integers, but this is a condition\n   |\n96 |   sum of balances[id] > 0 for each id in balances = net\n   |          ^^^^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn invariant_false_at_the_start() {
+    assert_eq!(
+        accounts_errors("state net = 0", "state net = 1"),
+        "accounts.pbt:96:3: error: `balances_add_up` does not hold at the start of a test case, where balances is {}, net is 1\n   |\n96 |   sum of balances[id] for each id in balances = net\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
     );
 }

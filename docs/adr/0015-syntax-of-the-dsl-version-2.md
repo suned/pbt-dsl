@@ -1,6 +1,7 @@
 # 0015. Syntax of the DSL, version 2
 
-- **Status:** Accepted
+- **Status:** Accepted; invariants replaced by [0019](0019-check-invariants-after-every-action.md)
+  (conditions on the model, checked after every action)
 - **Date:** 2026-10-28
 - **Deciders:** project owner
 - **Related:** [0006](0006-layout-of-a-reference-corpus-entry.md), [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

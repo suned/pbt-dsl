@@ -12,6 +12,9 @@ service accounts {
 state balances = empty map
 state issued = empty set
 
+// All deposits minus all withdrawals; transfers move money but do not change it.
+state net = 0
+
 random ids = one of issued or integer between 1 and 1000
 random amounts = earlier amounts or integer between 1 and 2000
 random non_positive = integer between -1000 and 0
@@ -35,6 +38,7 @@ action deposit(id from ids, amount from amounts) {
   otherwise               -> {
     expect status 200, body {"balance": balances[id] + amount}
     afterwards balances[id] becomes balances[id] + amount
+    afterwards net becomes net + amount
   }
 }
 
@@ -51,6 +55,7 @@ action withdraw(id from ids, amount from amounts) {
   otherwise                  -> {
     expect status 200, body {"balance": balances[id] - amount}
     afterwards balances[id] becomes balances[id] - amount
+    afterwards net becomes net - amount
   }
 }
 
@@ -81,4 +86,12 @@ action close(id from ids) {
     expect status 204
     afterwards id not in balances
   }
+}
+
+invariant no_negative_balance {
+  balances[id] >= 0 for each id in balances
+}
+
+invariant balances_add_up {
+  sum of balances[id] for each id in balances = net
 }

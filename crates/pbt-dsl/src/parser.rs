@@ -191,10 +191,52 @@ impl<'a> Parser<'a> {
             Ok(ItemKind::Action { name, params, body })
         } else if self.eat_word("invariant") {
             let name = self.ident("an invariant name")?;
-            let body = self.block()?;
-            Ok(ItemKind::Invariant { name, body })
+            self.expect_tok(Tok::LBrace, "`{`")?;
+            let mut conditions = Vec::new();
+            loop {
+                let comments = self.comments();
+                if self.peek().tok == Tok::RBrace {
+                    self.next();
+                    return Ok(ItemKind::Invariant {
+                        name,
+                        conditions,
+                        trailing: comments,
+                    });
+                }
+                if let Some(d) = self.not_in_invariant(&name) {
+                    return Err(d);
+                }
+                conditions.push(Condition {
+                    comments,
+                    expr: self.expr()?,
+                });
+            }
         } else {
             Err(self.unexpected("`service`, `state`, `random`, `action` or `invariant`"))
+        }
+    }
+
+    /// An action's line in an invariant, which only holds conditions on the model (ADR 0019).
+    fn not_in_invariant(&self, name: &Ident) -> Option<Diagnostic> {
+        let span = self.peek().span.clone();
+        if self.is_word("request") {
+            Some(Diagnostic::new(
+                span,
+                format!(
+                    "an invariant is checked after every action without disturbing the service, so it cannot send a request; to check the service, write an action: `action {}() {{ … }}`",
+                    name.name
+                ),
+            ))
+        } else if ["expect", "when", "otherwise", "afterwards"]
+            .iter()
+            .any(|w| self.is_word(w))
+        {
+            Some(Diagnostic::new(
+                span,
+                "an invariant holds conditions on the model, one per line, such as `count(store) >= 0`",
+            ))
+        } else {
+            None
         }
     }
 
@@ -406,8 +448,33 @@ impl<'a> Parser<'a> {
         Ok(Expect { fields, where_ })
     }
 
+    /// An expression, with `for each` binding most loosely (ADR 0019).
     pub(crate) fn expr(&mut self) -> Result<Expr> {
-        self.binary(BinOp::Or.precedence())
+        let mut e = self.binary(BinOp::Or.precedence())?;
+        while self.is_word("for") {
+            let binder = self.binder(e)?;
+            let span = binder.body.span.start..self.prev_end();
+            e = Expr {
+                kind: ExprKind::ForEach(Box::new(binder)),
+                span,
+            };
+        }
+        Ok(e)
+    }
+
+    /// `for each <name> in <collection>` after `body`. The collection is a name, possibly indexed, so that
+    /// an operator after it belongs to the expression around.
+    fn binder(&mut self, body: Expr) -> Result<Binder> {
+        self.expect_word("for")?;
+        self.expect_word("each")?;
+        let name = self.ident("a name for each element")?;
+        self.expect_word("in")?;
+        let collection = self.postfix()?;
+        Ok(Binder {
+            body,
+            name,
+            collection,
+        })
     }
 
     fn binary(&mut self, min: u8) -> Result<Expr> {
@@ -608,6 +675,15 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_tok(Tok::RBrace, "`,` or `}`")?;
                 ExprKind::Object { fields, rest }
+            }
+            Tok::Ident(w) if w == "sum" => {
+                self.next();
+                self.expect_word("of")?;
+                let body = self.binary(BinOp::Or.precedence())?;
+                if !self.is_word("for") {
+                    return Err(self.unexpected("`for each`, as in `sum of x[k] for each k in x`"));
+                }
+                ExprKind::Sum(Box::new(self.binder(body)?))
             }
             Tok::Ident(w) if w == "count" => {
                 self.next();
