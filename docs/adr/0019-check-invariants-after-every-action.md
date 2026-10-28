@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-10-28
 - **Deciders:** project owner (pending)
-- **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0006](0006-layout-of-a-reference-corpus-entry.md),
+- **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0011](0011-form-of-the-dsl-and-its-model-language.md),
   [0012](0012-syntax-of-the-dsl-version-1.md), [0014](0014-command-line-interface.md),
   [0015](0015-syntax-of-the-dsl-version-2.md), [open questions: DSL](../open-questions.md#dsl)
 
@@ -13,11 +13,15 @@ In versions 1 and 2 (ADRs 0012 and 0015) an invariant is one request and a check
 like any other action, so it can appear anywhere in a test case". That was a choice of scope for version 1,
 not an argued one. It makes an invariant an action that changes nothing and reports its failure under
 another name. The README's glossary says what an invariant is: "a rule that must hold after every action,
-checked against the SUT, the model, or both". Because it is drawn like an action, kv-store's `size` catches
-`size-overcount` only when the framework happens to choose it after the second `put`, and the minimal case
-needs a step whose only purpose is to look.
+checked against the SUT, the model, or both".
 
-`corpus/accounts/SPEC.md` also lists things that hold after any sequence of requests and that `accounts.pbt`
+kv-store's only invariant, `size`, is an action in all but name. "`GET /size` reports `count(store)`" is a
+read whose response the model predicts, exactly as accounts' `get` is, and nobody calls `get` an invariant.
+SPEC.md's invariant, that `/size` equals the number of keys `GET` answers `200` for, relates two
+observations of the service; the model already connects them, because `get` and `size` are each checked
+against it.
+
+`corpus/accounts/SPEC.md` lists things that hold after any sequence of requests and that `accounts.pbt`
 cannot state:
 
 1. **No balance is negative**, and **the balances of all open accounts add up to all deposits minus all
@@ -25,10 +29,9 @@ cannot state:
    model that obeys them does not test the service, because every response is already compared with the
    model. They catch mistakes in the specification that no response shows at once: a `transfer` that
    forgets `afterwards balances[source] becomes …` creates money. Today that shows up as a `response`
-   violation against the correct service, at a later step that reads `source`, and blames the service. A
-   mistake that the service shares, such as both allowing an overdraft, is not caught at all. Stating these
-   needs statements about every element of a state and sums over a state, which the expression language
-   lacks.
+   violation against the correct service, at a later step that reads `source`. A mistake that the service
+   shares, such as both allowing an overdraft, is not caught at all. Stating these needs statements about
+   every element of a state and sums over a state, which the expression language lacks.
 2. **Every open account's balance, as `GET` reports it, is its balance in the model.** This compares the
    service with the model across many requests, one per account, and an invariant is one request.
 3. **No request returns a `5xx` status.** This is a rule over the response of every action, not an
@@ -39,32 +42,39 @@ checks exactly, and all five are caught (ADR 0015).
 
 ## Options considered
 
-### 1. When an invariant with a request is checked
+### 1. Invariants that send a request
 
-- (a) **Chosen like an action**, as now. It is then an action under another name, and whether a broken
-  state is observed depends on when it is drawn.
-- (b) **After every action**, and before the first. An invariant then means what the glossary says, and a
-  failure is reported at the step that broke the state, so minimal cases lose the step that only looked. It
-  costs one request per invariant per step, which roughly doubles kv-store's requests. And the service never
-  sees two actions back to back: a request that only reads can still flush a buffer, warm a cache or update
-  an access order, so a bug that needs two writes with no read between them would be hidden. An author who
-  wants the service observed only now and then writes an `action` with no `afterwards`, which is what (a)
-  was.
-- (c) Chosen like an action, and also once at the end of every test case. Cheaper than (b) and keeps the
-  order of requests, but an invariant would still be checked only some of the time, under the same word.
+A search for one that an action does not already cover found none:
+
+- **Every account's `GET` matches the model**, after every step. The model's frame rule already says that
+  untouched accounts are unchanged, and any later `get` checks it. Checking after every step reports the
+  failure one step earlier, at one request per account per step.
+- **Two observations that agree with each other**: `/size` and the keys, a list endpoint and the single
+  `GET`s. With a model, each is checked against the model, and the relation follows. Only a specification
+  without a model would need it, and the DSL has none.
+- **A health check.** A crash already fails the next action.
+- **A self-check endpoint**, such as a database's integrity check. Internal corruption can stay invisible
+  in ordinary responses, and the model cannot predict it. An action that expects it to pass catches it
+  whenever it is drawn, and shrinking cuts the case to the step that broke it. It misses only corruption
+  that something in the background repairs before the check is drawn.
+
+Checking a request after every step also has a cost of its own. A request disturbs the service even when
+it only reads: it can flush a buffer, warm a cache or update an access order. With an observation after
+every step, the service never sees two actions back to back, and a bug that needs two writes with no read
+between them is hidden.
+
+- (a) **Chosen like an action**, as now. An action under another name.
+- (b) **After every action.** Reports earlier, at the cost above.
+- (c) **None. Anything that sends a request is an action.** An invariant is what can be checked after
+  every action without disturbing the service: the model now, and later the effects on the environment
+  and the resource bounds that ADR 0011 lists, which the framework observes from outside the service.
 
 ### 2. Properties of the model
 
-- (a) **Leave them out.** SPEC.md's claims stay prose, and a model that breaks them is caught only when a
-  response disagrees with it, reported against the service.
-- (b) **An invariant without a request is a condition on the model.** Its body is one or more conditions,
-  checked on the same schedule as every other invariant. A failure is a mistake in the specification
-  (`Kind::Specification`, exit code 2 under ADR 0014), shrunk like a violation, never a violation by the
-  service.
-- (c) The same, with its own keyword (such as `always`). With 1b both kinds of invariant are checked at the
-  same time and differ only in what they read, so a second keyword would mark a difference the reader can
-  already see: whether there is a `request`.
-- (d) Check them statically. Proving that every action preserves a condition needs a solver, and its
+- (a) **Leave them out.** SPEC.md's claims stay prose.
+- (b) **An invariant is a list of conditions on the model**, checked before the first action and after
+  every action.
+- (c) Check them statically. Proving that every action preserves a condition needs a solver, and its
   failures are hard to explain. Out of reach for now.
 
 **Binders.** Expressions need a statement about every element of a state and a sum over one, both over a
@@ -87,12 +97,19 @@ passed to another.
 `deposits minus withdrawals` is not in the model today. It is a state like any other, `state net = 0`, that
 `deposit` and `withdraw` change with `becomes`.
 
-### 3. Comparing the service with the model over many requests
+### 3. Whom a failed model invariant blames
 
-- (a) **Leave it to actions.** `get` with `id from one of balances` already compares one account, chosen
-  at random, at random points. Corruption of any account shows up the next time an action reads it.
-- (b) **A loop in an invariant:** `for each id in balances { request …; expect … }`. With 1b, every
-  account is compared after every step, at one request per account per step, and the language gains a loop.
+The model holds values the service returned, through `any` bindings: accounts keeps the ids it was given
+in `issued`, and as keys of `balances`. A model invariant that reads such a value can fail because of the
+service. One that reads only values the specification computed, as accounts' balances are, fails only
+because of the specification.
+
+- (a) **An `invariant` violation**, whatever the invariant reads. The report names the invariant, the step
+  after which it failed and the state, so a reader can tell which it was. The exit code does not.
+- (b) **The checker traces where each value came from**, and a failure that depends on no response value is
+  a `specification` mistake (exit code 2). Precise, but the front end gains a data-flow analysis.
+- (c) **Invariants may only read values the specification computed.** Always a `specification` mistake,
+  but `issued`-style invariants become impossible.
 
 ### 4. A rule over every response
 
@@ -106,16 +123,16 @@ passed to another.
 
 ## Decision
 
-1b, 2b, 3a, 4a. **An invariant is checked before the first action and after every action.** Anything the
-framework chooses is an action.
+1c, 2b with binder (i), 3a, 4a.
 
-- **Invariants with a request** keep their syntax and their `invariant` violation. The framework no longer
-  chooses them; it performs every one, in the order they are declared, after each action whose response
-  met its expectations. The first that fails ends the test case.
-- **Invariants without a request** are a list of conditions on the model, checked on the same schedule
-  before those with a request. A failure is a `specification` mistake: it is shrunk like a violation and
-  `pbt run` exits with 2. `pbt check` reports an invariant that mixes a request and bare conditions.
-- The expression language gains one binder, `<expression> for each <name> in <collection>` (binder i). On a
+- **An invariant is a rule checked before the first action and after every action, without disturbing the
+  service.** For now that is a list of conditions on the model, one per line, all of which must hold. An
+  invariant may not send a request; `pbt check` reports one that does and suggests an action. The
+  framework never chooses an invariant. It checks every one, in the order they are declared, after each
+  action whose response met its expectations, and the first that fails ends the test case.
+- **A failure is an `invariant` violation** (exit code 1, ADR 0014). The report names the invariant, the step
+  it followed and the state it read.
+- The expression language gains one binder, `<expression> for each <name> in <collection>`. On a
   condition it holds when the condition holds for every element; `sum of` before an integer expression
   adds its values. The bound name ranges over a map's keys or a set's elements, and is in scope only in
   that expression. Two rules keep it unambiguous:
@@ -125,10 +142,20 @@ framework chooses is an action.
     `sum of balances[id] for each id in balances = net` the sum is compared with `net`.
   - The collection after `in` is a name, possibly indexed, without operators. `= net` above can then only
     compare the sum.
-- **No loop over requests**, and no service-level rule over responses, until a planted bug needs one.
-  Both stay in `open-questions.md`, the second as part of the generation language.
+- **Comparing the service with the model over several requests is done with actions.** No loop over
+  requests, and no service-level rule over responses; "no `5xx`" is a property, for the generation
+  language.
 
-kv-store's specification does not change: `size` is now checked after every step. `accounts.pbt` gains:
+kv-store's `size` becomes an action:
+
+```text
+action size() {
+  request http GET "/size" on api
+  expect status 200, body "{count(store)}"
+}
+```
+
+`accounts.pbt` gains:
 
 ```text
 // All deposits minus all withdrawals; transfers move money but do not change it.
@@ -148,27 +175,28 @@ in `withdraw`'s. Everything under "State" in SPEC.md is then in the specificatio
 
 ## Consequences
 
-- `invariant` means one thing: it holds after every action. What it reads decides only whom a failure
-  blames: the service if it sends a request, the specification if it reads the model alone.
+- `invariant` means one thing: a rule that holds after every action and that observing does not disturb.
+  Effects on the environment and resource bounds, when they are designed, are invariants in this sense:
+  the framework sees them from outside the VM, without a request.
 - This changes the meaning of `invariant` in ADRs 0012 and 0015, which are accepted. When this record is
-  accepted, both status lines record that ADR 0019 changes how invariants are scheduled.
-- kv-store's `size-overcount` is found after the second `put`, without drawing `size`. Its minimal case in
-  `expected.json` becomes two steps, with the failure after step 1. A failure in an invariant has to name
-  the invariant and the step it followed; ADR 0006's layout of `expected.json` gains that, and the corpus
-  harness compares it.
-- A test case sends one more request per invariant with a request, per step. kv-store's run time and
-  shrink attempts must be measured again (`crates/pbt-dsl/tests/detection.rs`); ADR 0018's figures for it
-  will change.
-- A specification with an invariant that sends a request never lets the service see two actions back to
-  back. `docs/language.md` must say so, and point to an action with no `afterwards` for an observation that
-  should only happen now and then.
-- Model invariants are checked after the action's response. A mistake that the response already
+  accepted, both status lines record that ADR 0019 replaces their invariants.
+- kv-store's `size-overcount` becomes a `response` violation, with the same three-step minimal case;
+  `expected.json`, kv-store's SPEC.md ("an invariant") and the corpus README's coverage column change with
+  it. The corpus then has no planted bug that an invariant catches. ADR 0004 asks for coverage of every kind
+  of violation, so a later entry, or an `accounts` variant, needs a bug that only a model invariant over
+  service values reveals.
+- ADR 0014 says "an agent can tell from the exit code alone whether to fix the service, the specification or
+  the setup". A model invariant that reads only values the specification computed fails only because of
+  the specification, yet exits with 1. accounts' two invariants are of that kind. 3b is the way to restore
+  the exit code's meaning, if the report alone proves not to be enough.
+- A model invariant is checked after the action's response. A mistake that the response already
   contradicts, such as a `withdraw` without its rule for insufficient funds, is still a `response`
   violation at that step. The test of this record is a variant of `accounts.pbt` whose `transfer` forgets to
-  change `source`: against the correct service it gives exit code 2, at the transfer. The five planted bugs
-  must still be caught with their known minimal cases.
+  change `source`: against the correct service it fails `balances_add_up` at the transfer. The five planted
+  bugs must still be caught with their known minimal cases.
 - `for each` and `sum of` run after every step and are linear in the size of a state, which test cases keep
   small. `net` is state kept only to state an invariant, which the language cannot mark; acceptable while it
   is one line.
-- The open question on invariants narrows to invariants over several requests, to be decided with the
-  corpus entry that needs one. "No `5xx`" moves to the generation language question.
+- This settles the open question on invariants: over the model with this record, and over several requests
+  with actions. A self-check endpoint whose corruption something in the background repairs is the one case
+  found where an action is not enough; it is reopened if a corpus entry has one.
