@@ -246,6 +246,33 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
         }
     }
 
+    // 1c. Delete a span, and give a later span the choices of a span inside the deleted one. A value that
+    // reused one drawn in the deleted part (an `earlier` value) can then draw it itself.
+    for s in &by_size {
+        let inner: Vec<_> = record
+            .spans
+            .iter()
+            .filter(|u| u.start >= s.start && u.end <= s.end && u.len() < s.len() && u.len() <= 8)
+            .collect();
+        if inner.is_empty() {
+            continue;
+        }
+        let deleted = [&drawn[..s.start], &drawn[s.end..]].concat();
+        for t in record
+            .spans
+            .iter()
+            .filter(|t| t.start >= s.end && t.start < s.end + 32 && t.len() <= 8)
+        {
+            let (start, end) = (t.start - s.len(), t.end - s.len());
+            for u in &inner {
+                if drawn[u.start..u.end] == drawn[t.start..t.end] {
+                    continue;
+                }
+                out.push([&deleted[..start], &drawn[u.start..u.end], &deleted[end..]].concat());
+            }
+        }
+    }
+
     // 2. Delete blocks of 8, 4, 2 and 1 choices.
     for k in [8, 4, 2, 1] {
         for i in (0..drawn.len().saturating_sub(k - 1)).rev() {
