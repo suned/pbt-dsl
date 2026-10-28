@@ -1,0 +1,66 @@
+{
+  "service": "sessions",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "inclusive-expiry": {
+      "description": "A session counts as expired only after its expiry time, not at it, so it is still valid at the second it expires.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "create", "ttl": 1 },
+        { "op": "timestep", "seconds": 1 },
+        { "op": "get", "session": 1 }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 401, "body": { "error": "expired" } },
+        "observed": { "status": 200, "body": { "expires_at": 1 } }
+      }
+    },
+    "expired-refresh": {
+      "description": "Refresh does not check whether the session has expired, so it revives an expired session.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "create", "ttl": 1 },
+        { "op": "timestep", "seconds": 1 },
+        { "op": "refresh", "session": 1 }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 401, "body": { "error": "expired" } },
+        "observed": { "status": 200, "body": { "expires_at": 2 } }
+      }
+    },
+    "refresh-from-creation": {
+      "description": "Refresh sets the expiry to the creation time plus the lifetime instead of now plus the lifetime, so it never extends a session.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "create", "ttl": 2 },
+        { "op": "timestep", "seconds": 1 },
+        { "op": "refresh", "session": 1 }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 200, "body": { "expires_at": 3 } },
+        "observed": { "status": 200, "body": { "expires_at": 2 } }
+      }
+    },
+    "sliding-get": {
+      "description": "Reading a session also extends it to now plus its lifetime, as if every read were a refresh.",
+      "violation": "response",
+      "minimal_case": [
+        { "op": "create", "ttl": 2 },
+        { "op": "timestep", "seconds": 1 },
+        { "op": "get", "session": 1 }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": { "status": 200, "body": { "expires_at": 2 } },
+        "observed": { "status": 200, "body": { "expires_at": 3 } }
+      }
+    }
+  }
+}

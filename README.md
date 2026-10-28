@@ -153,6 +153,7 @@ corpus/              reference services with planted bugs, the framework's accep
   README.md          the list of entries and how to check them
   kv-store/          in-memory key-value store over HTTP (Python), specified in kv-store.pbt
   accounts/          bank accounts over HTTP with JSON bodies (Python), specified in accounts.pbt
+  sessions/          session tokens that expire (Python); not specified yet, it needs time in the DSL
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
