@@ -64,6 +64,8 @@ starting points, not recommendations.
   every element of one. The other compares the service with the model across many requests, such as
   every open account's balance as `GET` reports it. That makes an invariant a loop over requests, rather
   than one request. Neither is needed by a planted bug yet; the corpus entry that needs one decides it.
+  [ADR 0019](adr/0019-check-invariants-after-every-action.md) proposes checking every invariant after
+  every action, adds invariants over the model, and leaves invariants over several requests open.
 
 ## Protocol adapters
 
