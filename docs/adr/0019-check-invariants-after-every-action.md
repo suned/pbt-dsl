@@ -67,13 +67,22 @@ checks exactly, and all five are caught (ADR 0015).
 - (d) Check them statically. Proving that every action preserves a condition needs a solver, and its
   failures are hard to explain. Out of reach for now.
 
-Two forms are needed in expressions, both over a map's keys, as `in` already is:
+**Binders.** Expressions need a statement about every element of a state and a sum over one, both over a
+map's keys, as `in` already is:
 
-- **Every element:** `every id in balances satisfies balances[id] >= 0`. Alternatives: `for every id in
-  balances: …` (a colon used nowhere else), `all(…)` with a lambda (machinery in front of the reviewer).
-- **A sum:** `sum of balances[id] for each id in balances`. A shorter `total of balances` reads well but
-  is ambiguous: a map of integer ids to integer balances could be summed over either. `sum(values(balances))`
-  adds a function that only exists to be passed to another.
+- (i) **One binder, written after the expression, as mathematics writes it:**
+  `balances[id] >= 0 for each id in balances` holds when the condition holds for every key, and
+  `sum of balances[id] for each id in balances` adds the values. `sum of` is the only aggregator; a
+  condition needs none. "Some element" would be `for some id in balances`, if it is ever needed. The
+  reader meets `id` before its binding, which is fine on one line.
+- (ii) A binder for each kind: `every id in balances satisfies balances[id] >= 0` next to the sum above.
+  Reads as English, but two constructs that bind a name, written in opposite orders.
+- (iii) `for every id in balances: …` (a colon used nowhere else), or `all(…)` with a lambda (machinery in
+  front of the reviewer).
+
+For the sum, a shorter `total of balances` reads well but is ambiguous: a map of integer ids to integer
+balances could be summed over either. `sum(values(balances))` adds a function that only exists to be
+passed to another.
 
 `deposits minus withdrawals` is not in the model today. It is a state like any other, `state net = 0`, that
 `deposit` and `withdraw` change with `becomes`.
@@ -106,9 +115,16 @@ framework chooses is an action.
 - **Invariants without a request** are a list of conditions on the model, checked on the same schedule
   before those with a request. A failure is a `specification` mistake: it is shrunk like a violation and
   `pbt run` exits with 2. `pbt check` reports an invariant that mixes a request and bare conditions.
-- The expression language gains `every <name> in <map or set> satisfies <condition>` and
-  `sum of <integer> for each <name> in <map or set>`. The bound name ranges over a map's keys or a set's
-  elements, and is in scope only in its own expression.
+- The expression language gains one binder, `<expression> for each <name> in <collection>` (binder i). On a
+  condition it holds when the condition holds for every element; `sum of` before an integer expression
+  adds its values. The bound name ranges over a map's keys or a set's elements, and is in scope only in
+  that expression. Two rules keep it unambiguous:
+  - `for each` binds most loosely: it takes the whole expression on its left, so
+    `a >= 0 and b > 1 for each id in s` states both conditions for every element. A narrower scope needs
+    parentheses. `sum of` takes the expression up to its `for each`, so in
+    `sum of balances[id] for each id in balances = net` the sum is compared with `net`.
+  - The collection after `in` is a name, possibly indexed, without operators. `= net` above can then only
+    compare the sum.
 - **No loop over requests**, and no service-level rule over responses, until a planted bug needs one.
   Both stay in `open-questions.md`, the second as part of the generation language.
 
@@ -119,7 +135,7 @@ kv-store's specification does not change: `size` is now checked after every step
 state net = 0
 
 invariant no_negative_balance {
-  every id in balances satisfies balances[id] >= 0
+  balances[id] >= 0 for each id in balances
 }
 
 invariant balances_add_up {
@@ -151,7 +167,7 @@ in `withdraw`'s. Everything under "State" in SPEC.md is then in the specificatio
   violation at that step. The test of this record is a variant of `accounts.pbt` whose `transfer` forgets to
   change `source`: against the correct service it gives exit code 2, at the transfer. The five planted bugs
   must still be caught with their known minimal cases.
-- `every` and `sum` run after every step and are linear in the size of a state, which test cases keep
+- `for each` and `sum of` run after every step and are linear in the size of a state, which test cases keep
   small. `net` is state kept only to state an invariant, which the language cannot mark; acceptable while it
   is one line.
 - The open question on invariants narrows to invariants over several requests, to be decided with the
