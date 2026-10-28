@@ -76,7 +76,7 @@ The first alternative is the simplest, and shrinking moves towards it.
 |---|---|
 | `text` | any text, shrinking towards the empty string |
 | `text matching /<regex>/` | text that matches the regular expression, shrinking towards the shortest match |
-| `integer between <a> and <b>` | an integer from `a` to `b`, both included, shrinking towards the value closest to 0 |
+| `integer between <a> and <b>` | an integer from `a` to `b`, both included, often a boundary value (the ends, the values next to them, and the value closest to 0); shrinking towards the value closest to 0 |
 | `earlier <random>` | a value drawn from that definition earlier in the same test case |
 | `one of <state>` | an element of a set, or a key of a map, from the model's state; the smallest is the simplest |
 

@@ -48,7 +48,9 @@ starting points, not recommendations.
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
 - **Generation language.** How specifications describe data beyond `text`, `text matching`, `earlier` and
   `or` (ADR 0012), and `integer between` and `one of` (ADR 0015): fixed lists of values, boundary values,
-  weights, invalid inputs, and structured data such as JSON.
+  weights, invalid inputs, and structured data such as JSON. The framework already favours boundary values
+  of integers on its own (ADR 0018); a specification cannot ask for them. Swarm testing was measured and
+  not adopted for now (ADR 0018).
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,

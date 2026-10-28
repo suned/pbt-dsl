@@ -54,3 +54,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0015](0015-syntax-of-the-dsl-version-2.md) | Syntax of the DSL, version 2 | Accepted |
 | [0016](0016-test-command-line-programs-as-well-as-network-services.md) | Test command-line programs as well as network services | Proposed |
 | [0017](0017-test-services-that-depend-on-other-services.md) | Test services that depend on other services | Proposed |
+| [0018](0018-favour-boundary-values-when-generating-integers.md) | Favour boundary values when generating integers | Accepted |

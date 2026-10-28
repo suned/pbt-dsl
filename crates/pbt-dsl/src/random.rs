@@ -93,9 +93,15 @@ pub fn draw(alts: &[Alt], sources: &Sources, c: &mut Choices) -> Value {
     }
 }
 
-/// An integer in `lo..=hi`. Smaller choices give values closer to 0: 0, 1, -1, 2, -2, … while both signs
-/// are in range, then the rest of the longer side.
+/// An integer in `lo..=hi`. One time in four it is a boundary value (ADR 0018): the value closest to 0, the
+/// two ends of the range, or the values next to the ends. Otherwise any value in the range, where smaller
+/// choices give values closer to 0: 0, 1, -1, 2, -2, … while both signs are in range, then the rest of the
+/// longer side. A first choice of 0 means "any value", so shrinking prefers it.
 fn integer(c: &mut Choices, lo: i64, hi: i64) -> i64 {
+    if c.draw(3) == 3 {
+        let boundaries = boundaries(lo, hi);
+        return boundaries[c.draw(boundaries.len() as u64 - 1) as usize];
+    }
     let span = (i128::from(hi) - i128::from(lo)) as u64;
     let n = i128::from(c.draw(span));
     let (lo, hi) = (i128::from(lo), i128::from(hi));
@@ -115,6 +121,23 @@ fn integer(c: &mut Choices, lo: i64, hi: i64) -> i64 {
         }
     };
     v as i64
+}
+
+/// The boundary values of `lo..=hi`, simplest first, without repeats.
+fn boundaries(lo: i64, hi: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    for v in [
+        0.clamp(lo, hi),
+        lo,
+        hi,
+        lo.saturating_add(1).min(hi),
+        hi.saturating_sub(1).max(lo),
+    ] {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -150,9 +173,10 @@ mod tests {
 
     #[test]
     fn integers_start_near_zero() {
+        // A first choice of 0: any value in the range.
         let values = |lo, hi| {
             (0..=(hi - lo) as u64)
-                .map(|n| integer(&mut Choices::replay(&[n]), lo, hi))
+                .map(|n| integer(&mut Choices::replay(&[0, n]), lo, hi))
                 .collect::<Vec<_>>()
         };
         assert_eq!(values(-2, 3), [0, 1, -1, 2, -2, 3]);
@@ -160,6 +184,18 @@ mod tests {
         assert_eq!(values(5, 7), [5, 6, 7]);
         assert_eq!(values(-7, -5), [-5, -6, -7]);
         assert_eq!(values(i64::MIN, i64::MIN), [i64::MIN]);
+    }
+
+    #[test]
+    fn integers_are_boundary_values_one_time_in_four() {
+        // A first choice of 3: a boundary value, simplest first.
+        let boundary = |n| integer(&mut Choices::replay(&[3, n]), -1000, 0);
+        assert_eq!(
+            (0..4).map(boundary).collect::<Vec<_>>(),
+            [0, -1000, -999, -1]
+        );
+        assert_eq!(boundaries(1, 2000), [1, 2000, 2, 1999]);
+        assert_eq!(boundaries(5, 5), [5]);
     }
 
     #[test]
