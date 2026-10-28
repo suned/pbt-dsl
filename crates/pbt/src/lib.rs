@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pbt_dsl::{Spec, SpecMistake};
-use pbt_runtime::{Config, stateful};
+use pbt_runtime::{Config, Kind, RunResult, stateful};
 
 pub use setup::{Factory, Setup, SetupError, SetupFailure, sut_factory};
 
@@ -113,10 +113,14 @@ fn run_code(path: &Path, options: &RunOptions) -> u8 {
     match result {
         Ok(report) => {
             print!("{}", report::render(&name, &report, seed, &setup));
-            if matches!(report.result, pbt_runtime::RunResult::Passed { .. }) {
-                exit::PASSED
-            } else {
-                exit::VIOLATION
+            match &report.result {
+                RunResult::Passed { .. } => exit::PASSED,
+                RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. }
+                    if f.violation.kind == Kind::Specification =>
+                {
+                    exit::SPEC
+                }
+                _ => exit::VIOLATION,
             }
         }
         Err(payload) => {

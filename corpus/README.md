@@ -18,7 +18,7 @@ Two kinds of test use the corpus:
   shrink test cases against every variant, and check that the correct version raises no violation and
   that every bug is caught with the expected kind, shrunk to no larger than its known minimal case. The
   entry's specification is the `.pbt` file in its directory, such as `kv-store/kv-store.pbt`
-  ([ADR 0012](../docs/adr/0012-syntax-of-the-dsl-version-1.md)).
+  ([language reference](../docs/language.md)).
 
   ```sh
   devbox run -- cargo test -p pbt-corpus -- --nocapture   # plain processes; prints the metrics

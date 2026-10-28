@@ -124,17 +124,34 @@ pub struct HttpRequest {
 pub struct Rule {
     pub when: Option<Expr>,
     pub fields: Vec<(String, Expr)>,
+    pub where_: Option<Expr>,
+    /// The names `any` binds in the fields' patterns, and the kind of value each must be.
+    pub bindings: Vec<(String, Scalar)>,
+    /// The `afterwards` lines of the rule's block, which apply only when the rule matched.
+    pub updates: Vec<Update>,
+}
+
+/// The kind of value a binding takes from a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scalar {
+    Text,
+    Integer,
+    Bool,
+    /// Its uses do not fix a kind, so any of the above.
+    Any,
 }
 
 /// The update an `afterwards` postcondition determines.
 #[derive(Debug, Clone)]
 pub enum Update {
-    /// `x = e`
+    /// `x becomes e`
     Set(String, Expr),
-    /// `x[k] = e`
+    /// `x[k] becomes e`
     Put(String, Expr, Expr),
-    /// `k not in x`
+    /// `k not in x`, for a map or a set
     Remove(String, Expr),
+    /// `k in s`, for a set
+    Insert(String, Expr),
 }
 
 /// How long a service may take to accept connections when `ready_timeout` is not set (ADR 0013).
@@ -157,6 +174,7 @@ enum Ty {
     Num,
     Bool,
     Map(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
     Var(usize),
 }
 
@@ -166,12 +184,48 @@ struct Checker {
     vars: Vec<Option<Ty>>,
     states: BTreeMap<String, Ty>,
     randoms: BTreeMap<String, usize>,
+    /// The type each `random` definition draws, by index.
+    random_types: Vec<Ty>,
+    /// The `random` definitions with an alternative that failed to check.
+    incomplete_randoms: std::collections::BTreeSet<usize>,
     ports: Vec<String>,
+    /// The bindings used since the start of the current rule.
+    used: std::collections::BTreeSet<String>,
+    /// Bindings whose kind is known only once the whole file is checked.
+    pending: Vec<PendingBinding>,
+}
+
+struct PendingBinding {
+    action: String,
+    rule: usize,
+    binding: usize,
+    ty: Ty,
+    span: Span,
+}
+
+/// A rule as written: its condition, its `expect` line, and the `afterwards` lines of its block.
+struct RuleSource<'a> {
+    when: Option<&'a Expr>,
+    expect: &'a Expect,
+    posts: Vec<(&'a Post, Span)>,
+}
+
+const NO_AFTERWARDS_IN_INVARIANT: &str =
+    "an invariant observes the service without changing it, so it has no `afterwards`";
+
+const ANY_ONLY_IN_PATTERNS: &str =
+    "`any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`";
+
+/// Whether an expression is a JSON object or array, as a request's body or a response pattern.
+fn is_json(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Object { .. } | ExprKind::List(_))
 }
 
 /// What names an expression may use.
 struct Scope<'a> {
     params: &'a BTreeMap<String, Ty>,
+    /// The names a rule's response pattern binds, where they can be used.
+    bindings: Option<&'a BTreeMap<String, Ty>>,
     states: bool,
     /// Why state cannot be used here, when it cannot.
     context: &'a str,
@@ -194,6 +248,7 @@ impl Checker {
                 None => ty.clone(),
             },
             Ty::Map(k, v) => Ty::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            Ty::Set(e) => Ty::Set(Box::new(self.resolve(e))),
             _ => ty.clone(),
         }
     }
@@ -207,6 +262,7 @@ impl Checker {
                 true
             }
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
+            (Ty::Set(e1), Ty::Set(e2)) => self.unify(e1, e2),
             _ => a == b,
         }
     }
@@ -214,9 +270,10 @@ impl Checker {
     fn describe(&self, ty: &Ty) -> String {
         match self.resolve(ty) {
             Ty::Text => "text".into(),
-            Ty::Num => "a number".into(),
+            Ty::Num => "an integer".into(),
             Ty::Bool => "a condition".into(),
             Ty::Map(..) => "a map".into(),
+            Ty::Set(_) => "a set".into(),
             Ty::Var(_) => "a value".into(),
         }
     }
@@ -263,44 +320,76 @@ impl Checker {
                 }
                 ItemKind::Random { name, .. } => {
                     declare(self, name, "a `random` definition");
-                    let i = self.randoms.len();
-                    self.randoms.insert(name.name.clone(), i);
+                    if !self.randoms.contains_key(&name.name) {
+                        let i = self.randoms.len();
+                        self.randoms.insert(name.name.clone(), i);
+                        let ty = self.fresh();
+                        self.random_types.push(ty);
+                    }
                 }
                 ItemKind::Action { name, .. } => declare(self, name, "an action"),
                 ItemKind::Invariant { name, .. } => declare(self, name, "an invariant"),
             }
         }
 
+        // States, then `random` definitions, then actions: each needs the types of the ones before.
         let mut states = Vec::new();
         let mut randoms = Vec::new();
+        let mut random_spans = Vec::new();
         let mut actions = Vec::new();
+        let mut action_spans = Vec::new();
         for item in &file.items {
-            match &item.kind {
-                ItemKind::Service { .. } => {}
-                ItemKind::State { name, init } => {
-                    let scope = Scope {
-                        params: &BTreeMap::new(),
-                        states: false,
-                        context: "a state's starting value",
-                    };
-                    let ty = self.infer(init, &scope);
-                    let declared = self.states[&name.name].clone();
-                    self.unify(&declared, &ty);
-                    states.push((name.name.clone(), init.clone()));
-                }
-                ItemKind::Random { name, sources } => {
-                    randoms.push(self.random(name, sources));
-                }
+            if let ItemKind::State { name, init } = &item.kind {
+                let scope = Scope {
+                    params: &BTreeMap::new(),
+                    bindings: None,
+                    states: false,
+                    context: "a state's starting value",
+                };
+                let ty = self.infer(init, &scope);
+                let declared = self.states[&name.name].clone();
+                self.unify(&declared, &ty);
+                states.push((name.name.clone(), init.clone()));
+            }
+        }
+        for item in &file.items {
+            if let ItemKind::Random { name, sources } = &item.kind
+                && randoms.len() == self.randoms[&name.name]
+            {
+                randoms.push(self.random(name, sources));
+                random_spans.push(name.clone());
+            }
+        }
+        self.never_produce(&randoms, &random_spans);
+        for item in &file.items {
+            let checked = match &item.kind {
                 ItemKind::Action { name, params, body } => {
-                    if let Some(a) = self.action(name, params, body, false) {
-                        actions.push(a);
-                    }
+                    action_spans.push(name.span.clone());
+                    self.action(name, params, body, false)
                 }
                 ItemKind::Invariant { name, body } => {
-                    if let Some(a) = self.action(name, &[], body, true) {
-                        actions.push(a);
-                    }
+                    action_spans.push(name.span.clone());
+                    self.action(name, &[], body, true)
                 }
+                _ => continue,
+            };
+            actions.extend(checked);
+        }
+        self.resolve_bindings(&mut actions);
+        if self.errors.is_empty() && !actions.is_empty() {
+            let ready_at_start = |a: &ActionDef| {
+                a.params.iter().all(|(_, r)| {
+                    randoms[*r]
+                        .alts
+                        .iter()
+                        .any(|alt| !matches!(alt, Alt::Earlier(_) | Alt::OneOf(_)))
+                })
+            };
+            if !actions.iter().any(ready_at_start) {
+                self.error(
+                    action_spans[0].clone(),
+                    "no action can be chosen at the start of a test case: every action draws an argument from `earlier` or `one of`, which have nothing to draw yet; give one of them an alternative such as `or text`, or add an action without such arguments",
+                );
             }
         }
 
@@ -339,6 +428,64 @@ impl Checker {
             states,
             randoms,
             actions,
+        }
+    }
+
+    /// Reports each `random` definition that can never produce a value: all its alternatives draw earlier
+    /// values of definitions that never produce one, itself included.
+    fn never_produce(&mut self, randoms: &[RandomDef], names: &[Ident]) {
+        let mut produces = vec![false; randoms.len()];
+        loop {
+            let mut changed = false;
+            for (i, r) in randoms.iter().enumerate() {
+                if !produces[i]
+                    && r.alts.iter().any(|a| match a {
+                        Alt::Earlier(j) => produces[*j],
+                        _ => true,
+                    })
+                {
+                    produces[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (i, name) in names.iter().enumerate() {
+            // A definition with an alternative that failed to check has already been reported.
+            if !produces[i] && !self.incomplete_randoms.contains(&i) {
+                self.error(
+                    name.span.clone(),
+                    format!(
+                        "`{}` only draws earlier values, so it has nothing to draw first; add an alternative such as `or text`",
+                        name.name
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Fixes the kind of every binding, now that the whole file is checked.
+    fn resolve_bindings(&mut self, actions: &mut [ActionDef]) {
+        for p in std::mem::take(&mut self.pending) {
+            let kind = match self.resolve(&p.ty) {
+                Ty::Text => Scalar::Text,
+                Ty::Num => Scalar::Integer,
+                Ty::Bool => Scalar::Bool,
+                Ty::Var(_) => Scalar::Any,
+                other => {
+                    let found = self.describe(&other);
+                    self.error(
+                        p.span,
+                        format!("a value taken from a response is text, an integer, `true` or `false`, but this is used as {found}"),
+                    );
+                    continue;
+                }
+            };
+            if let Some(a) = actions.iter_mut().find(|a| a.name == p.action) {
+                a.rules[p.rule].bindings[p.binding].1 = kind;
+            }
         }
     }
 
@@ -543,46 +690,110 @@ impl Checker {
     }
 
     fn random(&mut self, name: &Ident, sources: &[Source]) -> RandomDef {
+        let index = self.randoms[&name.name];
+        let def_ty = self.random_types[index].clone();
         let mut alts = Vec::new();
         for s in sources {
-            match &s.kind {
+            let ty = match &s.kind {
                 SourceKind::Earlier(of) => match self.randoms.get(&of.name) {
-                    Some(&i) => alts.push(Alt::Earlier(i)),
+                    Some(&i) => {
+                        alts.push(Alt::Earlier(i));
+                        Some(self.random_types[i].clone())
+                    }
                     None => {
                         let msg = if self.states.contains_key(&of.name) {
                             format!(
-                                "`{}` is a state; `earlier` takes a `random` definition",
-                                of.name
+                                "`{}` is a state; `earlier` takes a `random` definition, and `one of {}` draws from a state",
+                                of.name, of.name
                             )
                         } else {
                             format!("`{}` is not a `random` definition", of.name)
                         };
                         self.error(of.span.clone(), msg);
+                        None
                     }
                 },
-                SourceKind::Text => alts.push(Alt::Text),
+                SourceKind::Text => {
+                    alts.push(Alt::Text);
+                    Some(Ty::Text)
+                }
                 SourceKind::Matching(re, span) => match pattern::parse(re) {
-                    Ok(node) => alts.push(Alt::Matching(node)),
+                    Ok(node) => {
+                        alts.push(Alt::Matching(node));
+                        Some(Ty::Text)
+                    }
                     Err(e) => {
                         let at = span.start + e.at;
                         self.error(at..at + e.len.max(1), e.message);
+                        None
                     }
                 },
+                SourceKind::Integer(lo, hi) => {
+                    alts.push(Alt::Integer(*lo, *hi));
+                    Some(Ty::Num)
+                }
+                SourceKind::OneOf(state) => match self.states.get(&state.name).cloned() {
+                    Some(st) => match self.element(&st) {
+                        Some(elem) => {
+                            alts.push(Alt::OneOf(state.name.clone()));
+                            Some(elem)
+                        }
+                        None => {
+                            let found = self.describe(&st);
+                            self.error(
+                                state.span.clone(),
+                                format!(
+                                    "`one of` needs a map or a set, but `{}` is {found}",
+                                    state.name
+                                ),
+                            );
+                            None
+                        }
+                    },
+                    None => {
+                        let msg = if self.randoms.contains_key(&state.name) {
+                            format!(
+                                "`{}` is a `random` definition; `one of` draws from a state, and `earlier {}` reuses drawn values",
+                                state.name, state.name
+                            )
+                        } else {
+                            format!("`{}` is not a state", state.name)
+                        };
+                        self.error(state.span.clone(), msg);
+                        None
+                    }
+                },
+            };
+            if let Some(ty) = ty
+                && !self.unify(&def_ty, &ty)
+            {
+                let (a, b) = (self.describe(&def_ty), self.describe(&ty));
+                self.error(
+                    s.span.clone(),
+                    format!("`{}` draws {a}, but this alternative draws {b}", name.name),
+                );
             }
         }
-        if sources
-            .iter()
-            .all(|s| matches!(s.kind, SourceKind::Earlier(_)))
-        {
-            self.error(
-                name.span.clone(),
-                format!(
-                    "`{}` only draws earlier values, so it has nothing to draw first; add an alternative such as `or text`",
-                    name.name
-                ),
-            );
+        if alts.len() < sources.len() {
+            self.incomplete_randoms.insert(index);
         }
         RandomDef { alts }
+    }
+
+    /// The type of what is `in` a value of type `ty`: a set's elements or a map's keys. A type not known yet
+    /// is taken to be a map, as in version 1.
+    fn element(&mut self, ty: &Ty) -> Option<Ty> {
+        match self.resolve(ty) {
+            Ty::Map(k, _) => Some(*k),
+            Ty::Set(e) => Some(*e),
+            Ty::Var(_) => {
+                let key = self.fresh();
+                let map = Ty::Map(Box::new(key.clone()), Box::new(self.fresh()));
+                self.unify(ty, &map);
+                Some(key)
+            }
+            _ => None,
+        }
     }
 
     fn action(
@@ -615,8 +826,11 @@ impl Checker {
                     ),
                 );
             }
-            match self.randoms.get(&p.from.name) {
-                Some(&i) => checked_params.push((p.name.name.clone(), i)),
+            let ty = match self.randoms.get(&p.from.name) {
+                Some(&i) => {
+                    checked_params.push((p.name.name.clone(), i));
+                    self.random_types[i].clone()
+                }
                 None => {
                     let msg = if self.states.contains_key(&p.from.name) {
                         format!(
@@ -627,13 +841,14 @@ impl Checker {
                         format!("`{}` is not a `random` definition", p.from.name)
                     };
                     self.error(p.from.span.clone(), msg);
+                    self.fresh()
                 }
-            }
-            // Every `random` definition draws text in version 1.
-            param_types.insert(p.name.name.clone(), Ty::Text);
+            };
+            param_types.insert(p.name.name.clone(), ty);
         }
         let scope = Scope {
             params: &param_types,
+            bindings: None,
             states: true,
             context: "",
         };
@@ -644,11 +859,10 @@ impl Checker {
             "an action"
         };
         let mut request = None;
-        let mut rules: Vec<(Option<&Expr>, &Expect, Span)> = Vec::new();
+        let mut rules: Vec<RuleSource> = Vec::new();
         let mut single_expect = false;
         let mut otherwise = false;
-        let mut updates = Vec::new();
-        let mut update_lines: Vec<(String, Option<String>, Span)> = Vec::new();
+        let mut posts: Vec<(&Post, Span)> = Vec::new();
         let mut in_afterwards = false;
 
         for stmt in &body.stmts {
@@ -662,8 +876,9 @@ impl Checker {
                     } else {
                         let request_scope = Scope {
                             params: &param_types,
+                            bindings: None,
                             states: false,
-                            context: "a request; version 1 builds requests from the action's arguments",
+                            context: "a request, which is built from the action's arguments",
                         };
                         request = self.request(r, &request_scope);
                     }
@@ -689,9 +904,13 @@ impl Checker {
                                 );
                             }
                             single_expect = true;
-                            rules.push((None, e, span));
+                            rules.push(RuleSource {
+                                when: None,
+                                expect: e,
+                                posts: Vec::new(),
+                            });
                         }
-                        StmtKind::When(cond, e) => {
+                        StmtKind::When(cond, outcome) => {
                             if single_expect {
                                 self.error(
                                     span.clone(),
@@ -700,9 +919,15 @@ impl Checker {
                             } else if otherwise {
                                 self.error(span.clone(), "`otherwise` must be the last rule");
                             }
-                            rules.push((Some(cond), e, span));
+                            if let Some((expect, posts)) = self.outcome(outcome, &span, invariant) {
+                                rules.push(RuleSource {
+                                    when: Some(cond),
+                                    expect,
+                                    posts,
+                                });
+                            }
                         }
-                        StmtKind::Otherwise(e) => {
+                        StmtKind::Otherwise(outcome) => {
                             if single_expect || rules.is_empty() {
                                 self.error(
                                     span.clone(),
@@ -712,40 +937,24 @@ impl Checker {
                                 self.error(span.clone(), "there is already an `otherwise` rule");
                             }
                             otherwise = true;
-                            rules.push((None, e, span));
+                            if let Some((expect, posts)) = self.outcome(outcome, &span, invariant) {
+                                rules.push(RuleSource {
+                                    when: None,
+                                    expect,
+                                    posts,
+                                });
+                            }
                         }
                         _ => unreachable!(),
                     }
                 }
-                StmtKind::Afterwards(e) => {
+                StmtKind::Afterwards(p) => {
                     in_afterwards = true;
                     if invariant {
-                        self.error(
-                            span,
-                            "an invariant observes the service without changing it, so it has no `afterwards`",
-                        );
+                        self.error(span, NO_AFTERWARDS_IN_INVARIANT);
                         continue;
                     }
-                    if let Some(u) = self.afterwards(e, &scope) {
-                        let (state, key) = match &u {
-                            Update::Set(x, _) => (x.clone(), None),
-                            Update::Put(x, k, _) | Update::Remove(x, k) => {
-                                (x.clone(), Some(format::expr(k)))
-                            }
-                        };
-                        if update_lines.iter().any(|(s, k, _)| {
-                            *s == state && (k.is_none() || key.is_none() || *k == key)
-                        }) {
-                            self.error(
-                                span.clone(),
-                                format!(
-                                    "this contradicts an earlier `afterwards` line about `{state}`: each part of the state can be stated once"
-                                ),
-                            );
-                        }
-                        update_lines.push((state, key, span));
-                        updates.push(u);
-                    }
+                    posts.push((p, span));
                 }
             }
         }
@@ -762,23 +971,47 @@ impl Checker {
             );
         }
         if rules.is_empty() {
-            self.error(
-                name.span.clone(),
-                format!("`{}` has no expectation; add an `expect` line", name.name),
-            );
+            if !body.stmts.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    StmtKind::Expect(_) | StmtKind::When(..) | StmtKind::Otherwise(_)
+                )
+            }) {
+                self.error(
+                    name.span.clone(),
+                    format!("`{}` has no expectation; add an `expect` line", name.name),
+                );
+            }
         } else if !single_expect && !otherwise {
-            let last = rules.last().expect("rules").2.clone();
+            let last = body
+                .stmts
+                .iter()
+                .rev()
+                .find(|s| matches!(s.kind, StmtKind::When(..)))
+                .map_or(name.span.clone(), |s| s.span.clone());
             self.error(
                 last,
                 "the `when` rules need an `otherwise` rule at the end, for the cases no `when` covers",
             );
         }
 
+        // Lines after the rules apply whatever rule matched. They see a rule's bindings only when there is
+        // one rule, a single `expect`.
+        let mut action_updates = Vec::new();
+        if !single_expect {
+            for (p, span) in &posts {
+                if let Some(u) = self.afterwards(p, &scope) {
+                    action_updates.push((u, span.clone()));
+                }
+            }
+            self.contradictions(&[], &action_updates);
+        }
+
         // Version 1 has only `http`; the parser rejects other protocols.
         let protocol = "http";
         let mut checked_rules = Vec::new();
-        for (cond, expect, _) in &rules {
-            if let Some(cond) = cond {
+        for r in &rules {
+            if let Some(cond) = r.when {
                 let ty = self.infer(cond, &scope);
                 if !self.unify(&ty, &Ty::Bool) {
                     let found = self.describe(&ty);
@@ -788,10 +1021,67 @@ impl Checker {
                     );
                 }
             }
-            let fields = self.expect(protocol, expect, &scope);
+            let mut bound: Vec<(String, Ty, Span)> = Vec::new();
+            let fields = self.expect(protocol, r.expect, &scope, &param_types, &mut bound);
+            let bindings: BTreeMap<String, Ty> = bound
+                .iter()
+                .map(|(n, t, _)| (n.clone(), t.clone()))
+                .collect();
+            let rule_scope = Scope {
+                params: &param_types,
+                bindings: Some(&bindings),
+                states: true,
+                context: "",
+            };
+            self.used.clear();
+            if let Some(w) = &r.expect.where_ {
+                self.condition(w, &rule_scope, "`where`");
+            }
+            let mut updates = Vec::new();
+            for (p, span) in &r.posts {
+                if let Some(u) = self.afterwards(p, &rule_scope) {
+                    updates.push((u, span.clone()));
+                }
+            }
+            if single_expect {
+                for (p, span) in &posts {
+                    if let Some(u) = self.afterwards(p, &rule_scope) {
+                        action_updates.push((u, span.clone()));
+                    }
+                }
+                self.contradictions(&[], &action_updates);
+            } else {
+                self.contradictions(&action_updates, &updates);
+            }
+            for (n, _, span) in &bound {
+                if !self.used.contains(n) {
+                    self.error(
+                        span.clone(),
+                        format!(
+                            "`{n}` is bound but never used; use it in `where` or an `afterwards` line, or write the value it must have"
+                        ),
+                    );
+                }
+            }
+            let rule_index = checked_rules.len();
+            for (i, (_, ty, span)) in bound.iter().enumerate() {
+                self.pending.push(PendingBinding {
+                    action: name.name.clone(),
+                    rule: rule_index,
+                    binding: i,
+                    ty: ty.clone(),
+                    span: span.clone(),
+                });
+            }
             checked_rules.push(Rule {
-                when: cond.cloned(),
+                when: r.when.cloned(),
                 fields,
+                where_: r.expect.where_.clone(),
+                bindings: bound
+                    .iter()
+                    .map(|(n, _, _)| (n.clone(), Scalar::Any))
+                    .collect(),
+                updates: updates.into_iter().map(|(u, _)| u).collect(),
             });
         }
 
@@ -804,8 +1094,78 @@ impl Checker {
             params: checked_params,
             request: request?,
             rules: checked_rules,
-            updates,
+            updates: action_updates.into_iter().map(|(u, _)| u).collect(),
         })
+    }
+
+    /// The `expect` line and `afterwards` lines of a rule's outcome.
+    fn outcome<'b>(
+        &mut self,
+        outcome: &'b Outcome,
+        span: &Span,
+        invariant: bool,
+    ) -> Option<(&'b Expect, Vec<(&'b Post, Span)>)> {
+        let block = match outcome {
+            Outcome::Line(e) => return Some((e, Vec::new())),
+            Outcome::Block(b) => b,
+        };
+        let mut expect = None;
+        let mut posts = Vec::new();
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                StmtKind::Expect(_) if expect.is_some() => self.error(
+                    stmt.span.clone(),
+                    "a rule has one `expect`; combine the fields with `,`",
+                ),
+                StmtKind::Expect(e) => {
+                    if !posts.is_empty() {
+                        self.error(
+                            stmt.span.clone(),
+                            "expectations come before the `afterwards` lines",
+                        );
+                    }
+                    expect = Some(e);
+                }
+                StmtKind::Afterwards(_) if invariant => {
+                    self.error(stmt.span.clone(), NO_AFTERWARDS_IN_INVARIANT)
+                }
+                StmtKind::Afterwards(p) => posts.push((p, stmt.span.clone())),
+                _ => self.error(
+                    stmt.span.clone(),
+                    "a rule's block holds its `expect` line, then any `afterwards` lines",
+                ),
+            }
+        }
+        if expect.is_none() {
+            self.error(span.clone(), "this rule's block needs an `expect` line");
+        }
+        Some((expect?, posts))
+    }
+
+    /// Reports each update in `new` that contradicts an update in `old` or an earlier one in `new`: each part
+    /// of the state can be stated once.
+    fn contradictions(&mut self, old: &[(Update, Span)], new: &[(Update, Span)]) {
+        let key = |u: &Update| match u {
+            Update::Set(x, _) => (x.clone(), None),
+            Update::Put(x, k, _) | Update::Remove(x, k) | Update::Insert(x, k) => {
+                (x.clone(), Some(format::expr(k)))
+            }
+        };
+        for (i, (u, span)) in new.iter().enumerate() {
+            let (state, k) = key(u);
+            let clash = old.iter().chain(&new[..i]).any(|(o, _)| {
+                let (s, ok) = key(o);
+                s == state && (ok.is_none() || k.is_none() || ok == k)
+            });
+            if clash {
+                self.error(
+                    span.clone(),
+                    format!(
+                        "this contradicts an earlier `afterwards` line about `{state}`: each part of the state can be stated once"
+                    ),
+                );
+            }
+        }
     }
 
     fn request(&mut self, r: &Request, scope: &Scope) -> Option<HttpRequest> {
@@ -835,7 +1195,11 @@ impl Checker {
         }
         self.infer(path, scope);
         if let Some(b) = body {
-            self.infer(b, scope);
+            if is_json(b) {
+                self.json(b, scope, None);
+            } else {
+                self.infer(b, scope);
+            }
         }
         Some(HttpRequest {
             method: method.name.clone(),
@@ -845,11 +1209,17 @@ impl Checker {
         })
     }
 
-    fn expect(&mut self, protocol: &str, expect: &Expect, scope: &Scope) -> Vec<(String, Expr)> {
+    fn expect(
+        &mut self,
+        protocol: &str,
+        expect: &Expect,
+        scope: &Scope,
+        params: &BTreeMap<String, Ty>,
+        bound: &mut Vec<(String, Ty, Span)>,
+    ) -> Vec<(String, Expr)> {
         let fields = protocol::fields(protocol);
         let mut out: Vec<(String, Expr)> = Vec::new();
         for (field, value) in &expect.fields {
-            let ty = self.infer(value, scope);
             if out.iter().any(|(f, _)| *f == field.name) {
                 self.error(
                     field.span.clone(),
@@ -858,8 +1228,9 @@ impl Checker {
                 continue;
             }
             let Some((_, field_ty)) = fields.iter().find(|(f, _)| *f == field.name) else {
+                self.infer(value, scope);
                 let msg = if protocol::unsupported_fields(protocol).contains(&field.name.as_str()) {
-                    format!("`{}` cannot be checked in version 1", field.name)
+                    format!("`{}` cannot be checked yet", field.name)
                 } else {
                     let names = fields
                         .iter()
@@ -874,9 +1245,27 @@ impl Checker {
                 self.error(field.span.clone(), msg);
                 continue;
             };
+            if *field_ty == FieldType::Body && is_json(value) {
+                let before = bound.len();
+                self.json(value, scope, Some(bound));
+                for (n, _, span) in &bound[before..] {
+                    if params.contains_key(n)
+                        || self.states.contains_key(n)
+                        || self.randoms.contains_key(n)
+                    {
+                        self.errors.push(Diagnostic::new(
+                            span.clone(),
+                            format!("`{n}` is already defined; choose another name for this value"),
+                        ));
+                    }
+                }
+                out.push((field.name.clone(), value.clone()));
+                continue;
+            }
+            let ty = self.infer(value, scope);
             let want = match field_ty {
-                FieldType::Number => Ty::Num,
-                FieldType::Text => Ty::Text,
+                FieldType::Integer => Ty::Num,
+                FieldType::Body => Ty::Text,
             };
             if !self.unify(&ty, &want) {
                 let (want, found) = (self.describe(&want), self.describe(&ty));
@@ -891,71 +1280,184 @@ impl Checker {
         out
     }
 
-    /// Checks an `afterwards` line and translates it into the update it determines.
-    fn afterwards(&mut self, e: &Expr, scope: &Scope) -> Option<Update> {
-        let state_name = |x: &Expr| match &x.kind {
-            ExprKind::Name(n) => Some(n.clone()),
-            _ => None,
-        };
-        let update = match &e.kind {
-            ExprKind::Binary(BinOp::Eq, left, value) => match &left.kind {
-                ExprKind::Name(x) => Some((
-                    x.clone(),
-                    left.span.clone(),
-                    Update::Set(x.clone(), (**value).clone()),
-                )),
-                ExprKind::Index(m, k) => state_name(m).map(|x| {
-                    (
-                        x.clone(),
-                        m.span.clone(),
-                        Update::Put(x, (**k).clone(), (**value).clone()),
-                    )
-                }),
-                _ => None,
+    /// Checks a JSON value: a request's body, or with `bound`, a response pattern whose `any` names are
+    /// collected there.
+    fn json(&mut self, e: &Expr, scope: &Scope, mut bound: Option<&mut Vec<(String, Ty, Span)>>) {
+        match &e.kind {
+            ExprKind::Object { fields, .. } => {
+                for (i, f) in fields.iter().enumerate() {
+                    if fields[..i].iter().any(|g| g.key == f.key) {
+                        self.error(
+                            f.key_span.clone(),
+                            format!("the field \"{}\" appears twice", f.key),
+                        );
+                    }
+                    self.json(&f.value, scope, bound.as_deref_mut());
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    self.json(item, scope, bound.as_deref_mut());
+                }
+            }
+            ExprKind::Null => {}
+            ExprKind::Any(id) => match bound {
+                Some(bound) => {
+                    if bound.iter().any(|(n, _, _)| *n == id.name) {
+                        self.error(
+                            id.span.clone(),
+                            format!("`{}` is bound twice in this pattern", id.name),
+                        );
+                    } else {
+                        let ty = self.fresh();
+                        bound.push((id.name.clone(), ty, id.span.clone()));
+                    }
+                }
+                None => {
+                    self.error(e.span.clone(), ANY_ONLY_IN_PATTERNS);
+                }
             },
-            ExprKind::Binary(BinOp::NotIn, k, m) => {
-                state_name(m).map(|x| (x.clone(), m.span.clone(), Update::Remove(x, (**k).clone())))
+            _ => {
+                let ty = self.infer(e, scope);
+                if matches!(self.resolve(&ty), Ty::Map(..) | Ty::Set(_)) {
+                    let found = self.describe(&ty);
+                    self.error(
+                        e.span.clone(),
+                        format!("a value in JSON is text, an integer, `true`, `false` or `null`; this is {found}"),
+                    );
+                }
             }
-            ExprKind::Binary(BinOp::In, k, m) => {
-                let (k, m) = (format::expr(k), format::expr(m));
-                self.error(
-                    e.span.clone(),
-                    format!(
-                        "`{k} in {m}` does not say which value `{k}` should have; write `{m}[{k}] = …`"
-                    ),
-                );
-                return None;
-            }
-            _ => None,
-        };
-        let Some((state, span, update)) = update else {
-            self.error(
-                e.span.clone(),
-                "this does not determine a single next state; an `afterwards` line must be `x = …`, `x[k] = …` or `k not in x`, where `x` is a state",
-            );
-            return None;
-        };
-        if !self.states.contains_key(&state) {
-            self.error(
-                span,
-                format!("`{state}` is not a state; only state changes after an action"),
-            );
-            return None;
         }
-        let ty = self.infer(e, scope);
-        self.unify(&ty, &Ty::Bool);
-        Some(update)
+    }
+
+    /// Checks an `afterwards` line and translates it into the update it determines.
+    fn afterwards(&mut self, post: &Post, scope: &Scope) -> Option<Update> {
+        let not_single = |c: &mut Checker, span: Span| {
+            c.error(
+                span,
+                "this does not determine a single next state; an `afterwards` line is `x becomes …`, `x[k] becomes …`, `k in s` or `k not in x`, where `x` and `s` are states",
+            );
+        };
+        match post {
+            Post::Becomes(target, value) => {
+                let (state, span, update) = match &target.kind {
+                    ExprKind::Name(x) => (
+                        x.clone(),
+                        target.span.clone(),
+                        Update::Set(x.clone(), value.clone()),
+                    ),
+                    ExprKind::Index(m, k) => match &m.kind {
+                        ExprKind::Name(x) => (
+                            x.clone(),
+                            m.span.clone(),
+                            Update::Put(x.clone(), (**k).clone(), value.clone()),
+                        ),
+                        _ => {
+                            not_single(self, target.span.clone());
+                            return None;
+                        }
+                    },
+                    _ => {
+                        self.error(
+                            target.span.clone(),
+                            "`becomes` says what a state, or one entry of a map, is after the action, such as `x becomes …` or `x[k] becomes …`",
+                        );
+                        return None;
+                    }
+                };
+                if !self.states.contains_key(&state) {
+                    self.error(
+                        span,
+                        format!("`{state}` is not a state; only state changes after an action"),
+                    );
+                    return None;
+                }
+                let (tt, vt) = (self.infer(target, scope), self.infer(value, scope));
+                if !self.unify(&tt, &vt) {
+                    let (want, found) = (self.describe(&tt), self.describe(&vt));
+                    self.error(
+                        value.span.clone(),
+                        format!("`{}` is {want}, but this is {found}", format::expr(target)),
+                    );
+                }
+                Some(update)
+            }
+            Post::Fact(e) => match &e.kind {
+                ExprKind::Binary(BinOp::Eq, l, r)
+                    if matches!(l.kind, ExprKind::Name(_) | ExprKind::Index(..)) =>
+                {
+                    let (l, r) = (format::expr(l), format::expr(r));
+                    self.error(
+                        e.span.clone(),
+                        format!(
+                            "`=` states that two things are equal; to say what `{l}` is after the action, write `{l} becomes {r}`"
+                        ),
+                    );
+                    None
+                }
+                ExprKind::Binary(op @ (BinOp::In | BinOp::NotIn), k, m) => {
+                    let ExprKind::Name(x) = &m.kind else {
+                        not_single(self, e.span.clone());
+                        return None;
+                    };
+                    if !self.states.contains_key(x) {
+                        self.error(
+                            m.span.clone(),
+                            format!("`{x}` is not a state; only state changes after an action"),
+                        );
+                        return None;
+                    }
+                    self.infer(e, scope);
+                    let is_set = matches!(self.resolve(&self.states[x]), Ty::Set(_));
+                    match op {
+                        BinOp::NotIn => Some(Update::Remove(x.clone(), (**k).clone())),
+                        _ if is_set => Some(Update::Insert(x.clone(), (**k).clone())),
+                        _ => {
+                            let k = format::expr(k);
+                            self.error(
+                                e.span.clone(),
+                                format!(
+                                    "`{k} in {x}` does not say which value `{k}` should have; write `{x}[{k}] becomes …`"
+                                ),
+                            );
+                            None
+                        }
+                    }
+                }
+                _ => {
+                    not_single(self, e.span.clone());
+                    None
+                }
+            },
+        }
     }
 
     fn infer(&mut self, e: &Expr, scope: &Scope) -> Ty {
         match &e.kind {
             ExprKind::Num(_) => Ty::Num,
+            ExprKind::Bool(_) => Ty::Bool,
             ExprKind::List(_) => {
                 self.error(
                     e.span.clone(),
-                    "lists can only be used in a service's `command`",
+                    "lists can only be used in a service's `command`, or as a JSON array in a body",
                 );
                 self.fresh()
+            }
+            ExprKind::Object { .. } | ExprKind::Null => {
+                self.error(
+                    e.span.clone(),
+                    "JSON values can only be used as a request's body, after `with body`, or as a response's `body` in an `expect` line",
+                );
+                self.fresh()
+            }
+            ExprKind::Any(_) => {
+                self.error(e.span.clone(), ANY_ONLY_IN_PATTERNS);
+                self.fresh()
+            }
+            ExprKind::EmptySet => Ty::Set(Box::new(self.fresh())),
+            ExprKind::Neg(inner) => {
+                self.integer(inner, scope, "`-`");
+                Ty::Num
             }
             ExprKind::Duration(..) => {
                 self.error(
@@ -980,6 +1482,10 @@ impl Checker {
                 if let Some(t) = scope.params.get(n) {
                     return t.clone();
                 }
+                if let Some(t) = scope.bindings.and_then(|b| b.get(n)) {
+                    self.used.insert(n.clone());
+                    return t.clone();
+                }
                 if let Some(t) = self.states.get(n) {
                     if scope.states {
                         return t.clone();
@@ -1002,12 +1508,11 @@ impl Checker {
             }
             ExprKind::Count(inner) => {
                 let ty = self.infer(inner, scope);
-                let map = Ty::Map(Box::new(self.fresh()), Box::new(self.fresh()));
-                if !self.unify(&ty, &map) {
+                if self.element(&ty).is_none() {
                     let found = self.describe(&ty);
                     self.error(
                         inner.span.clone(),
-                        format!("`count` needs a map, but this is {found}"),
+                        format!("`count` needs a map or a set, but this is {found}"),
                     );
                 }
                 Ty::Num
@@ -1052,28 +1557,58 @@ impl Checker {
                     }
                     BinOp::In | BinOp::NotIn => {
                         let (lt, rt) = (self.infer(l, scope), self.infer(r, scope));
-                        let key = self.fresh();
-                        let map = Ty::Map(Box::new(key.clone()), Box::new(self.fresh()));
-                        if !self.unify(&rt, &map) {
-                            let found = self.describe(&rt);
-                            self.error(
-                                r.span.clone(),
-                                format!(
-                                    "`{}` needs a map on its right, but this is {found}",
-                                    op.as_str()
-                                ),
-                            );
-                        } else if !self.unify(&lt, &key) {
-                            let (want, found) = (self.describe(&key), self.describe(&lt));
-                            self.error(
-                                l.span.clone(),
-                                format!("this map's keys are {want}, but this is {found}"),
-                            );
+                        match self.element(&rt) {
+                            None => {
+                                let found = self.describe(&rt);
+                                self.error(
+                                    r.span.clone(),
+                                    format!(
+                                        "`{}` needs a map or a set on its right, but this is {found}",
+                                        op.as_str()
+                                    ),
+                                );
+                            }
+                            Some(key) => {
+                                if !self.unify(&lt, &key) {
+                                    let what = if matches!(self.resolve(&rt), Ty::Set(_)) {
+                                        "this set's elements"
+                                    } else {
+                                        "this map's keys"
+                                    };
+                                    let (want, found) = (self.describe(&key), self.describe(&lt));
+                                    self.error(
+                                        l.span.clone(),
+                                        format!("{what} are {want}, but this is {found}"),
+                                    );
+                                }
+                            }
                         }
+                    }
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let word = format!("`{}`", op.as_str());
+                        self.integer(l, scope, &word);
+                        self.integer(r, scope, &word);
+                    }
+                    BinOp::Add | BinOp::Sub => {
+                        let word = format!("`{}`", op.as_str());
+                        self.integer(l, scope, &word);
+                        self.integer(r, scope, &word);
+                        return Ty::Num;
                     }
                 }
                 Ty::Bool
             }
+        }
+    }
+
+    fn integer(&mut self, e: &Expr, scope: &Scope, word: &str) {
+        let ty = self.infer(e, scope);
+        if !self.unify(&ty, &Ty::Num) {
+            let found = self.describe(&ty);
+            self.error(
+                e.span.clone(),
+                format!("{word} needs integers, but this is {found}"),
+            );
         }
     }
 

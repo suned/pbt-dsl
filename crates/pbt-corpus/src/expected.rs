@@ -20,14 +20,13 @@ pub struct Variant {
     pub minimal_case: Vec<Step>,
 }
 
-/// One abstract operation, in the service-specific form `expected.json` uses.
+/// One abstract operation, in the service-specific form `expected.json` uses: the operation's name and its
+/// arguments, such as `{ "op": "put", "key": "a", "value": "" }`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Step {
     pub op: String,
-    #[serde(default)]
-    pub key: Option<String>,
-    #[serde(default)]
-    pub value: Option<String>,
+    #[serde(flatten)]
+    pub args: BTreeMap<String, serde_json::Value>,
 }
 
 /// The directory of the corpus entry `name`.

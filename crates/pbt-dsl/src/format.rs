@@ -112,10 +112,22 @@ fn source(s: &Source) -> String {
         SourceKind::Earlier(name) => format!("earlier {}", name.name),
         SourceKind::Text => "text".into(),
         SourceKind::Matching(re, _) => format!("text matching /{re}/"),
+        SourceKind::Integer(lo, hi) => format!("integer between {lo} and {hi}"),
+        SourceKind::OneOf(name) => format!("one of {}", name.name),
     }
 }
 
+/// The longest line the formatter writes before it breaks a line (ADR 0015).
+const WIDTH: usize = 100;
+
 fn block(out: &mut String, b: &Block) {
+    statements(out, b, 2);
+    out.push_str("}\n");
+}
+
+/// The statements of a block, each indented by `indent` spaces, and the block's trailing comments.
+fn statements(out: &mut String, b: &Block, indent: usize) {
+    let pad = " ".repeat(indent);
     // The width of the longest rule head (`when …` or `otherwise`) in each run of consecutive rules.
     let head = |s: &Stmt| match &s.kind {
         StmtKind::When(cond, _) => Some(format!("when {}", expr(cond))),
@@ -140,44 +152,133 @@ fn block(out: &mut String, b: &Block) {
     }
 
     for (stmt, width) in b.stmts.iter().zip(widths) {
-        comments(out, &stmt.comments, "  ");
-        out.push_str("  ");
+        comments(out, &stmt.comments, &pad);
+        out.push_str(&pad);
         match &stmt.kind {
             StmtKind::Request(r) => {
                 let RequestForm::Http { method, path, body } = &r.form;
-                out.push_str(&format!(
+                let line = format!(
                     "request {} {} {} on {}",
                     r.protocol.name,
                     method.name,
                     expr(path),
                     r.port.name
-                ));
-                if let Some(body) = body {
-                    out.push_str(&format!(" with body {}", expr(body)));
+                );
+                match body {
+                    None => out.push_str(&line),
+                    Some(body) => {
+                        let prefix = format!("{line} with body ");
+                        let one = format!("{prefix}{}", expr(body));
+                        if fits(indent, &one) {
+                            out.push_str(&one);
+                        } else {
+                            out.push_str(&prefix);
+                            out.push_str(&broken(body, indent));
+                        }
+                    }
                 }
             }
-            StmtKind::Expect(e) => out.push_str(&format!("expect {}", fields(e))),
-            StmtKind::When(..) | StmtKind::Otherwise(_) => {
-                let (StmtKind::When(_, e) | StmtKind::Otherwise(e)) = &stmt.kind else {
-                    unreachable!()
-                };
+            StmtKind::Expect(e) => out.push_str(&expectation("expect ", e, indent)),
+            StmtKind::When(_, outcome) | StmtKind::Otherwise(outcome) => {
                 let h = head(stmt).expect("a rule");
-                out.push_str(&format!("{h:width$} -> expect {}", fields(e)));
+                let h = format!("{h:width$} -> ");
+                match outcome {
+                    Outcome::Line(e) => {
+                        out.push_str(&expectation(&format!("{h}expect "), e, indent))
+                    }
+                    Outcome::Block(inner) => {
+                        out.push_str(&format!("{h}{{\n"));
+                        statements(out, inner, indent + 2);
+                        out.push_str(&pad);
+                        out.push('}');
+                    }
+                }
             }
-            StmtKind::Afterwards(e) => out.push_str(&format!("afterwards {}", expr(e))),
+            StmtKind::Afterwards(Post::Becomes(t, v)) => {
+                out.push_str(&format!("afterwards {} becomes {}", expr(t), expr(v)))
+            }
+            StmtKind::Afterwards(Post::Fact(e)) => out.push_str(&format!("afterwards {}", expr(e))),
         }
         out.push('\n');
     }
-    comments(out, &b.trailing, "  ");
-    out.push_str("}\n");
+    comments(out, &b.trailing, &pad);
 }
 
-fn fields(e: &Expect) -> String {
-    e.fields
-        .iter()
-        .map(|(name, value)| format!("{} {}", name.name, expr(value)))
-        .collect::<Vec<_>>()
-        .join(", ")
+/// Whether `line`, indented by `indent` spaces, fits within the width.
+fn fits(indent: usize, line: &str) -> bool {
+    indent + line.chars().count() <= WIDTH
+}
+
+/// An `expect` line after `prefix`. When it is too long, `where` moves to a line of its own, then the body's
+/// object breaks into one field per line.
+fn expectation(prefix: &str, e: &Expect, indent: usize) -> String {
+    let fields_line = |broken_body: bool| {
+        e.fields
+            .iter()
+            .map(|(name, value)| {
+                let v = if broken_body && matches!(value.kind, ExprKind::Object { .. }) {
+                    broken(value, indent)
+                } else {
+                    expr(value)
+                };
+                format!("{} {v}", name.name)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let main = format!("{prefix}{}", fields_line(false));
+    let Some(w) = &e.where_ else {
+        return if fits(indent, &main) {
+            main
+        } else {
+            format!("{prefix}{}", fields_line(true))
+        };
+    };
+    let where_ = format!("where {}", expr(w));
+    let one = format!("{main} {where_}");
+    if fits(indent, &one) {
+        return one;
+    }
+    let next = format!("\n{}{where_}", " ".repeat(indent + 2));
+    if fits(indent, &main) {
+        format!("{main}{next}")
+    } else {
+        format!("{prefix}{}{next}", fields_line(true))
+    }
+}
+
+/// A JSON object with one field per line, the closing brace at `indent`.
+fn broken(e: &Expr, indent: usize) -> String {
+    let ExprKind::Object { fields, rest } = &e.kind else {
+        return expr(e);
+    };
+    let pad = " ".repeat(indent + 2);
+    let mut s = String::from("{\n");
+    for f in fields {
+        s.push_str(&format!("{pad}{}: {},\n", json_key(&f.key), expr(&f.value)));
+    }
+    if *rest {
+        s.push_str(&format!("{pad}...\n"));
+    }
+    s.push_str(&" ".repeat(indent));
+    s.push('}');
+    s
+}
+
+/// A field name as JSON writes it.
+fn json_key(key: &str) -> String {
+    let mut s = String::from("\"");
+    for c in key.chars() {
+        match c {
+            '"' => s.push_str("\\\""),
+            '\\' => s.push_str("\\\\"),
+            '{' => s.push_str("\\{"),
+            '}' => s.push_str("\\}"),
+            c => s.push(c),
+        }
+    }
+    s.push('"');
+    s
 }
 
 /// An expression in canonical form, with only the parentheses its meaning needs.
@@ -186,12 +287,15 @@ pub fn expr(e: &Expr) -> String {
 }
 
 const NOT: u8 = 3;
-const POSTFIX: u8 = 5;
+const NEG: u8 = 6;
+const POSTFIX: u8 = 7;
 
 fn precedence(e: &Expr) -> u8 {
     match &e.kind {
         ExprKind::Binary(op, ..) => op.precedence(),
         ExprKind::Not(_) => NOT,
+        ExprKind::Neg(_) => NEG,
+        ExprKind::Num(n) if *n < 0 => NEG,
         _ => POSTFIX + 1,
     }
 }
@@ -199,8 +303,23 @@ fn precedence(e: &Expr) -> u8 {
 fn prec_expr(e: &Expr, min: u8) -> String {
     let s = match &e.kind {
         ExprKind::Num(n) => n.to_string(),
+        ExprKind::Bool(b) => b.to_string(),
+        ExprKind::Null => "null".into(),
         ExprKind::Name(n) => n.clone(),
         ExprKind::EmptyMap => "empty map".into(),
+        ExprKind::EmptySet => "empty set".into(),
+        ExprKind::Neg(inner) => format!("-{}", prec_expr(inner, NEG)),
+        ExprKind::Any(name) => format!("any {}", name.name),
+        ExprKind::Object { fields, rest } => {
+            let mut parts: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{}: {}", json_key(&f.key), expr(&f.value)))
+                .collect();
+            if *rest {
+                parts.push("...".into());
+            }
+            format!("{{{}}}", parts.join(", "))
+        }
         ExprKind::Count(inner) => format!("count({})", expr(inner)),
         ExprKind::List(items) => {
             let items: Vec<String> = items.iter().map(expr).collect();
@@ -211,7 +330,7 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         ExprKind::Not(inner) => format!("not {}", prec_expr(inner, NOT)),
         ExprKind::Binary(op, l, r) => {
             let p = op.precedence();
-            // `and` and `or` group to the left; comparisons do not chain.
+            // `and`, `or`, `+` and `-` group to the left; comparisons do not chain.
             let (lmin, rmin) = if p == 4 { (p + 1, p + 1) } else { (p, p + 1) };
             format!(
                 "{} {} {}",

@@ -1,5 +1,5 @@
-//! Assertions shared by the kv-store acceptance tests. The specification is `corpus/kv-store/kv-store.pbt`,
-//! and the service is set up by the same code as `pbt run` (`pbt::sut_factory`), in a VM or as host
+//! Assertions shared by the corpus acceptance tests. Each entry is specified by `corpus/<entry>/<entry>.pbt`,
+//! and its service is set up by the same code as `pbt run` (`pbt::sut_factory`), in a VM or as host
 //! processes. The variant is selected by appending `--variant <name>` to the specification's command.
 
 use std::path::Path;
@@ -8,11 +8,69 @@ use std::time::Instant;
 use pbt::RunOptions;
 use pbt_corpus::expected::{Manifest, Step, entry_dir};
 use pbt_corpus::shape::{Size, same_shape};
-use pbt_dsl::{Call, Spec};
+use pbt_dsl::{Call, Spec, Value};
 use pbt_runtime::stateful::{self, Report};
 use pbt_runtime::{Config, RunResult};
 
 pub const MAX_STEPS: usize = 20;
+
+/// A corpus entry, and how its test cases are written in its `expected.json`.
+pub struct Entry {
+    pub name: &'static str,
+    /// The arguments that name something the service created, compared only by which are equal.
+    pub references: &'static [&'static str],
+    /// A call of the specification, as a step of `expected.json`.
+    pub to_step: fn(&Call) -> Step,
+}
+
+#[allow(dead_code)]
+pub const KV_STORE: Entry = Entry {
+    name: "kv-store",
+    references: &[],
+    to_step: |call| step(&call.action, call, &[("key", "key"), ("value", "value")]),
+};
+
+/// accounts: `deposit_nothing` is a deposit, and accounts are references.
+#[allow(dead_code)]
+pub const ACCOUNTS: Entry = Entry {
+    name: "accounts",
+    references: &["account", "id", "from", "to"],
+    to_step: |call| {
+        let op = match call.action.as_str() {
+            "deposit_nothing" => "deposit",
+            other => other,
+        };
+        step(
+            op,
+            call,
+            &[
+                ("id", "account"),
+                ("source", "from"),
+                ("target", "to"),
+                ("amount", "amount"),
+            ],
+        )
+    },
+};
+
+/// A step with operation `op`, and the call's arguments renamed as `names` says.
+fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
+    let args = names
+        .iter()
+        .filter_map(|(from, to)| {
+            let json = match call.arg(from)? {
+                Value::Text(s) => serde_json::Value::from(s.clone()),
+                Value::Num(n) => serde_json::Value::from(*n),
+                other => panic!("argument {other}"),
+            };
+            Some((to.to_string(), json))
+        })
+        .collect();
+    Step {
+        op: op.into(),
+        args,
+    }
+}
 
 /// How the service runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,21 +89,13 @@ pub fn env_or(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn spec() -> Spec {
-    Spec::load(&entry_dir("kv-store").join("kv-store.pbt")).unwrap_or_else(|e| panic!("{e}"))
+fn spec(entry: &Entry) -> Spec {
+    Spec::load(&entry_dir(entry.name).join(format!("{}.pbt", entry.name)))
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// A call in the form `expected.json` uses.
-fn to_step(call: &Call) -> Step {
-    Step {
-        op: call.action.clone(),
-        key: call.text_arg("key").map(Into::into),
-        value: call.text_arg("value").map(Into::into),
-    }
-}
-
-fn run(mode: Mode, variant: &str, seed: u64, max_cases: usize) -> Report<Call> {
-    let spec = spec();
+fn run(entry: &Entry, mode: Mode, variant: &str, seed: u64, max_cases: usize) -> Report<Call> {
+    let spec = spec(entry);
     let options = RunOptions {
         no_isolation: mode == Mode::Process,
         free_ports: mode == Mode::Process,
@@ -53,7 +103,7 @@ fn run(mode: Mode, variant: &str, seed: u64, max_cases: usize) -> Report<Call> {
         cache: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pbt-cache")),
         ..RunOptions::default()
     };
-    let (factory, _) = pbt::sut_factory(&spec, &entry_dir("kv-store"), &options)
+    let (factory, _) = pbt::sut_factory(&spec, &entry_dir(entry.name), &options)
         .unwrap_or_else(|e| panic!("[{variant}] set up: {e:?}"));
     let config = Config {
         seed,
@@ -90,8 +140,8 @@ pub fn render(steps: &[Step]) -> String {
         .iter()
         .map(|s| {
             let mut out = s.op.clone();
-            for arg in [&s.key, &s.value].into_iter().flatten() {
-                out.push_str(&format!(" {arg:?}"));
+            for (name, value) in &s.args {
+                out.push_str(&format!(" {name}={value}"));
             }
             out
         })
@@ -101,11 +151,11 @@ pub fn render(steps: &[Step]) -> String {
 
 /// Checks that `variant` raises no violation, over `PBT_SEEDS` runs (default `seeds`) of `PBT_CASES` test
 /// cases (default `cases`).
-pub fn assert_no_violation(mode: Mode, variant: &str, seeds: usize, cases: usize) {
+pub fn assert_no_violation(entry: &Entry, mode: Mode, variant: &str, seeds: usize, cases: usize) {
     let cases = env_or("PBT_CASES", cases);
     for seed in 0..env_or("PBT_SEEDS", seeds) as u64 {
-        let report = run(mode, variant, seed, cases);
-        let steps: Vec<Step> = report.steps.iter().map(to_step).collect();
+        let report = run(entry, mode, variant, seed, cases);
+        let steps: Vec<Step> = report.steps.iter().map(entry.to_step).collect();
         match report.result {
             RunResult::Passed { cases } => {
                 println!("[{variant}] seed {seed}: {cases} cases, no violation")
@@ -120,8 +170,8 @@ pub fn assert_no_violation(mode: Mode, variant: &str, seeds: usize, cases: usize
 
 /// Checks that `variant`'s bug is caught within `PBT_CASES` test cases (default `cases`), with the
 /// expected kind, and shrunk to no larger than the known minimal case.
-pub fn assert_caught(mode: Mode, variant: &str, cases: usize) {
-    let manifest = Manifest::load(&entry_dir("kv-store"));
+pub fn assert_caught(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
+    let manifest = Manifest::load(&entry_dir(entry.name));
     let expected = &manifest.variants[variant];
     let kind = expected
         .violation
@@ -129,25 +179,24 @@ pub fn assert_caught(mode: Mode, variant: &str, cases: usize) {
         .expect("a bug variant has a violation kind");
     let minimal = &expected.minimal_case;
 
-    let report = run(mode, variant, 0, env_or("PBT_CASES", cases));
-    let steps: Vec<Step> = report.steps.iter().map(to_step).collect();
+    let report = run(entry, mode, variant, 0, env_or("PBT_CASES", cases));
+    let steps: Vec<Step> = report.steps.iter().map(entry.to_step).collect();
     let failure = match report.result {
         RunResult::Failed(f) => f,
         other => panic!("[{variant}] bug not caught: {other:?}"),
     };
 
-    let (size, minimal_size) = (Size::of(&steps), Size::of(minimal));
+    let (size, minimal_size) = (
+        Size::of(&steps, entry.references),
+        Size::of(minimal, entry.references),
+    );
     println!(
-        "[{variant}] caught after {} cases, {} shrink attempts\n  shrunk:  {}  ({} steps, {} chars)\n  minimal: {}  ({} steps, {} chars)\n  same shape: {}",
+        "[{variant}] caught after {} cases, {} shrink attempts\n  shrunk:  {}  ({size:?})\n  minimal: {}  ({minimal_size:?})\n  same shape: {}",
         failure.cases_to_detect,
         failure.shrink_attempts,
         render(&steps),
-        size.steps,
-        size.chars,
         render(minimal),
-        minimal_size.steps,
-        minimal_size.chars,
-        same_shape(&steps, minimal),
+        same_shape(&steps, minimal, entry.references),
     );
 
     assert_eq!(

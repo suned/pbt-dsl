@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use pbt_dsl::Call;
 use pbt_runtime::stateful::Report;
-use pbt_runtime::{Failure, RunResult};
+use pbt_runtime::{Failure, Kind, RunResult};
 
 use crate::Setup;
 
@@ -35,13 +35,22 @@ fn failure(
     footer: &str,
 ) {
     let v = &f.violation;
-    let _ = writeln!(
-        out,
-        "{service}: {} violation in `{}`, found after {} test cases",
-        v.kind.as_str(),
-        v.check,
-        f.cases_to_detect
-    );
+    let mistake = v.kind == Kind::Specification;
+    if mistake {
+        let _ = writeln!(
+            out,
+            "{service}: mistake in the specification in `{}`, found after {} test cases",
+            v.check, f.cases_to_detect
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{service}: {} violation in `{}`, found after {} test cases",
+            v.kind.as_str(),
+            v.check,
+            f.cases_to_detect
+        );
+    }
     if let Some(n) = reproduced {
         let _ = writeln!(
             out,
@@ -69,7 +78,11 @@ fn failure(
         );
     }
     let indent = " ".repeat(width + 4);
-    let _ = writeln!(out, "{indent}expected: {}", v.expected);
-    let _ = writeln!(out, "{indent}observed: {}", v.observed);
+    if mistake {
+        let _ = writeln!(out, "{indent}{}", v.observed);
+    } else {
+        let _ = writeln!(out, "{indent}expected: {}", v.expected);
+        let _ = writeln!(out, "{indent}observed: {}", v.observed);
+    }
     let _ = writeln!(out, "  {footer} · shrunk in {} attempts", f.shrink_attempts);
 }

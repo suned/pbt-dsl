@@ -13,6 +13,9 @@ pub enum Kind {
     SideEffect,
     ResourceBound,
     Timeout,
+    /// Not a violation by the SUT: the specification contradicts itself or cannot be evaluated in this
+    /// test case. It is shrunk like a violation, so that the case that shows it is small.
+    Specification,
 }
 
 impl Kind {
@@ -23,6 +26,7 @@ impl Kind {
             Kind::SideEffect => "side_effect",
             Kind::ResourceBound => "resource_bound",
             Kind::Timeout => "timeout",
+            Kind::Specification => "specification",
         }
     }
 }
@@ -214,6 +218,34 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
         out.push([&drawn[..s.start], &drawn[s.end..]].concat());
     }
 
+    // 1b. Delete each span, and re-align what follows it. A later value may have been drawn differently
+    // because of the deleted one (an alternative that reused an earlier value now has none to reuse), so it
+    // reads a different number of choices: try inserting or removing one choice where each of the next few
+    // spans starts.
+    let mut by_size = record.spans.clone();
+    by_size.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for s in &by_size {
+        let deleted = [&drawn[..s.start], &drawn[s.end..]].concat();
+        let mut next: Vec<usize> = record
+            .spans
+            .iter()
+            .filter(|t| t.start >= s.end && t.start < s.end + 16)
+            .map(|t| t.start - s.len())
+            .collect();
+        next.sort();
+        next.dedup();
+        for at in next.into_iter().take(4) {
+            let mut inserted = deleted.clone();
+            inserted.insert(at, 0);
+            out.push(inserted);
+            if at < deleted.len() {
+                let mut removed = deleted.clone();
+                removed.remove(at);
+                out.push(removed);
+            }
+        }
+    }
+
     // 2. Delete blocks of 8, 4, 2 and 1 choices.
     for k in [8, 4, 2, 1] {
         for i in (0..drawn.len().saturating_sub(k - 1)).rev() {
@@ -247,8 +279,16 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
     out
 }
 
+/// Smaller values to try for a choice: 0, then values ever closer to `v` (v − v/2, v − v/4, …, v − 1), so
+/// that repeated shrinking finds the smallest value that still fails in logarithmically many steps.
 fn lowered(v: u64) -> Vec<u64> {
-    let mut values = vec![0, v / 2, v.saturating_sub(1)];
+    let mut values = vec![0];
+    let mut d = v / 2;
+    while d > 0 {
+        values.push(v - d);
+        d /= 2;
+    }
+    values.push(v.saturating_sub(1));
     values.retain(|&x| x < v);
     values.dedup();
     values

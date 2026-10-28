@@ -117,8 +117,10 @@ The surface users write. It must be able to express:
 - environment setup: clock behaviour, external service mocks and faults.
 
 The DSL is an external language of the project's own, designed for humans to read and agents to write
-([ADR 0011](docs/adr/0011-form-of-the-dsl-and-its-model-language.md)). The syntax of version 1, which covers
-what `corpus/kv-store` needs, is decided in [ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md).
+([ADR 0011](docs/adr/0011-form-of-the-dsl-and-its-model-language.md)). Its syntax is decided per corpus
+entry: version 1 for `corpus/kv-store` ([ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md)), and
+version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-version-2.md)). The language
+as it is today is described in [`docs/language.md`](docs/language.md).
 
 ### 4. Protocol adapters
 
@@ -150,19 +152,21 @@ guest/               the guest image: its own Cargo workspace, built for aarch64
 corpus/              reference services with planted bugs, the framework's acceptance suite
   README.md          the list of entries and how to check them
   kv-store/          in-memory key-value store over HTTP (Python), specified in kv-store.pbt
+  accounts/          bank accounts over HTTP with JSON bodies (Python), specified in accounts.pbt
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
     README.md        how to write an ADR, plus the index of all ADRs
     template.md      template for new ADRs
+  language.md        the specification language as it is today: the reference for writing .pbt files
   open-questions.md  undecided questions that need an ADR
 scripts/
   new-adr.sh         creates the next numbered ADR from the template
 ```
 
 The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
-Specifications are `.pbt` files in the DSL ([ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md)),
-such as `corpus/kv-store/kv-store.pbt`. A specification's `service` block says how its service is set up
+Specifications are `.pbt` files in the DSL ([`docs/language.md`](docs/language.md)), such as
+`corpus/kv-store/kv-store.pbt` and `corpus/accounts/accounts.pbt`. A specification's `service` block says how its service is set up
 ([ADR 0013](docs/adr/0013-run-configuration.md)). `pbt run` and the corpus acceptance tests run the SUT
 either, on macOS, in a microVM restored from a snapshot for every test case, with the service packaged as
 an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`), or as an

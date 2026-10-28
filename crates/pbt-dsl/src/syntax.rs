@@ -111,9 +111,26 @@ pub struct Stmt {
 pub enum StmtKind {
     Request(Request),
     Expect(Expect),
-    When(Expr, Expect),
-    Otherwise(Expect),
-    Afterwards(Expr),
+    When(Expr, Outcome),
+    Otherwise(Outcome),
+    Afterwards(Post),
+}
+
+/// What follows a rule's `->`: one `expect` line, or a block with an `expect` and `afterwards` lines that
+/// apply only when the rule matched (ADR 0015).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Line(Expect),
+    Block(Block),
+}
+
+/// An `afterwards` line.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Post {
+    /// `<target> becomes <value>`: the target, after the action, has the value the expression had before it.
+    Becomes(Expr, Expr),
+    /// A statement about the state after the action, such as `k not in x`.
+    Fact(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,10 +150,11 @@ pub enum RequestForm {
     },
 }
 
-/// `expect <field> <expr>, …`
+/// `expect <field> <expr>, … [where <condition>]`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expect {
     pub fields: Vec<(Ident, Expr)>,
+    pub where_: Option<Expr>,
 }
 
 /// One alternative of a `random` definition.
@@ -152,6 +170,10 @@ pub enum SourceKind {
     Text,
     /// The regular expression as written between the slashes, and where it is.
     Matching(String, Span),
+    /// `integer between <lo> and <hi>`, both included.
+    Integer(i64, i64),
+    /// `one of <state>`: something that is `in` the state.
+    OneOf(Ident),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -164,8 +186,19 @@ pub struct Expr {
 pub enum ExprKind {
     Str(Vec<StrPart>),
     Num(i64),
+    Bool(bool),
+    Null,
     Name(String),
     EmptyMap,
+    EmptySet,
+    Neg(Box<Expr>),
+    /// A JSON object. With `rest`, written `...`, the object may have other fields too.
+    Object {
+        fields: Vec<Field>,
+        rest: bool,
+    },
+    /// `any <name>` in a response pattern: matches any value and gives it the name.
+    Any(Ident),
     Count(Box<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
@@ -199,6 +232,14 @@ impl DurationUnit {
     }
 }
 
+/// A field of a JSON object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub key: String,
+    pub key_span: Span,
+    pub value: Expr,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StrPart {
     Lit(String),
@@ -213,6 +254,12 @@ pub enum BinOp {
     Ne,
     In,
     NotIn,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
 }
 
 impl BinOp {
@@ -224,6 +271,12 @@ impl BinOp {
             BinOp::Ne => "!=",
             BinOp::In => "in",
             BinOp::NotIn => "not in",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
         }
     }
 
@@ -232,7 +285,15 @@ impl BinOp {
         match self {
             BinOp::Or => 1,
             BinOp::And => 2,
-            BinOp::Eq | BinOp::Ne | BinOp::In | BinOp::NotIn => 4,
+            BinOp::Eq
+            | BinOp::Ne
+            | BinOp::In
+            | BinOp::NotIn
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge => 4,
+            BinOp::Add | BinOp::Sub => 5,
         }
     }
 }
@@ -262,4 +323,10 @@ pub const KEYWORDS: &[&str] = &[
     "count",
     "text",
     "matching",
+    "becomes",
+    "any",
+    "where",
+    "true",
+    "false",
+    "null",
 ];

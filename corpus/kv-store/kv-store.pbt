@@ -17,7 +17,7 @@ action put(key from keys, value from values) {
   request http PUT "/kv/{key}" on api with body value
   when key in store -> expect status 200, body ""
   otherwise         -> expect status 201, body ""
-  afterwards store[key] = value
+  afterwards store[key] becomes value
 }
 
 action get(key from keys) {

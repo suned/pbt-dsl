@@ -8,34 +8,34 @@
 
 mod common;
 
-use common::Mode;
+use common::{KV_STORE, Mode};
 
 #[test]
 #[ignore]
 fn correct() {
-    common::assert_no_violation(Mode::Vm, "correct", 2, 50);
+    common::assert_no_violation(&KV_STORE, Mode::Vm, "correct", 2, 50);
 }
 
 #[test]
 #[ignore]
 fn delete_noop() {
-    common::assert_caught(Mode::Vm, "delete-noop", 300);
+    common::assert_caught(&KV_STORE, Mode::Vm, "delete-noop", 300);
 }
 
 #[test]
 #[ignore]
 fn empty_value_crash() {
-    common::assert_caught(Mode::Vm, "empty-value-crash", 300);
+    common::assert_caught(&KV_STORE, Mode::Vm, "empty-value-crash", 300);
 }
 
 #[test]
 #[ignore]
 fn size_overcount() {
-    common::assert_caught(Mode::Vm, "size-overcount", 300);
+    common::assert_caught(&KV_STORE, Mode::Vm, "size-overcount", 300);
 }
 
 #[test]
 #[ignore]
 fn stale_overwrite() {
-    common::assert_caught(Mode::Vm, "stale-overwrite", 300);
+    common::assert_caught(&KV_STORE, Mode::Vm, "stale-overwrite", 300);
 }

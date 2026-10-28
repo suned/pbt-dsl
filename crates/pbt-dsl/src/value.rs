@@ -1,6 +1,6 @@
 //! Values the model holds and requests carry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -9,6 +9,7 @@ pub enum Value {
     Num(i64),
     Text(String),
     Map(BTreeMap<Value, Value>),
+    Set(BTreeSet<Value>),
 }
 
 impl Value {
@@ -35,6 +36,16 @@ impl fmt::Display for Value {
                         write!(f, ", ")?;
                     }
                     write!(f, "{k}: {v}")?;
+                }
+                write!(f, "}}")
+            }
+            Value::Set(s) => {
+                write!(f, "{{")?;
+                for (i, v) in s.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{v}")?;
                 }
                 write!(f, "}}")
             }

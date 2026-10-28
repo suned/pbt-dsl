@@ -1,13 +1,15 @@
 //! Runs a checked specification as a state machine for the runtime (`pbt_runtime::stateful`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use pbt_runner::Sut;
 use pbt_runtime::stateful::StateMachine;
 use pbt_runtime::{Choices, Kind, Violation};
 
-use crate::check::{self, ActionDef, Program, ServiceConfig, Update};
+use serde_json::Value as Json;
+
+use crate::check::{self, ActionDef, Program, Scalar, ServiceConfig, Update};
 use crate::diag;
 use crate::parser;
 use crate::protocol::http;
@@ -30,6 +32,11 @@ pub struct Call {
 }
 
 impl Call {
+    /// The argument `name`.
+    pub fn arg(&self, name: &str) -> Option<&Value> {
+        self.args.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
     /// The argument `name`, if it is text.
     pub fn text_arg(&self, name: &str) -> Option<&str> {
         self.args.iter().find_map(|(n, v)| match v {
@@ -96,9 +103,11 @@ impl Spec {
     }
 }
 
-/// The names an expression can see: an action's arguments, then the state.
+/// The names an expression can see: an action's arguments, the values its response pattern bound, then the
+/// state.
 struct Env<'a> {
     args: &'a [(String, Value)],
+    bindings: &'a [(String, Value)],
     state: &'a BTreeMap<String, Value>,
 }
 
@@ -106,6 +115,7 @@ impl Env<'_> {
     fn lookup(&self, name: &str) -> &Value {
         self.args
             .iter()
+            .chain(self.bindings)
             .find(|(n, _)| n == name)
             .map(|(_, v)| v)
             .or_else(|| self.state.get(name))
@@ -118,17 +128,43 @@ impl Env<'_> {
 #[derive(Debug)]
 struct EvalError(String);
 
+fn overflow(e: &Expr) -> EvalError {
+    EvalError(format!(
+        "`{}` is outside the range of integers",
+        crate::format::expr(e)
+    ))
+}
+
+fn integer(e: &Expr, env: &Env) -> Result<i64, EvalError> {
+    match eval(e, env)? {
+        Value::Num(n) => Ok(n),
+        other => unreachable!("checked: integer is {other}"),
+    }
+}
+
 fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
     Ok(match &e.kind {
         ExprKind::Num(n) => Value::Num(*n),
-        ExprKind::List(_) | ExprKind::Duration(..) => {
-            unreachable!("checked: lists and durations appear only in the service block")
+        ExprKind::Bool(b) => Value::Bool(*b),
+        ExprKind::List(_)
+        | ExprKind::Duration(..)
+        | ExprKind::Object { .. }
+        | ExprKind::Null
+        | ExprKind::Any(_) => {
+            unreachable!("checked: lists, durations and JSON appear only where they are handled")
         }
         ExprKind::Name(n) => env.lookup(n).clone(),
         ExprKind::EmptyMap => Value::Map(BTreeMap::new()),
+        ExprKind::EmptySet => Value::Set(BTreeSet::new()),
+        ExprKind::Neg(inner) => Value::Num(
+            integer(inner, env)?
+                .checked_neg()
+                .ok_or_else(|| overflow(e))?,
+        ),
         ExprKind::Str(parts) => Value::Text(interpolate(parts, env, |s| s.to_string())?),
         ExprKind::Count(inner) => match eval(inner, env)? {
             Value::Map(m) => Value::Num(m.len() as i64),
+            Value::Set(s) => Value::Num(s.len() as i64),
             other => unreachable!("checked: count of {other}"),
         },
         ExprKind::Index(m, k) => {
@@ -144,19 +180,39 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             })?
         }
         ExprKind::Not(inner) => Value::Bool(!truth(inner, env)?),
-        ExprKind::Binary(op, l, r) => Value::Bool(match op {
-            BinOp::And => truth(l, env)? && truth(r, env)?,
-            BinOp::Or => truth(l, env)? || truth(r, env)?,
-            BinOp::Eq => eval(l, env)? == eval(r, env)?,
-            BinOp::Ne => eval(l, env)? != eval(r, env)?,
+        ExprKind::Binary(op, l, r) => match op {
+            BinOp::Add | BinOp::Sub => {
+                let (a, b) = (integer(l, env)?, integer(r, env)?);
+                let v = if *op == BinOp::Add {
+                    a.checked_add(b)
+                } else {
+                    a.checked_sub(b)
+                };
+                Value::Num(v.ok_or_else(|| overflow(e))?)
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let (a, b) = (integer(l, env)?, integer(r, env)?);
+                Value::Bool(match op {
+                    BinOp::Lt => a < b,
+                    BinOp::Le => a <= b,
+                    BinOp::Gt => a > b,
+                    _ => a >= b,
+                })
+            }
+            BinOp::And => Value::Bool(truth(l, env)? && truth(r, env)?),
+            BinOp::Or => Value::Bool(truth(l, env)? || truth(r, env)?),
+            BinOp::Eq => Value::Bool(eval(l, env)? == eval(r, env)?),
+            BinOp::Ne => Value::Bool(eval(l, env)? != eval(r, env)?),
             BinOp::In | BinOp::NotIn => {
                 let key = eval(l, env)?;
-                let Value::Map(map) = eval(r, env)? else {
-                    unreachable!("checked: `in` a map")
+                let found = match eval(r, env)? {
+                    Value::Map(map) => map.contains_key(&key),
+                    Value::Set(set) => set.contains(&key),
+                    other => unreachable!("checked: `in` {other}"),
                 };
-                map.contains_key(&key) == (*op == BinOp::In)
+                Value::Bool(found == (*op == BinOp::In))
             }
-        }),
+        },
     })
 }
 
@@ -183,6 +239,131 @@ fn interpolate(
     Ok(out)
 }
 
+/// Whether an expression is a JSON object or array.
+fn is_json(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Object { .. } | ExprKind::List(_))
+}
+
+/// The JSON value a request body describes.
+fn json_value(e: &Expr, env: &Env) -> Result<Json, EvalError> {
+    Ok(match &e.kind {
+        ExprKind::Object { fields, .. } => Json::Object(
+            fields
+                .iter()
+                .map(|f| Ok((f.key.clone(), json_value(&f.value, env)?)))
+                .collect::<Result<_, EvalError>>()?,
+        ),
+        ExprKind::List(items) => Json::Array(
+            items
+                .iter()
+                .map(|i| json_value(i, env))
+                .collect::<Result<_, _>>()?,
+        ),
+        ExprKind::Null => Json::Null,
+        _ => match eval(e, env)? {
+            Value::Num(n) => Json::from(n),
+            Value::Text(s) => Json::String(s),
+            Value::Bool(b) => Json::Bool(b),
+            other => unreachable!("checked: {other} in JSON"),
+        },
+    })
+}
+
+/// A pattern as it is shown in a report: JSON with each value evaluated, and `any` where a value is bound.
+fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
+    Ok(match &e.kind {
+        ExprKind::Object { fields, rest } => {
+            let mut parts = fields
+                .iter()
+                .map(|f| {
+                    Ok(format!(
+                        "{}: {}",
+                        Json::from(f.key.clone()),
+                        show_pattern(&f.value, env)?
+                    ))
+                })
+                .collect::<Result<Vec<_>, EvalError>>()?;
+            if *rest {
+                parts.push("...".into());
+            }
+            format!("{{{}}}", parts.join(", "))
+        }
+        ExprKind::List(items) => {
+            let parts = items
+                .iter()
+                .map(|i| show_pattern(i, env))
+                .collect::<Result<Vec<_>, _>>()?;
+            format!("[{}]", parts.join(", "))
+        }
+        ExprKind::Any(_) => "any".into(),
+        _ => json_value(e, env)?.to_string(),
+    })
+}
+
+/// Whether `actual` matches the pattern `e`, collecting the values `any` binds.
+fn matches(
+    e: &Expr,
+    actual: &Json,
+    env: &Env,
+    kinds: &[(String, Scalar)],
+    bound: &mut Vec<(String, Value)>,
+) -> Result<bool, EvalError> {
+    Ok(match &e.kind {
+        ExprKind::Object { fields, rest } => {
+            let Json::Object(object) = actual else {
+                return Ok(false);
+            };
+            if !rest && object.len() != fields.len() {
+                return Ok(false);
+            }
+            for f in fields {
+                match object.get(&f.key) {
+                    Some(v) if matches(&f.value, v, env, kinds, bound)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            true
+        }
+        ExprKind::List(items) => {
+            let Json::Array(array) = actual else {
+                return Ok(false);
+            };
+            if array.len() != items.len() {
+                return Ok(false);
+            }
+            for (item, v) in items.iter().zip(array) {
+                if !matches(item, v, env, kinds, bound)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        ExprKind::Null => actual.is_null(),
+        ExprKind::Any(id) => {
+            let kind = kinds
+                .iter()
+                .find(|(n, _)| *n == id.name)
+                .map_or(Scalar::Any, |(_, k)| *k);
+            let value = match (kind, actual) {
+                (Scalar::Text | Scalar::Any, Json::String(s)) => Value::Text(s.clone()),
+                (Scalar::Integer | Scalar::Any, Json::Number(n)) if n.as_i64().is_some() => {
+                    Value::Num(n.as_i64().expect("an integer"))
+                }
+                (Scalar::Bool | Scalar::Any, Json::Bool(b)) => Value::Bool(*b),
+                _ => return Ok(false),
+            };
+            bound.push((id.name.clone(), value));
+            true
+        }
+        _ => match (eval(e, env)?, actual) {
+            (Value::Num(n), Json::Number(m)) => m.as_i64() == Some(n),
+            (Value::Text(s), Json::String(t)) => s == *t,
+            (Value::Bool(b), Json::Bool(c)) => b == *c,
+            _ => false,
+        },
+    })
+}
+
 /// A mistake in the specification that only shows while it runs, such as `store[key]` for a key that is
 /// not in `store`. It stops the run as a panic with this payload, so that a caller can report it as a
 /// problem with the specification rather than with the service.
@@ -202,6 +383,7 @@ impl StateMachine for Spec {
     fn init_model(&self) -> Model {
         let env = Env {
             args: &[],
+            bindings: &[],
             state: &BTreeMap::new(),
         };
         let state = self
@@ -219,24 +401,41 @@ impl StateMachine for Spec {
         }
     }
 
-    fn gen_command(&self, model: &Model, c: &mut Choices) -> Call {
+    fn gen_command(&self, model: &Model, c: &mut Choices) -> Option<Call> {
+        let sources = random::Sources {
+            earlier: &model.drawn,
+            state: &model.state,
+        };
+        let randoms = &self.program.randoms;
+        // An action is chosen only when every argument can be drawn (ADR 0015). The choice is among all
+        // actions, and one that is not ready gives way to the next that is, so that what a choice means does
+        // not depend on the state.
         let actions = &self.program.actions;
-        let index = c.draw(actions.len() as u64 - 1) as usize;
-        let action = &actions[index];
+        let ready = |i: usize| {
+            actions[i]
+                .params
+                .iter()
+                .all(|(_, r)| random::ready(&randoms[*r].alts, &sources))
+        };
+        let first = c.draw(actions.len() as u64 - 1) as usize;
+        let index = (0..actions.len())
+            .map(|i| (first + i) % actions.len())
+            .find(|&i| ready(i))?;
+        let action = &self.program.actions[index];
         let args = action
             .params
             .iter()
             .map(|(name, random)| {
-                let alts = &self.program.randoms[*random].alts;
-                let value = c.span(|c| random::draw(alts, &model.drawn, c));
+                let alts = &randoms[*random].alts;
+                let value = c.span(|c| random::draw(alts, &sources, c));
                 (name.clone(), value)
             })
             .collect();
-        Call {
+        Some(Call {
             action: action.name.clone(),
             args,
             index,
-        }
+        })
     }
 
     fn run(&self, ports: &mut Ports, call: &Call) -> Response {
@@ -246,6 +445,7 @@ impl StateMachine for Spec {
         let state = BTreeMap::new();
         let env = Env {
             args: &call.args,
+            bindings: &[],
             state: &state,
         };
         let ExprKind::Str(parts) = &req.path.kind else {
@@ -254,13 +454,23 @@ impl StateMachine for Spec {
         let path = interpolate(parts, &env, http::encode_path_segment)
             .unwrap_or_else(|e| spec_error(&action.name, e));
         let body = req.body.as_ref().map(|b| {
-            eval(b, &env)
-                .unwrap_or_else(|e| spec_error(&action.name, e))
-                .to_text()
+            if is_json(b) {
+                let json = json_value(b, &env).unwrap_or_else(|e| spec_error(&action.name, e));
+                (json.to_string(), Some("application/json"))
+            } else {
+                let text = eval(b, &env).unwrap_or_else(|e| spec_error(&action.name, e));
+                (text.to_text(), None)
+            }
         });
         let sut = &ports.by_name[&req.port];
         let mut stream = sut.connect().map_err(|e| e.to_string())?;
-        http::perform(&mut stream, &req.method, &path, body.as_deref())
+        http::perform(
+            &mut stream,
+            &req.method,
+            &path,
+            body.as_ref().map(|(b, _)| b.as_str()),
+            body.as_ref().and_then(|(_, t)| *t),
+        )
     }
 
     fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
@@ -270,83 +480,222 @@ impl StateMachine for Spec {
                 model.drawn[*random].push(value.clone());
             }
         }
+        let mistake = |e: EvalError| Violation {
+            kind: Kind::Specification,
+            check: action.name.clone(),
+            expected: String::new(),
+            observed: e.0,
+        };
+        let violation = |expected: String, observed: String| Violation {
+            kind: if action.invariant {
+                Kind::Invariant
+            } else {
+                Kind::Response
+            },
+            check: action.name.clone(),
+            expected,
+            observed,
+        };
 
         let env = Env {
             args: &call.args,
+            bindings: &[],
             state: &model.state,
         };
-        let value = |e: &Expr| eval(e, &env).unwrap_or_else(|err| spec_error(&action.name, err));
-        let holds = |e: &Expr| truth(e, &env).unwrap_or_else(|err| spec_error(&action.name, err));
-        let rule = action
-            .rules
-            .iter()
-            .find(|r| r.when.as_ref().is_none_or(holds))
-            .expect("checked: the rules end with `otherwise`");
-        let expected: Vec<(&str, Value)> = rule
-            .fields
-            .iter()
-            .map(|(f, e)| (f.as_str(), value(e)))
-            .collect();
-        let show = |fields: &[(&str, Value)]| {
-            fields
-                .iter()
-                .map(|(f, v)| format!("{f} {v}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let observed = match response {
-            Err(e) => Some(format!("no response: {e}")),
-            Ok(fields) => {
-                let observed: Vec<(&str, Value)> = expected
-                    .iter()
-                    .map(|(f, _)| {
-                        let v = fields.iter().find(|(n, _)| n == f).map(|(_, v)| v.clone());
-                        (*f, v.expect("the protocol returns every field it defines"))
-                    })
-                    .collect();
-                (observed != expected).then(|| show(&observed))
+        let mut rule = None;
+        for r in &action.rules {
+            match &r.when {
+                None => {}
+                Some(cond) if truth(cond, &env).map_err(mistake)? => {}
+                Some(_) => continue,
             }
+            rule = Some(r);
+            break;
+        }
+        let rule = rule.expect("checked: the rules end with `otherwise`");
+
+        let mut expected = Vec::new();
+        for (f, e) in &rule.fields {
+            let shown = if is_json(e) {
+                show_pattern(e, &env).map_err(mistake)?
+            } else {
+                eval(e, &env).map_err(mistake)?.to_string()
+            };
+            expected.push(format!("{f} {shown}"));
+        }
+        let expected = expected.join(", ");
+        let fields = match response {
+            Err(e) => return Err(violation(expected, format!("no response: {e}"))),
+            Ok(fields) => fields,
         };
-        if let Some(observed) = observed {
-            return Err(Violation {
-                kind: if action.invariant {
-                    Kind::Invariant
-                } else {
-                    Kind::Response
-                },
-                check: action.name.clone(),
-                expected: show(&expected),
-                observed,
-            });
+
+        let mut observed = Vec::new();
+        let mut bound = Vec::new();
+        let mut agrees = true;
+        for (f, e) in &rule.fields {
+            let actual = fields
+                .iter()
+                .find(|(n, _)| n == f)
+                .map(|(_, v)| v)
+                .expect("the protocol returns every field it defines");
+            if is_json(e) {
+                let Value::Text(body) = actual else {
+                    unreachable!("checked: a JSON pattern is for a body")
+                };
+                match serde_json::from_str::<Json>(body) {
+                    Ok(json) => {
+                        agrees &=
+                            matches(e, &json, &env, &rule.bindings, &mut bound).map_err(mistake)?;
+                        observed.push(format!("{f} {json}"));
+                    }
+                    Err(_) => {
+                        agrees = false;
+                        observed.push(format!("{f} {actual}"));
+                    }
+                }
+            } else {
+                agrees &= eval(e, &env).map_err(mistake)? == *actual;
+                observed.push(format!("{f} {actual}"));
+            }
+        }
+        let observed = observed.join(", ");
+        let env = Env {
+            args: &call.args,
+            bindings: &bound,
+            state: &model.state,
+        };
+        // The postconditions are evaluated before the response is judged, so that a specification that
+        // contradicts itself is reported as such rather than as a violation by the service. A rule's
+        // postconditions may use its bindings, which exist only once the response has matched.
+        let changes = if agrees || rule.bindings.is_empty() {
+            Some(self.changes(model, action, rule, &env).map_err(mistake)?)
+        } else {
+            None
+        };
+        if !agrees {
+            return Err(violation(expected, observed));
         }
 
-        // Every right-hand side reads the state before the action, so evaluate them all before applying.
-        let updates: Vec<(&Update, Option<Value>, Value)> = action
-            .updates
-            .iter()
-            .map(|u| match u {
-                Update::Set(_, e) => (u, None, value(e)),
-                Update::Put(_, k, e) => (u, Some(value(k)), value(e)),
-                Update::Remove(_, k) => (u, None, value(k)),
-            })
-            .collect();
-        for (update, key, value) in updates {
-            match update {
-                Update::Set(x, _) => {
-                    model.state.insert(x.clone(), value);
+        if let Some(w) = &rule.where_
+            && !truth(w, &env).map_err(mistake)?
+        {
+            let values = bound
+                .iter()
+                .map(|(n, v)| format!("{n} is {v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(violation(
+                format!("{expected} where {}", crate::format::expr(w)),
+                format!("{observed}, where {values}"),
+            ));
+        }
+
+        let changes = match changes {
+            Some(changes) => changes,
+            None => self.changes(model, action, rule, &env).map_err(mistake)?,
+        };
+        for change in changes {
+            change.apply(&mut model.state);
+        }
+        Ok(())
+    }
+}
+
+impl Spec {
+    /// The changes a rule's postconditions and the action's make, evaluated in the state before the action.
+    fn changes(
+        &self,
+        model: &Model,
+        action: &ActionDef,
+        rule: &check::Rule,
+        env: &Env,
+    ) -> Result<Vec<Change>, EvalError> {
+        let mut changes: Vec<Change> = Vec::new();
+        for update in rule.updates.iter().chain(&action.updates) {
+            let value = |e: &Expr| eval(e, env);
+            let change = match update {
+                Update::Set(x, e) => Change::Set(x.clone(), value(e)?),
+                Update::Put(x, k, e) => Change::Entry(x.clone(), value(k)?, Some(value(e)?)),
+                Update::Remove(x, k) => match &model.state[x] {
+                    Value::Set(_) => Change::Member(x.clone(), value(k)?, false),
+                    _ => Change::Entry(x.clone(), value(k)?, None),
+                },
+                Update::Insert(x, k) => Change::Member(x.clone(), value(k)?, true),
+            };
+            if let Some(clash) = changes.iter().find_map(|c| c.contradicts(&change)) {
+                return Err(EvalError(clash));
+            }
+            changes.push(change);
+        }
+        Ok(changes)
+    }
+}
+
+/// One change to the state, with its values evaluated.
+#[derive(Debug, PartialEq)]
+enum Change {
+    Set(String, Value),
+    /// A map's entry, set to a value or removed.
+    Entry(String, Value, Option<Value>),
+    /// A set's element, inserted or removed.
+    Member(String, Value, bool),
+}
+
+impl Change {
+    /// Why `other` contradicts this change, if it does: they state different things about the same part of
+    /// the state in this test case.
+    fn contradicts(&self, other: &Change) -> Option<String> {
+        if self == other {
+            return None;
+        }
+        let entry = |x: &str, k: &Value, v: &Option<Value>| match v {
+            Some(v) => format!("`{x}[{k}]` becomes {v}"),
+            None => format!("{k} is not in `{x}`"),
+        };
+        let member =
+            |x: &str, k: &Value, b: bool| format!("{k} is {}in `{x}`", if b { "" } else { "not " });
+        match (self, other) {
+            (Change::Set(x, _), Change::Set(y, _)) if x == y => Some(format!(
+                "two `afterwards` lines give `{x}` different values"
+            )),
+            (Change::Entry(x, k, v), Change::Entry(y, l, w)) if x == y && k == l => Some(format!(
+                "the `afterwards` lines contradict each other in this test case: {} and {}",
+                entry(x, k, v),
+                entry(y, l, w)
+            )),
+            (Change::Member(x, k, a), Change::Member(y, l, b)) if x == y && k == l => {
+                Some(format!(
+                    "the `afterwards` lines contradict each other in this test case: {} and {}",
+                    member(x, k, *a),
+                    member(y, l, *b)
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn apply(self, state: &mut BTreeMap<String, Value>) {
+        match self {
+            Change::Set(x, v) => {
+                state.insert(x, v);
+            }
+            Change::Entry(x, k, v) => {
+                if let Some(Value::Map(m)) = state.get_mut(&x) {
+                    match v {
+                        Some(v) => m.insert(k, v),
+                        None => m.remove(&k),
+                    };
                 }
-                Update::Put(x, ..) => {
-                    if let Some(Value::Map(m)) = model.state.get_mut(x) {
-                        m.insert(key.expect("a key"), value);
-                    }
-                }
-                Update::Remove(x, _) => {
-                    if let Some(Value::Map(m)) = model.state.get_mut(x) {
-                        m.remove(&value);
+            }
+            Change::Member(x, k, present) => {
+                if let Some(Value::Set(s)) = state.get_mut(&x) {
+                    if present {
+                        s.insert(k);
+                    } else {
+                        s.remove(&k);
                     }
                 }
             }
         }
-        Ok(())
     }
 }

@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::Mode;
+use common::{KV_STORE, Mode};
 use pbt_corpus::expected::{Manifest, entry_dir};
 
 #[test]
@@ -29,25 +29,25 @@ fn manifest_lists_exactly_the_tested_variants() {
 
 #[test]
 fn correct() {
-    common::assert_no_violation(Mode::Process, "correct", 5, 100);
+    common::assert_no_violation(&KV_STORE, Mode::Process, "correct", 5, 100);
 }
 
 #[test]
 fn delete_noop() {
-    common::assert_caught(Mode::Process, "delete-noop", 500);
+    common::assert_caught(&KV_STORE, Mode::Process, "delete-noop", 500);
 }
 
 #[test]
 fn empty_value_crash() {
-    common::assert_caught(Mode::Process, "empty-value-crash", 500);
+    common::assert_caught(&KV_STORE, Mode::Process, "empty-value-crash", 500);
 }
 
 #[test]
 fn size_overcount() {
-    common::assert_caught(Mode::Process, "size-overcount", 500);
+    common::assert_caught(&KV_STORE, Mode::Process, "size-overcount", 500);
 }
 
 #[test]
 fn stale_overwrite() {
-    common::assert_caught(Mode::Process, "stale-overwrite", 500);
+    common::assert_caught(&KV_STORE, Mode::Process, "stale-overwrite", 500);
 }

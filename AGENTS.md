@@ -10,6 +10,8 @@ session.
    `Accepted` and that touches the area you are working on.
 3. [`docs/open-questions.md`](docs/open-questions.md): what is still undecided. Do not quietly settle an
    open question in code.
+4. [`docs/language.md`](docs/language.md), before writing or changing a `.pbt` specification. Keep it
+   current when a language ADR is implemented.
 
 ## Tools and dependencies
 

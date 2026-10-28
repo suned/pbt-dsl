@@ -275,13 +275,43 @@ impl<'a> Parser<'a> {
             } else {
                 SourceKind::Text
             }
+        } else if self.eat_word("integer") {
+            self.expect_word("between")?;
+            let lo = self.signed_integer()?;
+            self.expect_word("and")?;
+            let hi = self.signed_integer()?;
+            if lo > hi {
+                return Err(Diagnostic::new(
+                    start..self.prev_end(),
+                    format!("the range is empty: {lo} is greater than {hi}"),
+                ));
+            }
+            SourceKind::Integer(lo, hi)
+        } else if self.eat_word("one") {
+            self.expect_word("of")?;
+            SourceKind::OneOf(self.ident("the name of a state")?)
         } else {
-            return Err(self.unexpected("`earlier` or `text`"));
+            return Err(self.unexpected("`earlier`, `text`, `integer` or `one of`"));
         };
         Ok(Source {
             kind,
             span: start..self.prev_end(),
         })
+    }
+
+    /// An integer literal, possibly negative.
+    fn signed_integer(&mut self) -> Result<i64> {
+        let negative = self.peek().tok == Tok::Minus;
+        if negative {
+            self.next();
+        }
+        match self.peek().tok {
+            Tok::Num(n) => {
+                self.next();
+                Ok(if negative { -n } else { n })
+            }
+            _ => Err(self.unexpected("an integer")),
+        }
     }
 
     fn block(&mut self) -> Result<Block> {
@@ -328,16 +358,32 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("when") {
             let cond = self.expr()?;
             self.expect_tok(Tok::Arrow, "`->`")?;
-            self.expect_word("expect")?;
-            Ok(StmtKind::When(cond, self.expect_fields()?))
+            Ok(StmtKind::When(cond, self.outcome()?))
         } else if self.eat_word("otherwise") {
             self.expect_tok(Tok::Arrow, "`->`")?;
-            self.expect_word("expect")?;
-            Ok(StmtKind::Otherwise(self.expect_fields()?))
+            Ok(StmtKind::Otherwise(self.outcome()?))
         } else if self.eat_word("afterwards") {
-            Ok(StmtKind::Afterwards(self.expr()?))
+            let e = self.expr()?;
+            if self.eat_word("becomes") {
+                Ok(StmtKind::Afterwards(Post::Becomes(e, self.expr()?)))
+            } else {
+                Ok(StmtKind::Afterwards(Post::Fact(e)))
+            }
         } else {
             Err(self.unexpected("`request`, `expect`, `when`, `otherwise`, `afterwards` or `}`"))
+        }
+    }
+
+    /// What follows a rule's `->`.
+    fn outcome(&mut self) -> Result<Outcome> {
+        if self.peek().tok == Tok::LBrace {
+            Ok(Outcome::Block(self.block()?))
+        } else {
+            if !self.is_word("expect") {
+                return Err(self.unexpected("`expect` or `{`"));
+            }
+            self.next();
+            Ok(Outcome::Line(self.expect_fields()?))
         }
     }
 
@@ -348,10 +394,16 @@ impl<'a> Parser<'a> {
             let value = self.expr()?;
             fields.push((name, value));
             if self.peek().tok != Tok::Comma {
-                return Ok(Expect { fields });
+                break;
             }
             self.next();
         }
+        let where_ = if self.eat_word("where") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(Expect { fields, where_ })
     }
 
     pub(crate) fn expr(&mut self) -> Result<Expr> {
@@ -370,6 +422,12 @@ impl<'a> Parser<'a> {
                 }
                 Tok::Eq => BinOp::Eq,
                 Tok::Ne => BinOp::Ne,
+                Tok::Lt => BinOp::Lt,
+                Tok::Le => BinOp::Le,
+                Tok::Gt => BinOp::Gt,
+                Tok::Ge => BinOp::Ge,
+                Tok::Plus => BinOp::Add,
+                Tok::Minus => BinOp::Sub,
                 _ => return Ok(left),
             };
             let prec = op.precedence();
@@ -382,8 +440,8 @@ impl<'a> Parser<'a> {
             }
             let right = if prec == 4 {
                 // Comparisons do not chain.
-                let right = self.unary()?;
-                if let Tok::Eq | Tok::Ne = self.peek().tok {
+                let right = self.binary(prec + 1)?;
+                if let Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge = self.peek().tok {
                     return Err(Diagnostic::new(
                         self.peek().span.clone(),
                         "comparisons cannot be chained; use `and`",
@@ -402,6 +460,16 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Result<Expr> {
+        if self.peek().tok == Tok::Minus {
+            let start = self.next().span.start;
+            let inner = self.postfix()?;
+            let span = start..inner.span.end;
+            let kind = match inner.kind {
+                ExprKind::Num(n) => ExprKind::Num(-n),
+                _ => ExprKind::Neg(Box::new(inner)),
+            };
+            return Ok(Expr { kind, span });
+        }
         if self.is_word("not") && *self.peek_at(1) != Tok::Ident("in".into()) {
             let start = self.next().span.start;
             let inner = self.binary(3)?;
@@ -475,8 +543,71 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(w) if w == "empty" => {
                 self.next();
-                self.expect_word("map")?;
-                ExprKind::EmptyMap
+                if self.eat_word("set") {
+                    ExprKind::EmptySet
+                } else {
+                    self.expect_word("map")?;
+                    ExprKind::EmptyMap
+                }
+            }
+            Tok::Ident(w) if w == "true" || w == "false" => {
+                let b = w == "true";
+                self.next();
+                ExprKind::Bool(b)
+            }
+            Tok::Ident(w) if w == "null" => {
+                self.next();
+                ExprKind::Null
+            }
+            Tok::Ident(w) if w == "any" => {
+                self.next();
+                ExprKind::Any(self.ident("a name for the value")?)
+            }
+            Tok::LBrace => {
+                self.next();
+                let mut fields = Vec::new();
+                let mut rest = false;
+                while self.peek().tok != Tok::RBrace {
+                    if self.peek().tok == Tok::Ellipsis {
+                        self.next();
+                        rest = true;
+                        if self.peek().tok == Tok::Comma {
+                            self.next();
+                        }
+                        if self.peek().tok != Tok::RBrace {
+                            return Err(self.unexpected("`}` after `...`, which comes last"));
+                        }
+                        break;
+                    }
+                    let key_tok = self.peek().clone();
+                    let key = match &key_tok.tok {
+                        Tok::Str(parts) => match parts.as_slice() {
+                            [] => String::new(),
+                            [StrTok::Lit(s)] => s.clone(),
+                            _ => {
+                                return Err(Diagnostic::new(
+                                    key_tok.span.clone(),
+                                    "a field name cannot use `{…}`",
+                                ));
+                            }
+                        },
+                        _ => return Err(self.unexpected("a field name in quotes, such as \"id\"")),
+                    };
+                    self.next();
+                    self.expect_tok(Tok::Colon, "`:`")?;
+                    let value = self.expr()?;
+                    fields.push(Field {
+                        key,
+                        key_span: key_tok.span,
+                        value,
+                    });
+                    if self.peek().tok != Tok::Comma {
+                        break;
+                    }
+                    self.next();
+                }
+                self.expect_tok(Tok::RBrace, "`,` or `}`")?;
+                ExprKind::Object { fields, rest }
             }
             Tok::Ident(w) if w == "count" => {
                 self.next();
@@ -549,7 +680,7 @@ mod tests {
         let ItemKind::Action { body, .. } = &file.items[0].kind else {
             panic!()
         };
-        let StmtKind::Afterwards(e) = &body.stmts[0].kind else {
+        let StmtKind::Afterwards(Post::Fact(e)) = &body.stmts[0].kind else {
             panic!()
         };
         assert!(matches!(e.kind, ExprKind::Binary(BinOp::NotIn, _, _)));
@@ -569,6 +700,73 @@ mod tests {
             panic!()
         };
         assert_eq!(&src[e.span.clone()], "count(y)");
+    }
+
+    #[test]
+    fn arithmetic_binds_tighter_than_comparison() {
+        let file = parse("state x = a > b - 1 and c <= -2").unwrap();
+        let ItemKind::State { init, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        let ExprKind::Binary(BinOp::And, gt, le) = &init.kind else {
+            panic!("{init:?}")
+        };
+        let ExprKind::Binary(BinOp::Gt, _, sub) = &gt.kind else {
+            panic!("{gt:?}")
+        };
+        assert!(matches!(sub.kind, ExprKind::Binary(BinOp::Sub, _, _)));
+        let ExprKind::Binary(BinOp::Le, _, n) = &le.kind else {
+            panic!("{le:?}")
+        };
+        assert_eq!(n.kind, ExprKind::Num(-2));
+        assert!(parse("state x = a < b < c").is_err());
+    }
+
+    #[test]
+    fn rule_blocks_patterns_and_becomes() {
+        let src = r#"action a(x from xs) {
+  request http POST "/a" on api with body {"x": x}
+  when x > 0 -> {
+    expect status 201, body {"id": any id, ...} where id > 0
+    afterwards s[id] becomes x
+  }
+  otherwise -> expect status 400
+}"#;
+        let file = parse(src).unwrap();
+        let ItemKind::Action { body, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        let StmtKind::When(_, Outcome::Block(block)) = &body.stmts[1].kind else {
+            panic!("{:?}", body.stmts[1])
+        };
+        let StmtKind::Expect(e) = &block.stmts[0].kind else {
+            panic!()
+        };
+        assert!(e.where_.is_some());
+        let ExprKind::Object { fields, rest } = &e.fields[1].1.kind else {
+            panic!()
+        };
+        assert!(*rest);
+        assert!(matches!(fields[0].value.kind, ExprKind::Any(_)));
+        assert!(matches!(
+            block.stmts[1].kind,
+            StmtKind::Afterwards(Post::Becomes(..))
+        ));
+        assert!(matches!(
+            body.stmts[2].kind,
+            StmtKind::Otherwise(Outcome::Line(_))
+        ));
+    }
+
+    #[test]
+    fn integer_and_one_of_sources() {
+        let file = parse("random a = one of s or integer between -5 and 10").unwrap();
+        let ItemKind::Random { sources, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        assert!(matches!(sources[0].kind, SourceKind::OneOf(_)));
+        assert_eq!(sources[1].kind, SourceKind::Integer(-5, 10));
+        assert!(parse("random a = integer between 3 and 1").is_err());
     }
 
     #[test]

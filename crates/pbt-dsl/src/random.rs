@@ -1,5 +1,7 @@
 //! Drawing values for `random` definitions, through the runtime's choices (ADR 0008).
 
+use std::collections::BTreeMap;
+
 use pbt_runtime::Choices;
 use pbt_runtime::generate::{pick, string};
 
@@ -27,22 +29,61 @@ pub enum Alt {
     Earlier(usize),
     Text,
     Matching(Node),
+    /// `integer between lo and hi`, both included.
+    Integer(i64, i64),
+    /// `one of` the state with this name: an element of a set or a key of a map.
+    OneOf(String),
 }
 
-/// Draws a value from `alts`. `earlier[i]` holds the values drawn from definition `i` so far in this test
-/// case. Alternatives that cannot produce a value yet are skipped; among the rest, the first is simplest.
-pub fn draw(alts: &[Alt], earlier: &[Vec<Value>], c: &mut Choices) -> Value {
-    let ready: Vec<&Alt> = alts
-        .iter()
-        .filter(|a| !matches!(a, Alt::Earlier(i) if earlier[*i].is_empty()))
-        .collect();
-    let alt = match ready.len() {
-        0 => unreachable!("the checker requires an alternative that is always ready"),
-        1 => ready[0],
-        _ => *pick(c, &ready),
+/// What the alternatives can draw from: the values drawn so far from each `random` definition (`earlier[i]`
+/// for definition `i`) in this test case, and the model's state.
+pub struct Sources<'a> {
+    pub earlier: &'a [Vec<Value>],
+    pub state: &'a BTreeMap<String, Value>,
+}
+
+impl Sources<'_> {
+    /// What `one of` the state `name` draws from, in sorted order.
+    fn members(&self, name: &str) -> Vec<&Value> {
+        match &self.state[name] {
+            Value::Map(m) => m.keys().collect(),
+            Value::Set(s) => s.iter().collect(),
+            other => unreachable!("checked: `one of` {other}"),
+        }
+    }
+
+    fn ready(&self, alt: &Alt) -> bool {
+        match alt {
+            Alt::Earlier(i) => !self.earlier[*i].is_empty(),
+            Alt::OneOf(name) => !self.members(name).is_empty(),
+            Alt::Text | Alt::Matching(_) | Alt::Integer(..) => true,
+        }
+    }
+}
+
+/// Whether `alts` can produce a value now.
+pub fn ready(alts: &[Alt], sources: &Sources) -> bool {
+    alts.iter().any(|a| sources.ready(a))
+}
+
+/// Draws a value from `alts`, which must be `ready`; the first alternative is simplest. An alternative that
+/// cannot produce a value yet gives way to the next one that can. The choice of alternative is drawn even
+/// then, so that a test case draws the same number of choices whatever the state, and deleting a step while
+/// shrinking does not shift the choices of the steps after it.
+pub fn draw(alts: &[Alt], sources: &Sources, c: &mut Choices) -> Value {
+    let first = if alts.len() > 1 {
+        c.draw(alts.len() as u64 - 1) as usize
+    } else {
+        0
     };
+    let alt = (0..alts.len())
+        .map(|i| &alts[(first + i) % alts.len()])
+        .find(|a| sources.ready(a))
+        .expect("only actions whose arguments are ready are chosen");
     match alt {
-        Alt::Earlier(i) => pick(c, &earlier[*i]).clone(),
+        Alt::Earlier(i) => pick(c, &sources.earlier[*i]).clone(),
+        Alt::OneOf(name) => (*pick(c, &sources.members(name))).clone(),
+        Alt::Integer(lo, hi) => Value::Num(integer(c, *lo, *hi)),
         Alt::Text => Value::Text(string(c, TEXT_ALPHABET, 0, TEXT_MAX, 3)),
         Alt::Matching(node) => {
             let mut s = String::new();
@@ -52,20 +93,98 @@ pub fn draw(alts: &[Alt], earlier: &[Vec<Value>], c: &mut Choices) -> Value {
     }
 }
 
+/// An integer in `lo..=hi`. Smaller choices give values closer to 0: 0, 1, -1, 2, -2, … while both signs
+/// are in range, then the rest of the longer side.
+fn integer(c: &mut Choices, lo: i64, hi: i64) -> i64 {
+    let span = (i128::from(hi) - i128::from(lo)) as u64;
+    let n = i128::from(c.draw(span));
+    let (lo, hi) = (i128::from(lo), i128::from(hi));
+    let v = if lo >= 0 {
+        lo + n
+    } else if hi <= 0 {
+        hi - n
+    } else {
+        let both = hi.min(-lo);
+        if n <= 2 * both {
+            let i = (n + 1) / 2;
+            if n % 2 == 1 { i } else { -i }
+        } else if hi > both {
+            n - both
+        } else {
+            both - n
+        }
+    };
+    v as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn no_state() -> BTreeMap<String, Value> {
+        BTreeMap::new()
+    }
+
     #[test]
     fn earlier_is_skipped_until_something_was_drawn() {
         let alts = [Alt::Earlier(0), Alt::Text];
-        let mut c = Choices::replay(&[]);
-        assert_eq!(draw(&alts, &[vec![]], &mut c), Value::Text(String::new()));
-        // Nothing was drawn to choose between the alternatives.
-        assert_eq!(c.drawn(), &[0]);
+        let state = no_state();
+        let none = [vec![]];
+        let sources = Sources {
+            earlier: &none,
+            state: &state,
+        };
+        // The choice of alternative is drawn, and the ready one is used.
+        let mut c = Choices::replay(&[0]);
+        assert_eq!(draw(&alts, &sources, &mut c), Value::Text(String::new()));
+        assert_eq!(c.drawn(), &[0, 0]);
 
         let earlier = [vec![Value::Text("k".into())]];
+        let sources = Sources {
+            earlier: &earlier,
+            state: &state,
+        };
         let mut c = Choices::replay(&[]);
-        assert_eq!(draw(&alts, &earlier, &mut c), Value::Text("k".into()));
+        assert_eq!(draw(&alts, &sources, &mut c), Value::Text("k".into()));
+    }
+
+    #[test]
+    fn integers_start_near_zero() {
+        let values = |lo, hi| {
+            (0..=(hi - lo) as u64)
+                .map(|n| integer(&mut Choices::replay(&[n]), lo, hi))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(-2, 3), [0, 1, -1, 2, -2, 3]);
+        assert_eq!(values(-3, 1), [0, 1, -1, -2, -3]);
+        assert_eq!(values(5, 7), [5, 6, 7]);
+        assert_eq!(values(-7, -5), [-5, -6, -7]);
+        assert_eq!(values(i64::MIN, i64::MIN), [i64::MIN]);
+    }
+
+    #[test]
+    fn one_of_draws_from_the_state_in_sorted_order() {
+        let set = Value::Set([Value::Num(3), Value::Num(1)].into());
+        let state = BTreeMap::from([("s".to_string(), set)]);
+        let sources = Sources {
+            earlier: &[],
+            state: &state,
+        };
+        let alts = [Alt::OneOf("s".into())];
+        assert_eq!(
+            draw(&alts, &sources, &mut Choices::replay(&[0])),
+            Value::Num(1)
+        );
+        assert_eq!(
+            draw(&alts, &sources, &mut Choices::replay(&[1])),
+            Value::Num(3)
+        );
+
+        let state = BTreeMap::from([("s".to_string(), Value::Set(Default::default()))]);
+        let sources = Sources {
+            earlier: &[],
+            state: &state,
+        };
+        assert!(!ready(&alts, &sources));
     }
 }

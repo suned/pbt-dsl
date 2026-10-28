@@ -16,16 +16,21 @@ pub struct Response {
     pub body: String,
 }
 
-/// Sends one request over `stream` and reads the response.
+/// Sends one request over `stream` and reads the response. `content_type`, if given, is sent as the
+/// body's `Content-Type`.
 pub fn request(
     stream: &mut dyn ReadWrite,
     method: &str,
     path: &str,
     body: Option<&str>,
+    content_type: Option<&str>,
 ) -> io::Result<Response> {
     let body = body.unwrap_or("");
+    let content_type = content_type
+        .map(|t| format!("Content-Type: {t}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: sut\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: sut\r\nConnection: close\r\n{content_type}Content-Length: {}\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;

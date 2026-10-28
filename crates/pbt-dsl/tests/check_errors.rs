@@ -1,20 +1,30 @@
-//! The checker's messages for common mistakes, each made in an otherwise correct copy of the kv-store
+//! The checker's messages for common mistakes, each made in an otherwise correct copy of a corpus
 //! specification. A change to a message is a change to what agents and reviewers see, so it shows up here.
 
 use pbt_dsl::Spec;
 
 const KV_STORE: &str = include_str!("../../../corpus/kv-store/kv-store.pbt");
+const ACCOUNTS: &str = include_str!("../../../corpus/accounts/accounts.pbt");
 
-/// The rendered errors after replacing `from` with `to` in the kv-store specification.
+/// The rendered errors after replacing `from` with `to` in the specification `src`, named `name`.
+fn errors_in(name: &str, src: &str, from: &str, to: &str) -> String {
+    assert!(src.contains(from), "{from:?} is not in {name}");
+    let src = src.replacen(from, to, 1);
+    Spec::parse(name, &src).expect_err("the specification has a mistake")
+}
+
 fn errors(from: &str, to: &str) -> String {
-    assert!(KV_STORE.contains(from), "{from:?} is not in kv-store.pbt");
-    let src = KV_STORE.replacen(from, to, 1);
-    Spec::parse("kv-store.pbt", &src).expect_err("the specification has a mistake")
+    errors_in("kv-store.pbt", KV_STORE, from, to)
+}
+
+fn accounts_errors(from: &str, to: &str) -> String {
+    errors_in("accounts.pbt", ACCOUNTS, from, to)
 }
 
 #[test]
-fn kv_store_is_correct() {
+fn corpus_specifications_are_correct() {
     Spec::parse("kv-store.pbt", KV_STORE).unwrap();
+    Spec::parse("accounts.pbt", ACCOUNTS).unwrap();
 }
 
 #[test]
@@ -35,7 +45,7 @@ fn wrongly_typed_field() {
             "expect status 204, body \"\"",
             "expect status \"204\", body \"\""
         ),
-        "kv-store.pbt:31:38: error: `status` is a number, but this is text\n   |\n31 |   when key in store -> expect status \"204\", body \"\"\n   |                                      ^^^^^\n"
+        "kv-store.pbt:31:38: error: `status` is an integer, but this is text\n   |\n31 |   when key in store -> expect status \"204\", body \"\"\n   |                                      ^^^^^\n"
     );
 }
 
@@ -43,7 +53,7 @@ fn wrongly_typed_field() {
 fn postcondition_without_a_value() {
     assert_eq!(
         errors("afterwards key not in store", "afterwards key in store"),
-        "kv-store.pbt:33:14: error: `key in store` does not say which value `key` should have; write `store[key] = …`\n   |\n33 |   afterwards key in store\n   |              ^^^^^^^^^^^^\n"
+        "kv-store.pbt:33:14: error: `key in store` does not say which value `key` should have; write `store[key] becomes …`\n   |\n33 |   afterwards key in store\n   |              ^^^^^^^^^^^^\n"
     );
 }
 
@@ -51,10 +61,10 @@ fn postcondition_without_a_value() {
 fn postcondition_that_determines_no_state() {
     assert_eq!(
         errors(
-            "afterwards store[key] = value",
+            "afterwards store[key] becomes value",
             "afterwards count(store) = 3"
         ),
-        "kv-store.pbt:20:14: error: this does not determine a single next state; an `afterwards` line must be `x = …`, `x[k] = …` or `k not in x`, where `x` is a state\n   |\n20 |   afterwards count(store) = 3\n   |              ^^^^^^^^^^^^^^^^\n"
+        "kv-store.pbt:20:14: error: this does not determine a single next state; an `afterwards` line is `x becomes …`, `x[k] becomes …`, `k in s` or `k not in x`, where `x` and `s` are states\n   |\n20 |   afterwards count(store) = 3\n   |              ^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -62,8 +72,8 @@ fn postcondition_that_determines_no_state() {
 fn contradicting_postconditions() {
     assert_eq!(
         errors(
-            "afterwards store[key] = value",
-            "afterwards store[key] = value\n  afterwards key not in store"
+            "afterwards store[key] becomes value",
+            "afterwards store[key] becomes value\n  afterwards key not in store"
         ),
         "kv-store.pbt:21:3: error: this contradicts an earlier `afterwards` line about `store`: each part of the state can be stated once\n   |\n21 |   afterwards key not in store\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
     );
@@ -113,10 +123,10 @@ fn backwards_repetition() {
 fn state_in_a_request() {
     assert_eq!(
         errors(
-            "\"/kv/{key}\" on api with body value",
-            "\"/kv/{key}\" on api with body store"
+            "request http GET \"/kv/{key}\" on api",
+            "request http GET \"/kv/{count(store)}\" on api"
         ),
-        "kv-store.pbt:17:49: error: `store` cannot be used in a request; version 1 builds requests from the action's arguments\n   |\n17 |   request http PUT \"/kv/{key}\" on api with body store\n   |                                                 ^^^^^\n"
+        "kv-store.pbt:24:32: error: `store` cannot be used in a request, which is built from the action's arguments\n   |\n24 |   request http GET \"/kv/{count(store)}\" on api\n   |                                ^^^^^\n"
     );
 }
 
@@ -187,5 +197,114 @@ fn unknown_duration_unit() {
     assert_eq!(
         errors("ready_timeout = 10s", "ready_timeout = 10h"),
         "kv-store.pbt:8:19: error: unknown unit `h`; durations use `ms`, `s` or `m`, such as `10s`\n  |\n8 |   ready_timeout = 10h\n  |                   ^^^\n"
+    );
+}
+
+#[test]
+fn equality_in_a_postcondition() {
+    assert_eq!(
+        accounts_errors(
+            "afterwards balances[id] becomes 0",
+            "afterwards balances[id] = 0"
+        ),
+        "accounts.pbt:22:14: error: `=` states that two things are equal; to say what `balances[id]` is after the action, write `balances[id] becomes 0`\n   |\n22 |   afterwards balances[id] = 0\n   |              ^^^^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn binding_never_used() {
+    assert_eq!(
+        accounts_errors(
+            "{\"id\": id, \"balance\": balances[id]}",
+            "{\"id\": any other, \"balance\": balances[id]}"
+        ),
+        "accounts.pbt:28:61: error: `other` is bound but never used; use it in `where` or an `afterwards` line, or write the value it must have\n   |\n28 |   when id in balances -> expect status 200, body {\"id\": any other, \"balance\": balances[id]}\n   |                                                             ^^^^^\n"
+    );
+}
+
+#[test]
+fn binding_twice() {
+    assert_eq!(
+        accounts_errors(
+            "{\"id\": any id, \"balance\": 0}",
+            "{\"id\": any id, \"balance\": any id}"
+        ),
+        "accounts.pbt:21:57: error: `id` is bound twice in this pattern\n   |\n21 |   expect status 201, body {\"id\": any id, \"balance\": any id} where id > 0 and id not in issued\n   |                                                         ^^\n"
+    );
+}
+
+#[test]
+fn any_in_a_request() {
+    assert_eq!(
+        accounts_errors(
+            "with body {\"amount\": amount}",
+            "with body {\"amount\": any amount}"
+        ),
+        "accounts.pbt:33:74: error: `any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`\n   |\n33 |   request http POST \"/accounts/{id}/deposit\" on api with body {\"amount\": any amount}\n   |                                                                          ^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn json_outside_a_body() {
+    assert_eq!(
+        accounts_errors("    expect status 204\n", "    expect status {\"a\": 1}\n"),
+        "accounts.pbt:81:19: error: JSON values can only be used as a request's body, after `with body`, or as a response's `body` in an `expect` line\n   |\n81 |     expect status {\"a\": 1}\n   |                   ^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn random_of_mixed_kinds() {
+    assert_eq!(
+        accounts_errors(
+            "random amounts = earlier amounts or integer between 1 and 2000",
+            "random amounts = earlier amounts or integer between 1 and 2000 or text"
+        ),
+        "accounts.pbt:16:67: error: `amounts` draws an integer, but this alternative draws text\n   |\n16 | random amounts = earlier amounts or integer between 1 and 2000 or text\n   |                                                                   ^^^^\n"
+    );
+}
+
+#[test]
+fn arithmetic_on_text() {
+    assert_eq!(
+        accounts_errors(
+            "body {\"balance\": balances[id] + amount}",
+            "body {\"balance\": balances[id] + \"1\"}"
+        ),
+        "accounts.pbt:36:56: error: `+` needs integers, but this is text\n   |\n36 |     expect status 200, body {\"balance\": balances[id] + \"1\"}\n   |                                                        ^^^\n"
+    );
+}
+
+#[test]
+fn one_of_a_random() {
+    assert_eq!(
+        accounts_errors("random ids = one of issued", "random ids = one of amounts"),
+        "accounts.pbt:15:21: error: `amounts` is a `random` definition; `one of` draws from a state, and `earlier amounts` reuses drawn values\n   |\n15 | random ids = one of amounts or integer between 1 and 1000\n   |                     ^^^^^^^\n"
+    );
+}
+
+#[test]
+fn rule_block_without_expect() {
+    assert_eq!(
+        accounts_errors("    expect status 204\n", ""),
+        "accounts.pbt:80:3: error: this rule's block needs an `expect` line\n   |\n80 |   otherwise               -> {\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn duplicate_json_field() {
+    assert_eq!(
+        accounts_errors(
+            "{\"error\": \"balance_not_zero\"}",
+            "{\"error\": \"balance_not_zero\", \"error\": \"x\"}"
+        ),
+        "accounts.pbt:79:84: error: the field \"error\" appears twice\n   |\n79 |   when balances[id] != 0  -> expect status 409, body {\"error\": \"balance_not_zero\", \"error\": \"x\"}\n   |                                                                                    ^^^^^^^\n"
+    );
+}
+
+#[test]
+fn nothing_to_choose_at_the_start() {
+    assert_eq!(
+        Spec::parse("spec.pbt", "service s {\n  image = \"i\"\n  port api = 1\n}\n\nstate seen = empty set\n\nrandom known = one of seen\n\naction check(x from known) {\n  request http GET \"/{x}\" on api\n  expect status 200\n}\n").expect_err("the specification has a mistake"),
+        "spec.pbt:10:8: error: no action can be chosen at the start of a test case: every action draws an argument from `earlier` or `one of`, which have nothing to draw yet; give one of them an alternative such as `or text`, or add an action without such arguments\n   |\n10 | action check(x from known) {\n   |        ^^^^^\n"
     );
 }

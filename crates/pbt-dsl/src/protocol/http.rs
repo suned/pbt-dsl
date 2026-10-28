@@ -1,5 +1,5 @@
 //! The `http` protocol: `request http <METHOD> "<path>" on <port> [with body <expr>]`, and the response
-//! fields `status` (a number) and `body` (text).
+//! fields `status` (an integer) and `body` (text, or JSON matched against a pattern).
 
 use super::FieldType;
 use crate::diag::Diagnostic;
@@ -8,7 +8,7 @@ use crate::syntax::{Ident, RequestForm};
 use crate::value::Value;
 
 pub const FIELDS: &[(&str, FieldType)] =
-    &[("status", FieldType::Number), ("body", FieldType::Text)];
+    &[("status", FieldType::Integer), ("body", FieldType::Body)];
 
 const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
@@ -39,8 +39,10 @@ pub fn perform(
     method: &str,
     path: &str,
     body: Option<&str>,
+    content_type: Option<&str>,
 ) -> Result<Vec<(&'static str, Value)>, String> {
-    let response = pbt_http::request(stream, method, path, body).map_err(|e| e.to_string())?;
+    let response =
+        pbt_http::request(stream, method, path, body, content_type).map_err(|e| e.to_string())?;
     Ok(vec![
         ("status", Value::Num(i64::from(response.status))),
         ("body", Value::Text(response.body)),

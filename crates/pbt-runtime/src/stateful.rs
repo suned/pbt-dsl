@@ -14,7 +14,8 @@ pub trait StateMachine {
 
     fn init_model(&self) -> Self::Model;
 
-    fn gen_command(&self, model: &Self::Model, c: &mut Choices) -> Self::Command;
+    /// The next command, or `None` when no command can be chosen in this model, which ends the test case.
+    fn gen_command(&self, model: &Self::Model, c: &mut Choices) -> Option<Self::Command>;
 
     fn run(&self, sut: &mut Self::Sut, command: &Self::Command) -> Self::Response;
 
@@ -77,7 +78,9 @@ fn run_case<M: StateMachine>(
     for _ in 0..max_steps {
         // The "one more command?" choice is inside the command's span, so deleting the span deletes the
         // whole command.
-        let Some(command) = c.span(|c| more(c, 9).then(|| machine.gen_command(&model, c))) else {
+        let Some(command) =
+            c.span(|c| more(c, 9).then(|| machine.gen_command(&model, c)).flatten())
+        else {
             break;
         };
         let response = machine.run(&mut sut, &command);

@@ -22,8 +22,17 @@ pub enum Tok {
     LBracket,
     RBracket,
     Comma,
+    Colon,
+    /// `...`, the rest of a JSON object.
+    Ellipsis,
     Eq,
     Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
     Arrow,
     Eof,
 }
@@ -166,15 +175,33 @@ impl Lexer<'_> {
                         '[' => Tok::LBracket,
                         ']' => Tok::RBracket,
                         ',' => Tok::Comma,
+                        ':' => Tok::Colon,
+                        '.' if self.src[self.pos..].starts_with("..") => {
+                            self.bump();
+                            self.bump();
+                            Tok::Ellipsis
+                        }
                         '=' => Tok::Eq,
                         '!' if self.peek() == Some('=') => {
                             self.bump();
                             Tok::Ne
                         }
+                        '<' if self.peek() == Some('=') => {
+                            self.bump();
+                            Tok::Le
+                        }
+                        '<' => Tok::Lt,
+                        '>' if self.peek() == Some('=') => {
+                            self.bump();
+                            Tok::Ge
+                        }
+                        '>' => Tok::Gt,
+                        '+' => Tok::Plus,
                         '-' if self.peek() == Some('>') => {
                             self.bump();
                             Tok::Arrow
                         }
+                        '-' => Tok::Minus,
                         '/' => {
                             return Err(Diagnostic::new(
                                 start..self.pos,
@@ -349,5 +376,21 @@ mod tests {
     #[test]
     fn operators() {
         assert_eq!(toks("= != ->"), [Tok::Eq, Tok::Ne, Tok::Arrow, Tok::Eof]);
+        assert_eq!(
+            toks("< <= > >= + - -1 : ..."),
+            [
+                Tok::Lt,
+                Tok::Le,
+                Tok::Gt,
+                Tok::Ge,
+                Tok::Plus,
+                Tok::Minus,
+                Tok::Minus,
+                Tok::Num(1),
+                Tok::Colon,
+                Tok::Ellipsis,
+                Tok::Eof
+            ]
+        );
     }
 }
