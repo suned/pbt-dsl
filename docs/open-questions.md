@@ -44,16 +44,22 @@ starting points, not recommendations.
 ## DSL
 
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
-- **Generation language.** How specifications describe data beyond version 1's `text`, `text matching`,
-  `earlier` and `or`: fixed lists of values, boundary values, weights, invalid inputs, and structured data
-  such as JSON.
+- **Generation language.** How specifications describe data beyond `text`, `text matching`, `earlier` and
+  `or` (ADR 0012), and `integer between` and `one of` (ADR 0015): fixed lists of values, boundary values,
+  weights, invalid inputs, and structured data such as JSON.
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
   hard for arbitrary conditions. Related: whether `otherwise` becomes optional once explicit cases are
   checked, and a run-time report of rules that no test case exercised.
-- **Before and after in one statement.** How an `afterwards` line refers to both the state before and the
-  state after an action, as in a counter that goes up by one. ADR 0012 has no notation for it yet.
+- **Invariants over the model, and invariants that need several requests.** In version 1 an invariant is
+  one request and a check of its response. Two kinds of invariant do not fit. One is a property of the
+  model alone, such as `accounts`' "no balance is negative" and "the balances add up to deposits minus
+  withdrawals". It does not test the service, but it catches mistakes in the specification, such as a
+  `withdraw` without its rule for insufficient funds. It needs sums over a state and statements about
+  every element of one. The other compares the service with the model across many requests, such as
+  every open account's balance as `GET` reports it. That makes an invariant a loop over requests, rather
+  than one request. Neither is needed by a planted bug yet; the corpus entry that needs one decides it.
 
 ## Protocol adapters
 
