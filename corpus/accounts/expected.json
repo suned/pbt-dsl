@@ -7,16 +7,15 @@
       "violation": null
     },
     "zero-deposit": {
-      "description": "The amount check uses < 0 instead of <= 0, so a deposit of 0 is accepted.",
+      "description": "The amount check uses < 0 instead of <= 0, so an amount of 0 is accepted. Amounts are checked before accounts, so no account is needed.",
       "violation": "response",
       "minimal_case": [
-        { "op": "open" },
-        { "op": "deposit", "account": 1, "amount": 0 }
+        { "op": "deposit", "id": 1, "amount": 0 }
       ],
       "failure": {
-        "step": 1,
+        "step": 0,
         "expected": { "status": 400, "body": { "error": "invalid_amount" } },
-        "observed": { "status": 200, "body": { "balance": 0 } }
+        "observed": { "status": 404, "body": { "error": "not_found" } }
       }
     },
     "exact-withdraw": {
@@ -48,18 +47,17 @@
       }
     },
     "reused-id": {
-      "description": "A new account's id is the number of open accounts plus one, so after a close it can be the id of an open account.",
+      "description": "A new account's id is the number of open accounts plus one, so ids are reused after a close.",
       "violation": "response",
       "minimal_case": [
-        { "op": "open" },
         { "op": "open" },
         { "op": "close", "account": 1 },
         { "op": "open" }
       ],
       "failure": {
-        "step": 3,
+        "step": 2,
         "expected": { "status": 201, "body": { "id": "new", "balance": 0 } },
-        "observed": { "status": 201, "body": { "id": 2, "balance": 0 } }
+        "observed": { "status": 201, "body": { "id": 1, "balance": 0 } }
       }
     },
     "thousands": {

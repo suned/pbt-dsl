@@ -4,8 +4,9 @@ Every minimal case in expected.json is replayed against a fresh server and compa
 small model of SPEC.md. The correct variant must agree with the model on every case; each bug variant must
 first disagree at the step and with the response that expected.json records.
 
-Steps name accounts by the `open` step that created them (SPEC.md), so the model learns each account's id
-from the server's answer to that `open`. An `open`'s expected id is "new": any id not returned before.
+Steps name accounts by the `open` step that created them, or by a literal id (SPEC.md), so the model learns
+each account's id from the server's answer to that `open`. An `open`'s expected id is "new": any id not
+returned before.
 """
 
 import http.client
@@ -34,17 +35,21 @@ class Model:
     def id(self, ref: int) -> int:
         return self.ids[ref - 1]
 
+    def target(self, s: dict) -> int:
+        """The account a step acts on: by its `open` step (`account`), or by its id (`id`)."""
+        return self.id(s["account"]) if "account" in s else s["id"]
+
     def expect(self, s: dict) -> dict:
         op = s["op"]
         if op == "open":
             return {"status": 201, "body": {"id": "new", "balance": 0}}
         if op == "get":
-            id = self.id(s["account"])
+            id = self.target(s)
             if id not in self.balances:
                 return error(404, "not_found")
             return {"status": 200, "body": {"id": id, "balance": self.balances[id]}}
         if op in ("deposit", "withdraw"):
-            id, n = self.id(s["account"]), s["amount"]
+            id, n = self.target(s), s["amount"]
             if n <= 0:
                 return error(400, "invalid_amount")
             if id not in self.balances:
@@ -66,7 +71,7 @@ class Model:
             body = {"from_balance": self.balances[source], "to_balance": self.balances[target]}
             return {"status": 200, "body": body}
         if op == "close":
-            id = self.id(s["account"])
+            id = self.target(s)
             if id not in self.balances:
                 return error(404, "not_found")
             if self.balances[id] != 0:
@@ -111,11 +116,11 @@ class Server:
         if op == "open":
             method, path = "POST", "/accounts"
         elif op == "get":
-            method, path = "GET", f"/accounts/{model.id(s['account'])}"
+            method, path = "GET", f"/accounts/{model.target(s)}"
         elif op == "close":
-            method, path = "DELETE", f"/accounts/{model.id(s['account'])}"
+            method, path = "DELETE", f"/accounts/{model.target(s)}"
         elif op in ("deposit", "withdraw"):
-            method, path = "POST", f"/accounts/{model.id(s['account'])}/{op}"
+            method, path = "POST", f"/accounts/{model.target(s)}/{op}"
             body = {"amount": s["amount"]}
         elif op == "transfer":
             method, path = "POST", "/transfers"

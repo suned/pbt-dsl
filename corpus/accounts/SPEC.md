@@ -51,5 +51,5 @@ The server prints `listening on <port>` as its first line. `--variant` selects a
 and their expected failures are listed in [`expected.json`](expected.json).
 
 In `expected.json`, a step names an account by the `open` step that created it: `"account": 1` is the
-account the first `open` returned, whatever its id. An `open` step's expected id is `"new"`: an id not
-returned before.
+account the first `open` returned, whatever its id. `"id": 1` is the id 1 itself, for an account that was
+never opened. An `open` step's expected id is `"new"`: an id not returned before.
