@@ -62,7 +62,7 @@ the guest has no name resolution: a service that looks up a host name finds noth
      verb, for what is in every case an expectation.
    - (c) **More `expect` lines.** A rule's `expect` lines state the outcome of the request: one for the
      response, as now, and one for each effect: `expect file created at "/data/{any name}"`,
-     `expect connection to "hooks.test:80"`. Effects reuse the form of a response expectation, a subject
+     `expect connection on "hooks.test:80"`. Effects reuse the form of a response expectation, a subject
      followed by fields after commas, and the patterns, bindings and `where` of a response. A reader learns
      one construct, and the rule's `expect` lines become the whole outcome. Each effect stays a line of its
      own, not a field of the response, which is what ADR 0012 cared about.
@@ -112,7 +112,7 @@ the guest has no name resolution: a service that looks up a host name finds noth
      (`endpoint webhook = "hooks.test:80"`), and expected by its name. One name for one dependency, but the
      name is not part of how the service is set up: it is a value the specification names for its own
      reading, and belongs with naming values in general, which is a question of its own.
-   - (c) **The destination written in each `expect` line**: `expect connection to "hooks.test:80"`, a host
+   - (c) **The destination written in each `expect` line**: `expect connection on "hooks.test:80"`, a host
      name or an address, with a port. Nothing is declared. A destination used by several actions is
      repeated, until the language can name a value once.
    - (d) The full design of ADR 0017's dependencies. That record is still `Proposed`, and leaves its syntax
@@ -126,20 +126,18 @@ the guest has no name resolution: a service that looks up a host name finds noth
      should not have to match. And most HTTP clients do not close their side after sending: they wait for a
      response, so a framework that only reads never sees the end.
    - (c) **HTTP requests understood as requests, written as a request line is.**
-     `expect http POST "/events" to "hooks.test:80" with body {"event": "created", "key": key}` is the
+     `expect http POST "/events" on "hooks.test:80" with body {"event": "created", "key": key}` is the
      line that sends a request to the service, `request http PUT "/attachments/{key}" on api with body
-     value`, with `expect` in place of `request`: the protocol, the method, the path, where the request
-     goes, and `with body`. A reader sees one form for requests the service receives and requests it
-     sends. Where the request goes is written after `to`, not the request line's `on`: `on` suits a port,
-     and a destination is a host and a port, to which a request is sent. The request line is expected to
-     follow, as `to attachments:api`, a port of a service declared in the file, when services are
-     addressed by name (an open question); then both lines read `to <host>:<port>`. Until then the two
-     prepositions differ. The other difference is what leaving the body out means: a request line without
+     value`, with `expect` in place of `request`: the protocol, the method, the path, `on` where the
+     request goes, and `with body`. A reader sees one form for requests the service receives and requests
+     it sends. `on` is kept for a host and port, though `to` may read better for one, so that both lines
+     use the same word; whether both change to `to` is part of the open question on addressing services.
+     The one difference is what leaving the body out means: a request line without
      `with body` sends no body, an expectation without it does not check the body. The framework reads one
      HTTP/1.1 request from the connection, answers `204 No Content`, and closes. A fixed answer is enough for a
      service that only notifies or ignores the answer; one that needs a real answer (an id from a payment
      service) needs ADR 0017's imitation, which will replace the fixed answer with one the specification
-     gives. For other protocols, `expect connection to` takes `contents`, as in (b), and the framework
+     gives. For other protocols, `expect connection on` takes `contents`, as in (b), and the framework
      reads until the service closes its side.
    - (d) As (c), but with the destination and path in one string after `to`, and the body as a field after
      a comma: `expect http POST to "hooks.test:80/events", body …`. Shorter, but close enough to the request
@@ -192,14 +190,14 @@ action put(key from keys, value from values) {
   when key not in store   -> {
     expect status 201, body ""
     expect file created at "/data/{any name}", contents value
-    expect http POST "/events" to "hooks.test:80" with body {"event": "created", "key": key}
+    expect http POST "/events" on "hooks.test:80" with body {"event": "created", "key": key}
     afterwards files[key] becomes name
   }
   when store[key] = value -> expect status 200, body ""
   otherwise               -> {
     expect status 200, body ""
     expect file changed at "/data/{files[key]}", contents value
-    expect http POST "/events" to "hooks.test:80" with body {"event": "replaced", "key": key}
+    expect http POST "/events" on "hooks.test:80" with body {"event": "replaced", "key": key}
   }
   afterwards store[key] becomes value
 }
@@ -221,7 +219,7 @@ action delete(key from keys) {
   when key in store -> {
     expect status 204, body ""
     expect file deleted at "/data/{files[key]}"
-    expect http POST "/events" to "hooks.test:80" with body {"event": "deleted", "key": key}
+    expect http POST "/events" on "hooks.test:80" with body {"event": "deleted", "key": key}
   }
   otherwise         -> expect status 404, body ""
   afterwards key not in store
@@ -238,7 +236,7 @@ How each bug is caught, at the last step of its minimal case:
 | `read-writes` | `/data/a.blob` changed | |
 | `delete-keeps-file` | `/data/a.blob.deleted` created | |
 | `phone-home` | connection to `telemetry.example:443` | |
-| `missing-notify` | | `http POST "/events" to "hooks.test:80"`, event `"deleted"` |
+| `missing-notify` | | `http POST "/events" on "hooks.test:80"`, event `"deleted"` |
 | `notify-unchanged` | request to `hooks.test:80`, event `"replaced"` | |
 | `newline-on-disk` | `/data/a.blob` created, contents `"\n"` | the same file, contents `""` |
 | `wrong-event` | request to `hooks.test:80`, event `"replaced"` | the same request, event `"created"` |
@@ -256,8 +254,8 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
   | `expect file created at <path>[, contents <value>]` | file that did not exist before the request and does after |
   | `expect file changed at <path>[, contents <value>]` | file that existed before and after, whose contents or metadata changed |
   | `expect file deleted at <path>` | file that existed before the request and does not after |
-  | `expect http <METHOD> "<path>" to "<host>:<port>" [with body <value>]` | HTTP request with that method and path, sent to that destination |
-  | `expect connection to "<host>:<port>"[, contents <value>]` | TCP connection to that destination, for a protocol other than HTTP |
+  | `expect http <METHOD> "<path>" on "<host>:<port>" [with body <value>]` | HTTP request with that method and path, sent to that destination |
+  | `expect connection on "<host>:<port>"[, contents <value>]` | TCP connection to that destination, for a protocol other than HTTP |
 
   Each line matches exactly one effect, so two connections are two lines. An effect line outside the rules
   applies whatever rule matched, as `afterwards` does. Directories are not effects: creating `/data/a/`
@@ -284,7 +282,7 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
   renamed over another, while the request was handled is not seen. A file created and then changed in the
   same request is created. A file changed by an earlier request is changed again when its contents or
   metadata change.
-- **Destinations.** The destination after `to`, in `expect http` and in `expect connection`, is a string:
+- **Destinations.** The destination after `on`, in `expect http` and in `expect connection`, is a string:
   the host name or IPv4 address the service connects to, and the port. It is written literally, so the
   framework knows from the specification alone which destinations to accept. A destination is either HTTP
   or not, across the whole specification: naming it in both kinds of line is an error. A connection to a
@@ -317,7 +315,7 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
 
 - An answer other than `204 No Content`, which ADR 0017's imitation will give; request headers; several
   requests on one connection; HTTP versions other than 1.1; faults; UDP other than name resolution.
-- TLS. A connection to port 443 can be matched by its destination, as `expect connection to`; reading the
+- TLS. A connection to port 443 can be matched by its destination, as `expect connection on`; reading the
   request inside it needs the service to trust a certificate the framework issues, which is its own
   record.
 - A destination with any port, or a pattern over destinations.

@@ -88,14 +88,14 @@ starting points, not recommendations.
   catches is needed, such as a log line written without its newline.
 - **Addressing services.** How a request names where it goes, and whether a file can declare several
   services. The direction discussed: a destination is always `<host>:<port>`. For a service declared in the
-  file, the host is its name and the port one of its port names, as in `request http PUT "/…" to
+  file, the host is its name and the port one of its port names, as in `request http PUT "/…" on
   attachments:api`; for anything else it is a literal host name or address, as in
-  [ADR 0021](adr/0021-effects-in-the-dsl.md)'s `expect http POST "/events" to "hooks.test:80"`. The
-  request line's `on api` ([ADR 0012](adr/0012-syntax-of-the-dsl-version-1.md)) becomes `to`, so both
-  directions read the same. With services named, a file can declare several, and one service can expect a
-  request to another in the same file (`to hooks:api`), which is how
-  [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)'s services running together would be
-  written. Related to naming values below: with `<service>:<port>`, a port name is part of a service's
+  [ADR 0021](adr/0021-effects-in-the-dsl.md)'s `expect http POST "/events" on "hooks.test:80"`. Both
+  use `on` today, the request line since [ADR 0012](adr/0012-syntax-of-the-dsl-version-1.md); `to` may
+  read better for a host and a port, and if so both change to it together. With services named, a file
+  can declare several, and one service can expect a request to another in the same file
+  (`on hooks:api`), which is how [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)'s
+  services running together would be written. Related to naming values below: with `<service>:<port>`, a port name is part of a service's
   address rather than a value the specification names for itself, which bears on whether port names stay
   in the `service` block.
 - **Naming values.** Whether a specification can give a value a name once and use it in several places,
