@@ -195,8 +195,8 @@ fn relative_layer_path() {
 #[test]
 fn unknown_duration_unit() {
     assert_eq!(
-        errors("ready_timeout = 10s", "ready_timeout = 10h"),
-        "kv-store.pbt:8:19: error: unknown unit `h`; durations use `ms`, `s` or `m`, such as `10s`\n  |\n8 |   ready_timeout = 10h\n  |                   ^^^\n"
+        errors("ready_timeout = 10s", "ready_timeout = 10d"),
+        "kv-store.pbt:8:19: error: unknown unit `d`; durations use `ms`, `s`, `m` or `h`, such as `10s`\n  |\n8 |   ready_timeout = 10d\n  |                   ^^^\n"
     );
 }
 
@@ -270,7 +270,7 @@ fn arithmetic_on_text() {
             "body {\"balance\": balances[id] + amount}",
             "body {\"balance\": balances[id] + \"1\"}"
         ),
-        "accounts.pbt:39:56: error: `+` needs integers, but this is text\n   |\n39 |     expect status 200, body {\"balance\": balances[id] + \"1\"}\n   |                                                        ^^^\n"
+        "accounts.pbt:39:56: error: `+` needs integers, durations or times, but this is text\n   |\n39 |     expect status 200, body {\"balance\": balances[id] + \"1\"}\n   |                                                        ^^^\n"
     );
 }
 
@@ -366,5 +366,84 @@ fn invariant_false_at_the_start() {
     assert_eq!(
         accounts_errors("state net = 0", "state net = 1"),
         "accounts.pbt:96:3: error: `balances_add_up` does not hold at the start of a test case, where balances is {}, net is 1\n   |\n96 |   sum of balances[id] for each id in balances = net\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+    );
+}
+
+const SESSIONS: &str = include_str!("../../../corpus/sessions/sessions.pbt");
+
+fn sessions_errors(from: &str, to: &str) -> String {
+    errors_in("sessions.pbt", SESSIONS, from, to)
+}
+
+#[test]
+fn sessions_specification_is_correct() {
+    Spec::parse("sessions.pbt", SESSIONS).unwrap();
+}
+
+#[test]
+fn as_binds_more_tightly_than_addition() {
+    assert_eq!(
+        sessions_errors("(now + ttl) as unix seconds}", "now + ttl as unix seconds}"),
+        "sessions.pbt:36:68: error: `as unix seconds` converts a time, but this is a duration; `as` binds more tightly than `+`, so to convert the sum, write `(now + ttl) as unix seconds`\n   |\n36 |   expect status 201, body {\"token\": any token, \"expires_at\": now + ttl as unix seconds}\n   |                                                                    ^^^^^^^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn a_time_on_the_wire_without_as() {
+    assert_eq!(
+        sessions_errors(
+            "{\"expires_at\": expiry[token] as unix seconds}",
+            "{\"expires_at\": expiry[token]}"
+        ),
+        "sessions.pbt:53:71: error: this is a time, which has no form on the wire of its own; write the form the service uses, such as `expiry[token] as unix seconds`\n   |\n53 |   otherwise                 -> expect status 200, body {\"expires_at\": expiry[token]}\n   |                                                                       ^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn a_duration_on_the_wire_without_as() {
+    assert_eq!(
+        sessions_errors("{\"ttl\": ttl as seconds}", "{\"ttl\": ttl}"),
+        "sessions.pbt:35:58: error: this is a duration, which has no form on the wire of its own; write the form the service uses, such as `ttl as seconds`\n   |\n35 |   request http POST \"/sessions\" on api with body {\"ttl\": ttl}\n   |                                                          ^^^\n"
+    );
+}
+
+#[test]
+fn the_wrong_form_after_as() {
+    assert_eq!(
+        sessions_errors(
+            "{\"ttl\": ttl as seconds}",
+            "{\"ttl\": ttl as unix seconds}"
+        ),
+        "sessions.pbt:35:58: error: `as unix seconds` converts a time, but this is a duration; a duration is written `as seconds`\n   |\n35 |   request http POST \"/sessions\" on api with body {\"ttl\": ttl as unix seconds}\n   |                                                          ^^^^^^^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn an_integer_added_to_a_time() {
+    assert_eq!(
+        sessions_errors("now becomes now + delay", "now becomes now + 5"),
+        "sessions.pbt:26:26: error: cannot add an integer to a time; an amount of time is a duration, such as `5s`\n   |\n26 |   afterwards now becomes now + 5\n   |                          ^^^^^^^\n"
+    );
+}
+
+#[test]
+fn an_action_without_a_request_that_changes_the_model() {
+    assert_eq!(
+        sessions_errors(
+            "  afterwards now becomes now + delay\n",
+            "  afterwards now becomes now + delay\n  afterwards lifetime becomes empty map\n"
+        ),
+        "sessions.pbt:27:3: error: `timestep` sends no request, so it can only set `now`; a change to the model needs a request whose response shows it\n   |\n27 |   afterwards lifetime becomes empty map\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn now_is_reserved() {
+    assert_eq!(
+        sessions_errors(
+            "action timestep(delay from delays)",
+            "action timestep(now from delays)"
+        ),
+        "sessions.pbt:25:17: error: `now` is a keyword and cannot be used as an argument name\n   |\n25 | action timestep(now from delays) {\n   |                 ^^^\n"
     );
 }

@@ -53,6 +53,24 @@ pub const ACCOUNTS: Entry = Entry {
     },
 };
 
+/// sessions: `create_invalid` is a create, durations are whole seconds, and sessions are references.
+#[allow(dead_code)]
+pub const SESSIONS: Entry = Entry {
+    name: "sessions",
+    references: &["session"],
+    to_step: |call| {
+        let op = match call.action.as_str() {
+            "create_invalid" => "create",
+            other => other,
+        };
+        step(
+            op,
+            call,
+            &[("ttl", "ttl"), ("delay", "seconds"), ("token", "session")],
+        )
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names
@@ -61,6 +79,7 @@ fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
             let json = match call.arg(from)? {
                 Value::Text(s) => serde_json::Value::from(s.clone()),
                 Value::Num(n) => serde_json::Value::from(*n),
+                Value::Duration(ms) => serde_json::Value::from(ms / 1000),
                 other => panic!("argument {other}"),
             };
             Some((to.to_string(), json))
@@ -77,7 +96,7 @@ fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
 pub enum Mode {
     /// As host processes, with free ports so that tests can run in parallel.
     Process,
-    /// In VMs, each test case restored from a saved state. Only `kv_store_vm` uses it.
+    /// In VMs, each test case restored from a saved state. Only the `*_vm` tests use it.
     #[allow(dead_code)]
     Vm,
 }

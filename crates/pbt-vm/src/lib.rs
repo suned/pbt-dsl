@@ -257,6 +257,14 @@ impl pbt_runner::Sut for Vm {
         stream.set_write_timeout(Some(pbt_runner::IO_TIMEOUT))?;
         Ok(Box::new(stream))
     }
+
+    /// Sets the guest's `CLOCK_REALTIME` through the agent.
+    fn set_clock(&mut self, unix_ms: i64) -> io::Result<()> {
+        let unix_ns = unix_ms.checked_mul(1_000_000).ok_or_else(|| {
+            io::Error::other(format!("{unix_ms} ms is outside the clock's range"))
+        })?;
+        expect_done(self.agent().request(&Request::SetClock { unix_ns })?)
+    }
 }
 
 impl Drop for Vm {

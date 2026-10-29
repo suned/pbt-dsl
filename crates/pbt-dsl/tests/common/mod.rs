@@ -7,6 +7,11 @@ use pbt_runner::{Stream, Sut};
 /// A fake service: answers a request with a status and a body.
 pub trait Handler: Clone + Send + 'static {
     fn respond(&self, method: &str, path: &str, body: &str) -> (u16, String);
+
+    /// The service's clock is set to `unix_ms` before a request (ADR 0020).
+    fn set_clock(&self, unix_ms: i64) {
+        let _ = unix_ms;
+    }
 }
 
 /// A `Sut` served by a `Handler`.
@@ -19,6 +24,11 @@ impl<H: Handler> Sut for Fake<H> {
             request: Vec::new(),
             response: None,
         }))
+    }
+
+    fn set_clock(&mut self, unix_ms: i64) -> io::Result<()> {
+        self.0.set_clock(unix_ms);
+        Ok(())
     }
 }
 

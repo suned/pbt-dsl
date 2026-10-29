@@ -23,6 +23,8 @@ pub struct Program {
     pub randoms: Vec<RandomDef>,
     pub actions: Vec<ActionDef>,
     pub invariants: Vec<InvariantDef>,
+    /// Whether the specification uses `now`, and so needs the service's clock (ADR 0020).
+    pub uses_time: bool,
 }
 
 /// Conditions on the model, checked after every action (ADR 0019).
@@ -113,7 +115,8 @@ pub struct ActionDef {
     pub name: String,
     /// Each argument's name and the index of the `random` definition it is drawn from.
     pub params: Vec<(String, usize)>,
-    pub request: HttpRequest,
+    /// `None` for an action that only sets `now` (ADR 0020).
+    pub request: Option<HttpRequest>,
     pub rules: Vec<Rule>,
     pub updates: Vec<Update>,
 }
@@ -180,6 +183,8 @@ enum Ty {
     Text,
     Num,
     Bool,
+    Duration,
+    Time,
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
     Var(usize),
@@ -200,6 +205,62 @@ struct Checker {
     used: std::collections::BTreeSet<String>,
     /// Bindings whose kind is known only once the whole file is checked.
     pending: Vec<PendingBinding>,
+    /// Checks that wait until the types they need are known: arithmetic, comparisons, and values sent or
+    /// matched on the wire.
+    deferred: Vec<Deferred>,
+    /// Whether `now` is used.
+    uses_time: bool,
+    /// Why an `as` that is the right operand of `+` or `-` may be wrong, for its error message.
+    as_hint: Option<String>,
+    /// Where an `as` was reported, so that the arithmetic around it is not reported as well.
+    failed_as: Vec<Span>,
+}
+
+/// A check that waits until the types it needs are known.
+enum Deferred {
+    /// `l + r` or `l - r`, of type `res`. Integers, durations and times combine as `ARITHMETIC` says.
+    Arith {
+        op: BinOp,
+        l: Ty,
+        r: Ty,
+        res: Ty,
+        span: Span,
+        operands: (Span, Span),
+    },
+    /// A value that must be an integer, a duration or a time: compared with `<`, or negated.
+    Ordered { ty: Ty, negated: bool, span: Span },
+    /// A value sent or matched on the wire, which cannot be a time or a duration without `as`.
+    Wire { ty: Ty, expr: Expr },
+}
+
+/// How `+` and `-` combine integers (N), durations (D) and times (T): the left operand, the right operand
+/// and the result (ADR 0020).
+const ARITHMETIC: &[(BinOp, [Arith; 3])] = &[
+    (BinOp::Add, [Arith::N, Arith::N, Arith::N]),
+    (BinOp::Add, [Arith::D, Arith::D, Arith::D]),
+    (BinOp::Add, [Arith::T, Arith::D, Arith::T]),
+    (BinOp::Add, [Arith::D, Arith::T, Arith::T]),
+    (BinOp::Sub, [Arith::N, Arith::N, Arith::N]),
+    (BinOp::Sub, [Arith::D, Arith::D, Arith::D]),
+    (BinOp::Sub, [Arith::T, Arith::D, Arith::T]),
+    (BinOp::Sub, [Arith::T, Arith::T, Arith::D]),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Arith {
+    N,
+    D,
+    T,
+}
+
+impl Arith {
+    fn ty(self) -> Ty {
+        match self {
+            Arith::N => Ty::Num,
+            Arith::D => Ty::Duration,
+            Arith::T => Ty::Time,
+        }
+    }
 }
 
 struct PendingBinding {
@@ -276,6 +337,8 @@ impl Checker {
             Ty::Text => "text".into(),
             Ty::Num => "an integer".into(),
             Ty::Bool => "a condition".into(),
+            Ty::Duration => "a duration".into(),
+            Ty::Time => "a time".into(),
             Ty::Map(..) => "a map".into(),
             Ty::Set(_) => "a set".into(),
             Ty::Var(_) => "a value".into(),
@@ -297,6 +360,8 @@ impl Checker {
             }
         };
 
+        // `now` is a built-in state (ADR 0020).
+        self.states.insert(NOW.into(), Ty::Time);
         // Declarations first, so that order in the file does not matter.
         for item in &file.items {
             match &item.kind {
@@ -382,6 +447,7 @@ impl Checker {
             };
             actions.extend(checked);
         }
+        self.solve_deferred();
         self.resolve_bindings(&mut actions);
         if self.errors.is_empty() && !actions.is_empty() {
             let ready_at_start = |a: &ActionDef| {
@@ -418,7 +484,7 @@ impl Checker {
             (empty, 0..0)
         });
         let port = port.unwrap_or_else(|| {
-            if !actions.is_empty() {
+            if actions.iter().any(|a| a.request.is_some()) {
                 self.error(
                     service_span,
                     format!(
@@ -436,6 +502,127 @@ impl Checker {
             randoms,
             actions,
             invariants,
+            uses_time: self.uses_time,
+        }
+    }
+
+    /// Settles the deferred checks, now that the whole file is checked. Arithmetic whose types are still
+    /// open after every check has had its say takes the first combination that fits, integers if they do.
+    fn solve_deferred(&mut self) {
+        let mut open: Vec<Deferred> = std::mem::take(&mut self.deferred);
+        loop {
+            let before = open.len();
+            open.retain(|d| !matches!(d, Deferred::Arith { .. }) || !self.arith(d, false));
+            if open.len() == before {
+                break;
+            }
+        }
+        for d in &open {
+            if let Deferred::Arith { .. } = d {
+                self.arith(d, true);
+            }
+        }
+        for d in open {
+            match d {
+                Deferred::Arith { .. } => {}
+                Deferred::Ordered { ty, negated, span } => match self.resolve(&ty) {
+                    Ty::Var(_) => {
+                        self.unify(&ty, &Ty::Num);
+                    }
+                    Ty::Time if negated => self.error(span, "a time cannot be negated"),
+                    _ => {}
+                },
+                Deferred::Wire { ty, expr } => {
+                    let form = match self.resolve(&ty) {
+                        Ty::Time => Form::UnixSeconds,
+                        Ty::Duration => Form::Seconds,
+                        _ => continue,
+                    };
+                    let what = self.describe(&ty);
+                    let converted = Expr {
+                        kind: ExprKind::As(Box::new(expr.clone()), form),
+                        span: expr.span.clone(),
+                    };
+                    self.error(
+                        expr.span.clone(),
+                        format!(
+                            "this is {what}, which has no form on the wire of its own; write the form the service uses, such as `{}`",
+                            format::expr(&converted)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Settles `l + r` or `l - r` if its types allow one combination, or any when `last`. Returns whether it
+    /// is settled.
+    fn arith(&mut self, d: &Deferred, last: bool) -> bool {
+        let Deferred::Arith {
+            op,
+            l,
+            r,
+            res,
+            span,
+            operands,
+        } = d
+        else {
+            unreachable!("arithmetic")
+        };
+        let (lt, rt, rest) = (self.resolve(l), self.resolve(r), self.resolve(res));
+        let fits = |t: &Ty, a: Arith| matches!(t, Ty::Var(_)) || *t == a.ty();
+        let candidates: Vec<[Arith; 3]> = ARITHMETIC
+            .iter()
+            .filter(|(o, [a, b, c])| o == op && fits(&lt, *a) && fits(&rt, *b) && fits(&rest, *c))
+            .map(|(_, c)| *c)
+            .collect();
+        match candidates.as_slice() {
+            [] => {
+                if !self.failed_as.contains(&operands.0) && !self.failed_as.contains(&operands.1) {
+                    let (a, b) = (self.describe(&lt), self.describe(&rt));
+                    let mut msg = if *op == BinOp::Add {
+                        format!("cannot add {b} to {a}")
+                    } else {
+                        format!("cannot subtract {b} from {a}")
+                    };
+                    let timely = |t: &Ty| matches!(t, Ty::Time | Ty::Duration);
+                    if (lt == Ty::Num && timely(&rt)) || (rt == Ty::Num && timely(&lt)) {
+                        msg.push_str("; an amount of time is a duration, such as `5s`");
+                    }
+                    self.error(span.clone(), msg);
+                }
+                true
+            }
+            [one] => {
+                self.settle(l, r, res, *one);
+                true
+            }
+            [first, ..] if last => {
+                self.settle(l, r, res, *first);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn settle(&mut self, l: &Ty, r: &Ty, res: &Ty, [a, b, c]: [Arith; 3]) {
+        self.unify(l, &a.ty());
+        self.unify(r, &b.ty());
+        self.unify(res, &c.ty());
+    }
+
+    /// Checks that an operand of `word` can be an integer, a duration or a time.
+    fn arithmetic_operand(&mut self, ty: &Ty, e: &Expr, word: &str) -> bool {
+        match self.resolve(ty) {
+            Ty::Text | Ty::Bool | Ty::Map(..) | Ty::Set(_) => {
+                let found = self.describe(ty);
+                self.error(
+                    e.span.clone(),
+                    format!("{word} needs integers, durations or times, but this is {found}"),
+                );
+                false
+            }
+            _ => true,
         }
     }
 
@@ -766,6 +953,20 @@ impl Checker {
                     alts.push(Alt::Integer(*lo, *hi));
                     Some(Ty::Num)
                 }
+                SourceKind::Duration((lo, lu), (hi, hu)) => {
+                    let millis = |n: i64, u: DurationUnit| n.checked_mul(u.millis() as i64);
+                    match (millis(*lo, *lu), millis(*hi, *hu)) {
+                        (Some(lo), Some(hi)) => {
+                            let step = lu.min(hu).millis() as i64;
+                            alts.push(Alt::Duration { lo, hi, step });
+                            Some(Ty::Duration)
+                        }
+                        _ => {
+                            self.error(s.span.clone(), "this duration is too long");
+                            None
+                        }
+                    }
+                }
                 SourceKind::OneOf(state) => match self.states.get(&state.name).cloned() {
                     Some(st) => match self.element(&st) {
                         Some(elem) => {
@@ -979,15 +1180,17 @@ impl Checker {
             }
         }
 
-        if request.is_none()
-            && !body
-                .stmts
-                .iter()
-                .any(|s| matches!(s.kind, StmtKind::Request(_)))
-        {
+        let has_request = body
+            .stmts
+            .iter()
+            .any(|s| matches!(s.kind, StmtKind::Request(_)));
+        if !has_request && rules.is_empty() && !posts.is_empty() {
+            return self.environment_action(name, checked_params, &posts, &scope, errors_before);
+        }
+        if request.is_none() && !has_request {
             self.error(
                 name.span.clone(),
-                format!("`{}` has no `request`; {what} starts with one, such as `request http GET \"/\" on api`", name.name),
+                format!("`{}` has no `request`; {what} starts with one, such as `request http GET \"/\" on api`, or, without one, only sets `now`, such as `afterwards now becomes now + delay`", name.name),
             );
         }
         if rules.is_empty() {
@@ -1111,9 +1314,54 @@ impl Checker {
         Some(ActionDef {
             name: name.name.clone(),
             params: checked_params,
-            request: request?,
+            request: Some(request?),
             rules: checked_rules,
             updates: action_updates.into_iter().map(|(u, _)| u).collect(),
+        })
+    }
+
+    /// An action without a request: it changes only the environment, which is `now` for now (ADR 0020). A
+    /// change to the model without a request would make the model disagree with the service unseen.
+    fn environment_action(
+        &mut self,
+        name: &Ident,
+        params: Vec<(String, usize)>,
+        posts: &[(&Post, Span)],
+        scope: &Scope,
+        errors_before: usize,
+    ) -> Option<ActionDef> {
+        let mut updates = Vec::new();
+        for (p, span) in posts {
+            let Some(u) = self.afterwards(p, scope) else {
+                continue;
+            };
+            match &u {
+                Update::Set(x, _) if x == NOW => updates.push((u, span.clone())),
+                _ => self.error(
+                    span.clone(),
+                    format!(
+                        "`{}` sends no request, so it can only set `now`; a change to the model needs a request whose response shows it",
+                        name.name
+                    ),
+                ),
+            }
+        }
+        self.contradictions(&[], &updates);
+        if self.errors.len() > errors_before {
+            return None;
+        }
+        Some(ActionDef {
+            name: name.name.clone(),
+            params,
+            request: None,
+            rules: vec![Rule {
+                when: None,
+                fields: Vec::new(),
+                where_: None,
+                bindings: Vec::new(),
+                updates: Vec::new(),
+            }],
+            updates: updates.into_iter().map(|(u, _)| u).collect(),
         })
     }
 
@@ -1213,7 +1461,8 @@ impl Checker {
             if is_json(b) {
                 self.json(b, scope, None);
             } else {
-                self.infer(b, scope);
+                let ty = self.infer(b, scope);
+                self.wire(ty, b);
             }
         }
         Some(HttpRequest {
@@ -1340,6 +1589,8 @@ impl Checker {
                         e.span.clone(),
                         format!("a value in JSON is text, an integer, `true`, `false` or `null`; this is {found}"),
                     );
+                } else {
+                    self.wire(ty, e);
                 }
             }
         }
@@ -1471,20 +1722,50 @@ impl Checker {
             }
             ExprKind::EmptySet => Ty::Set(Box::new(self.fresh())),
             ExprKind::Neg(inner) => {
-                self.integer(inner, scope, "`-`");
-                Ty::Num
+                let ty = self.infer(inner, scope);
+                if self.arithmetic_operand(&ty, inner, "`-`") {
+                    self.deferred.push(Deferred::Ordered {
+                        ty: ty.clone(),
+                        negated: true,
+                        span: e.span.clone(),
+                    });
+                }
+                ty
             }
-            ExprKind::Duration(..) => {
-                self.error(
-                    e.span.clone(),
-                    "durations can only be used for a service's `ready_timeout`",
-                );
-                self.fresh()
+            ExprKind::Duration(..) => Ty::Duration,
+            ExprKind::As(inner, form) => {
+                let hint = self.as_hint.take();
+                let want = match form {
+                    Form::Seconds => Ty::Duration,
+                    Form::UnixSeconds => Ty::Time,
+                };
+                let ty = self.infer(inner, scope);
+                if !self.unify(&ty, &want) {
+                    let (want_s, found) = (self.describe(&want), self.describe(&ty));
+                    let mut msg = format!(
+                        "`as {}` converts {want_s}, but this is {found}",
+                        form.as_str()
+                    );
+                    if let Some(h) = hint {
+                        msg.push_str("; ");
+                        msg.push_str(&h);
+                    } else if let Some(other) = match self.resolve(&ty) {
+                        Ty::Time => Some(Form::UnixSeconds),
+                        Ty::Duration => Some(Form::Seconds),
+                        _ => None,
+                    } {
+                        msg.push_str(&format!("; {found} is written `as {}`", other.as_str()));
+                    }
+                    self.error(e.span.clone(), msg);
+                    self.failed_as.push(e.span.clone());
+                }
+                Ty::Num
             }
             ExprKind::Str(parts) => {
                 for p in parts {
                     if let StrPart::Interp(inner) = p {
-                        self.infer(inner, scope);
+                        let ty = self.infer(inner, scope);
+                        self.wire(ty, inner);
                     }
                 }
                 Ty::Text
@@ -1503,6 +1784,9 @@ impl Checker {
                 }
                 if let Some(t) = self.states.get(n) {
                     if scope.states {
+                        if n == NOW {
+                            self.uses_time = true;
+                        }
                         return t.clone();
                     }
                     self.error(
@@ -1609,14 +1893,63 @@ impl Checker {
                     }
                     BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         let word = format!("`{}`", op.as_str());
-                        self.integer(l, scope, &word);
-                        self.integer(r, scope, &word);
+                        let (lt, rt) = (self.infer(l, scope), self.infer(r, scope));
+                        let ok = self.arithmetic_operand(&lt, l, &word)
+                            & self.arithmetic_operand(&rt, r, &word);
+                        if ok && !self.unify(&lt, &rt) {
+                            let (a, b) = (self.describe(&lt), self.describe(&rt));
+                            self.error(e.span.clone(), format!("cannot compare {a} with {b}"));
+                        } else if ok {
+                            self.deferred.push(Deferred::Ordered {
+                                ty: lt,
+                                negated: false,
+                                span: e.span.clone(),
+                            });
+                        }
                     }
                     BinOp::Add | BinOp::Sub => {
                         let word = format!("`{}`", op.as_str());
-                        self.integer(l, scope, &word);
-                        self.integer(r, scope, &word);
-                        return Ty::Num;
+                        let lt = self.infer(l, scope);
+                        if let ExprKind::As(inner, form) = &r.kind {
+                            let whole = Expr {
+                                kind: ExprKind::Binary(*op, l.clone(), inner.clone()),
+                                span: e.span.clone(),
+                            };
+                            let converted = Expr {
+                                kind: ExprKind::As(Box::new(whole), *form),
+                                span: e.span.clone(),
+                            };
+                            self.as_hint = Some(format!(
+                                "`as` binds more tightly than `{}`, so to convert the {}, write `{}`",
+                                op.as_str(),
+                                if *op == BinOp::Add {
+                                    "sum"
+                                } else {
+                                    "difference"
+                                },
+                                format::expr(&converted)
+                            ));
+                        }
+                        let rt = self.infer(r, scope);
+                        self.as_hint = None;
+                        let ok = self.arithmetic_operand(&lt, l, &word)
+                            & self.arithmetic_operand(&rt, r, &word);
+                        if !ok {
+                            return Ty::Num;
+                        }
+                        let res = self.fresh();
+                        let d = Deferred::Arith {
+                            op: *op,
+                            l: lt,
+                            r: rt,
+                            res: res.clone(),
+                            span: e.span.clone(),
+                            operands: (l.span.clone(), r.span.clone()),
+                        };
+                        if !self.arith(&d, false) {
+                            self.deferred.push(d);
+                        }
+                        return res;
                     }
                 }
                 Ty::Bool
@@ -1663,6 +1996,14 @@ impl Checker {
         } else {
             self.condition(&b.body, &inner, word);
         }
+    }
+
+    /// Notes a value that is sent or matched on the wire, which must not be a time or a duration.
+    fn wire(&mut self, ty: Ty, e: &Expr) {
+        self.deferred.push(Deferred::Wire {
+            ty,
+            expr: e.clone(),
+        });
     }
 
     fn integer(&mut self, e: &Expr, scope: &Scope, word: &str) {

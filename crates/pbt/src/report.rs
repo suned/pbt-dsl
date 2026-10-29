@@ -9,9 +9,17 @@ use pbt_runtime::{Failure, Kind, RunResult};
 
 use crate::Setup;
 
-pub fn render(service: &str, report: &Report<Call>, seed: u64, setup: &Setup) -> String {
+/// `start` is the instant every test case starts at, for a specification that uses time (ADR 0020).
+pub fn render(
+    service: &str,
+    report: &Report<Call>,
+    seed: u64,
+    start: Option<&str>,
+    setup: &Setup,
+) -> String {
     let mut out = String::new();
-    let footer = format!("seed {seed} · {}", setup.description);
+    let start = start.map_or(String::new(), |s| format!(" · starting at {s}"));
+    let footer = format!("seed {seed}{start} · {}", setup.description);
     match &report.result {
         RunResult::Passed { cases } => {
             let _ = writeln!(out, "{service}: no violation in {cases} test cases");

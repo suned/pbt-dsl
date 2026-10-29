@@ -14,8 +14,11 @@ use crate::diag::{self, Diagnostic};
 use crate::parser;
 use crate::protocol::http;
 use crate::random;
-use crate::syntax::{BinOp, Binder, Expr, ExprKind, StrPart};
-use crate::value::Value;
+use crate::syntax::{BinOp, Binder, Expr, ExprKind, Form, NOW, StrPart};
+use crate::value::{self, Value};
+
+/// The time every test case starts at: 2030-01-01 00:00:00 UTC, in milliseconds (ADR 0020).
+pub const START: i64 = 1_893_456_000_000;
 
 /// A loaded and checked specification.
 #[derive(Debug, Clone)]
@@ -29,6 +32,8 @@ pub struct Call {
     pub action: String,
     pub args: Vec<(String, Value)>,
     index: usize,
+    /// The model's `now` when the action was chosen, to which the service's clock is set (ADR 0020).
+    now: i64,
 }
 
 impl Call {
@@ -83,7 +88,7 @@ impl Spec {
             bindings: &[],
             state: &BTreeMap::new(),
         };
-        let mut state = BTreeMap::new();
+        let mut state = BTreeMap::from([(NOW.to_string(), Value::Time(START))]);
         for (name, init) in &self.program.states {
             let v = eval(init, &env).map_err(|e| Diagnostic::new(init.span.clone(), e.0))?;
             state.insert(name.clone(), v);
@@ -115,6 +120,11 @@ impl Spec {
     pub fn load(path: &Path) -> Result<Spec, String> {
         let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Spec::parse(&path.display().to_string(), &src)
+    }
+
+    /// Whether the specification uses `now`, and so needs the service's clock (ADR 0020).
+    pub fn uses_time(&self) -> bool {
+        self.program.uses_time
     }
 
     /// The service the specification describes, and how to set it up (ADR 0013).
@@ -182,25 +192,69 @@ fn integer(e: &Expr, env: &Env) -> Result<i64, EvalError> {
     }
 }
 
+/// `a + b` or `a - b`, on integers, durations and times (ADR 0020).
+fn arithmetic(op: BinOp, a: Value, b: Value, e: &Expr) -> Result<Value, EvalError> {
+    let f = |x: i64, y: i64| {
+        if op == BinOp::Add {
+            x.checked_add(y)
+        } else {
+            x.checked_sub(y)
+        }
+        .ok_or_else(|| overflow(e))
+    };
+    Ok(match (op, a, b) {
+        (_, Value::Num(x), Value::Num(y)) => Value::Num(f(x, y)?),
+        (_, Value::Duration(x), Value::Duration(y)) => Value::Duration(f(x, y)?),
+        (_, Value::Time(x), Value::Duration(y)) => Value::Time(f(x, y)?),
+        (BinOp::Add, Value::Duration(x), Value::Time(y)) => Value::Time(f(x, y)?),
+        (BinOp::Sub, Value::Time(x), Value::Time(y)) => Value::Duration(f(x, y)?),
+        (_, a, b) => unreachable!("checked: {a} {} {b}", op.as_str()),
+    })
+}
+
+/// The number an integer, a duration or a time is ordered by.
+fn magnitude(v: &Value) -> i64 {
+    match v {
+        Value::Num(n) | Value::Duration(n) | Value::Time(n) => *n,
+        other => unreachable!("checked: ordering {other}"),
+    }
+}
+
 fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
     Ok(match &e.kind {
         ExprKind::Num(n) => Value::Num(*n),
         ExprKind::Bool(b) => Value::Bool(*b),
-        ExprKind::List(_)
-        | ExprKind::Duration(..)
-        | ExprKind::Object { .. }
-        | ExprKind::Null
-        | ExprKind::Any(_) => {
-            unreachable!("checked: lists, durations and JSON appear only where they are handled")
+        ExprKind::List(_) | ExprKind::Object { .. } | ExprKind::Null | ExprKind::Any(_) => {
+            unreachable!("checked: lists and JSON appear only where they are handled")
+        }
+        ExprKind::Duration(n, unit) => Value::Duration(
+            i64::try_from(*n)
+                .ok()
+                .and_then(|n| n.checked_mul(unit.millis() as i64))
+                .ok_or_else(|| overflow(e))?,
+        ),
+        ExprKind::As(inner, form) => {
+            let ms = match (form, eval(inner, env)?) {
+                (Form::Seconds, Value::Duration(ms)) | (Form::UnixSeconds, Value::Time(ms)) => ms,
+                (_, other) => unreachable!("checked: {other} as {}", form.as_str()),
+            };
+            if ms % 1000 != 0 {
+                return Err(EvalError(format!(
+                    "`{}` is {}, which is not a whole number of seconds",
+                    crate::format::expr(inner),
+                    eval(inner, env)?
+                )));
+            }
+            Value::Num(ms / 1000)
         }
         ExprKind::Name(n) => env.lookup(n).clone(),
         ExprKind::EmptyMap => Value::Map(BTreeMap::new()),
         ExprKind::EmptySet => Value::Set(BTreeSet::new()),
-        ExprKind::Neg(inner) => Value::Num(
-            integer(inner, env)?
-                .checked_neg()
-                .ok_or_else(|| overflow(e))?,
-        ),
+        ExprKind::Neg(inner) => match eval(inner, env)? {
+            Value::Num(n) => Value::Num(n.checked_neg().ok_or_else(|| overflow(e))?),
+            Value::Duration(n) => Value::Duration(n.checked_neg().ok_or_else(|| overflow(e))?),
+            other => unreachable!("checked: -{other}"),
+        },
         ExprKind::Str(parts) => Value::Text(interpolate(parts, env, |s| s.to_string())?),
         ExprKind::Count(inner) => match eval(inner, env)? {
             Value::Map(m) => Value::Num(m.len() as i64),
@@ -239,17 +293,9 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             Value::Num(sum)
         }
         ExprKind::Binary(op, l, r) => match op {
-            BinOp::Add | BinOp::Sub => {
-                let (a, b) = (integer(l, env)?, integer(r, env)?);
-                let v = if *op == BinOp::Add {
-                    a.checked_add(b)
-                } else {
-                    a.checked_sub(b)
-                };
-                Value::Num(v.ok_or_else(|| overflow(e))?)
-            }
+            BinOp::Add | BinOp::Sub => arithmetic(*op, eval(l, env)?, eval(r, env)?, e)?,
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let (a, b) = (integer(l, env)?, integer(r, env)?);
+                let (a, b) = (magnitude(&eval(l, env)?), magnitude(&eval(r, env)?));
                 Value::Bool(match op {
                     BinOp::Lt => a < b,
                     BinOp::Le => a <= b,
@@ -309,7 +355,7 @@ fn read(e: &Expr, state: &BTreeMap<String, Value>) -> String {
                     out.push(n.clone())
                 }
             }
-            ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) => sub(x),
+            ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::As(x, _) => sub(x),
             ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
                 sub(a);
                 sub(b);
@@ -515,6 +561,7 @@ impl StateMachine for Spec {
                 let v = eval(init, &env).unwrap_or_else(|e| spec_error(name, e));
                 (name.clone(), v)
             })
+            .chain([(NOW.to_string(), Value::Time(START))])
             .collect();
         Model {
             state,
@@ -552,16 +599,23 @@ impl StateMachine for Spec {
                 (name.clone(), value)
             })
             .collect();
+        let Value::Time(now) = model.state[NOW] else {
+            unreachable!("checked: `now` is a time")
+        };
         Some(Call {
             action: action.name.clone(),
             args,
             index,
+            now,
         })
     }
 
     fn run(&self, ports: &mut Ports, call: &Call) -> Response {
         let action = self.action(call);
-        let req = &action.request;
+        // An action without a request changes only the model's `now`.
+        let Some(req) = &action.request else {
+            return Ok(Vec::new());
+        };
         // Requests are built from the arguments only; the checker rejects state in a request.
         let state = BTreeMap::new();
         let env = Env {
@@ -583,7 +637,9 @@ impl StateMachine for Spec {
                 (text.to_text(), None)
             }
         });
-        let sut = &ports.by_name[&req.port];
+        let sut = ports.by_name.get_mut(&req.port).expect("checked: a port");
+        sut.set_clock(call.now)
+            .map_err(|e| format!("the service's clock could not be set: {e}"))?;
         let mut stream = sut.connect().map_err(|e| e.to_string())?;
         http::perform(
             &mut stream,
@@ -764,6 +820,15 @@ impl Spec {
         for update in rule.updates.iter().chain(&action.updates) {
             let value = |e: &Expr| eval(e, env);
             let change = match update {
+                Update::Set(x, e) if x == NOW => match value(e)? {
+                    Value::Time(ms) if ms % 1000 != 0 => {
+                        return Err(EvalError(format!(
+                            "`now` is a whole number of seconds, but would become {}",
+                            value::time(ms)
+                        )));
+                    }
+                    v => Change::Set(x.clone(), v),
+                },
                 Update::Set(x, e) => Change::Set(x.clone(), value(e)?),
                 Update::Put(x, k, e) => Change::Entry(x.clone(), value(k)?, Some(value(e)?)),
                 Update::Remove(x, k) => match &model.state[x] {

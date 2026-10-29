@@ -329,11 +329,30 @@ impl<'a> Parser<'a> {
                 ));
             }
             SourceKind::Integer(lo, hi)
+        } else if self.eat_word("duration") {
+            self.expect_word("between")?;
+            let lo = self.signed_duration()?;
+            self.expect_word("and")?;
+            let hi = self.signed_duration()?;
+            let millis = |(n, unit): (i64, DurationUnit)| i128::from(n) * unit.millis() as i128;
+            if millis(lo) > millis(hi) {
+                return Err(Diagnostic::new(
+                    start..self.prev_end(),
+                    format!(
+                        "the range is empty: {}{} is longer than {}{}",
+                        lo.0,
+                        lo.1.as_str(),
+                        hi.0,
+                        hi.1.as_str()
+                    ),
+                ));
+            }
+            SourceKind::Duration(lo, hi)
         } else if self.eat_word("one") {
             self.expect_word("of")?;
             SourceKind::OneOf(self.ident("the name of a state")?)
         } else {
-            return Err(self.unexpected("`earlier`, `text`, `integer` or `one of`"));
+            return Err(self.unexpected("`earlier`, `text`, `integer`, `duration` or `one of`"));
         };
         Ok(Source {
             kind,
@@ -353,6 +372,23 @@ impl<'a> Parser<'a> {
                 Ok(if negative { -n } else { n })
             }
             _ => Err(self.unexpected("an integer")),
+        }
+    }
+
+    /// A duration literal, possibly negative, such as `10s`.
+    fn signed_duration(&mut self) -> Result<(i64, DurationUnit)> {
+        let negative = self.peek().tok == Tok::Minus;
+        if negative {
+            self.next();
+        }
+        match self.peek().tok {
+            Tok::Duration(n, unit) => {
+                let span = self.next().span;
+                let n = i64::try_from(n)
+                    .map_err(|_| Diagnostic::new(span, "this duration is too long"))?;
+                Ok((if negative { -n } else { n }, unit))
+            }
+            _ => Err(self.unexpected("a duration, such as `10s`")),
         }
     }
 
@@ -561,6 +597,23 @@ impl<'a> Parser<'a> {
                 span,
             };
         }
+        // `as` binds more tightly than any operator (ADR 0020).
+        if self.is_word("as") {
+            self.next();
+            let form = if self.eat_word("seconds") {
+                Form::Seconds
+            } else if self.eat_word("unix") {
+                self.expect_word("seconds")?;
+                Form::UnixSeconds
+            } else {
+                return Err(self.unexpected("`seconds` or `unix seconds` after `as`"));
+            };
+            let span = e.span.start..self.prev_end();
+            e = Expr {
+                kind: ExprKind::As(Box::new(e), form),
+                span,
+            };
+        }
         Ok(e)
     }
 
@@ -625,6 +678,10 @@ impl<'a> Parser<'a> {
             Tok::Ident(w) if w == "null" => {
                 self.next();
                 ExprKind::Null
+            }
+            Tok::Ident(w) if w == NOW => {
+                self.next();
+                ExprKind::Name(NOW.into())
             }
             Tok::Ident(w) if w == "any" => {
                 self.next();
@@ -843,6 +900,40 @@ mod tests {
         assert!(matches!(sources[0].kind, SourceKind::OneOf(_)));
         assert_eq!(sources[1].kind, SourceKind::Integer(-5, 10));
         assert!(parse("random a = integer between 3 and 1").is_err());
+    }
+
+    #[test]
+    fn as_binds_more_tightly_than_arithmetic() {
+        let file = parse("state x = now + ttl as unix seconds").unwrap();
+        let ItemKind::State { init, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        let ExprKind::Binary(BinOp::Add, _, r) = &init.kind else {
+            panic!("{init:?}")
+        };
+        assert!(matches!(r.kind, ExprKind::As(_, Form::UnixSeconds)));
+        let file = parse("state x = (now + ttl) as unix seconds = 3").unwrap();
+        let ItemKind::State { init, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        let ExprKind::Binary(BinOp::Eq, l, _) = &init.kind else {
+            panic!("{init:?}")
+        };
+        assert!(matches!(l.kind, ExprKind::As(_, Form::UnixSeconds)));
+        assert!(parse("state x = ttl as minutes").is_err());
+    }
+
+    #[test]
+    fn duration_sources() {
+        let file = parse("random d = duration between 1s and 24h").unwrap();
+        let ItemKind::Random { sources, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        assert_eq!(
+            sources[0].kind,
+            SourceKind::Duration((1, DurationUnit::S), (24, DurationUnit::H))
+        );
+        assert!(parse("random d = duration between 2m and 60s").is_err());
     }
 
     #[test]

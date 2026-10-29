@@ -11,7 +11,8 @@ observed effect against the specification, and shrinks any failure to a minimal 
 > **Status:** early implementation. A first vertical slice (PBT runtime, HTTP client and plain-process
 > runner) catches every planted bug in the first reference service, and does the same with every test case
 > in a microVM on macOS ([ADR 0007](docs/adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
-> [ADR 0010](docs/adr/0010-package-suts-as-oci-images.md)). Read [`AGENTS.md`](AGENTS.md) before contributing,
+> [ADR 0010](docs/adr/0010-package-suts-as-oci-images.md)). Specifications can make time pass, and the
+> framework sets the service's clock to match ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)). Read [`AGENTS.md`](AGENTS.md) before contributing,
 > and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
@@ -119,8 +120,8 @@ The surface users write. It must be able to express:
 The DSL is an external language of the project's own, designed for humans to read and agents to write
 ([ADR 0011](docs/adr/0011-form-of-the-dsl-and-its-model-language.md)). Its syntax is decided per corpus
 entry: version 1 for `corpus/kv-store` ([ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md)), and
-version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-version-2.md)). The language
-as it is today is described in [`docs/language.md`](docs/language.md).
+version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-version-2.md)), and time for
+`corpus/sessions` ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
 
 ### 4. Protocol adapters
 
@@ -153,7 +154,7 @@ corpus/              reference services with planted bugs, the framework's accep
   README.md          the list of entries and how to check them
   kv-store/          in-memory key-value store over HTTP (Python), specified in kv-store.pbt
   accounts/          bank accounts over HTTP with JSON bodies (Python), specified in accounts.pbt
-  sessions/          session tokens that expire (Python); not specified yet, it needs time in the DSL
+  sessions/          session tokens that expire (Python), specified in sessions.pbt; needs a VM for its clock
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
@@ -167,7 +168,7 @@ scripts/
 
 The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
 Specifications are `.pbt` files in the DSL ([`docs/language.md`](docs/language.md)), such as
-`corpus/kv-store/kv-store.pbt` and `corpus/accounts/accounts.pbt`. A specification's `service` block says how its service is set up
+`corpus/kv-store/kv-store.pbt`, `corpus/accounts/accounts.pbt` and `corpus/sessions/sessions.pbt`. A specification's `service` block says how its service is set up
 ([ADR 0013](docs/adr/0013-run-configuration.md)). `pbt run` and the corpus acceptance tests run the SUT
 either, on macOS, in a microVM restored from a snapshot for every test case, with the service packaged as
 an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`), or as an
@@ -204,7 +205,8 @@ devbox run -- cargo run -q -p pbt -- run corpus/kv-store/kv-store.pbt --no-isola
 
 With `--no-isolation` the service's `command` runs on the host. A `workdir` inside a `layer`'s path, such
 as kv-store's `/sut`, becomes that layer's directory on the host. A relative `workdir` is relative to the
-specification's directory.
+specification's directory. A specification that uses time, such as `sessions.pbt`, needs the VM's clock and
+cannot run with `--no-isolation`.
 
 It exits with 0 when the specification holds, 1 on a violation, 2 when the specification or command line
 is wrong, and 3 when the service could not be set up.

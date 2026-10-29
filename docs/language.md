@@ -3,10 +3,11 @@
 This is the reference for `.pbt` specifications as they are today. The reasons behind each choice are in the
 ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language of its own),
 [0012](adr/0012-syntax-of-the-dsl-version-1.md) (version 1), [0013](adr/0013-run-configuration.md) (the
-`service` block), [0015](adr/0015-syntax-of-the-dsl-version-2.md) (version 2) and
-[0019](adr/0019-check-invariants-after-every-action.md) (invariants). The examples come from
-the corpus: [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt) and
-[`accounts.pbt`](../corpus/accounts/accounts.pbt).
+`service` block), [0015](adr/0015-syntax-of-the-dsl-version-2.md) (version 2),
+[0019](adr/0019-check-invariants-after-every-action.md) (invariants) and
+[0020](adr/0020-time-in-the-dsl.md) (time). The examples come from the corpus:
+[`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt) and
+[`sessions.pbt`](../corpus/sessions/sessions.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
@@ -52,7 +53,7 @@ service kv_store {
 | `command = ["…", …]` | the full command, replacing the image's | the image's |
 | `env NAME = "…"` | an environment variable; repeatable | the image's |
 | `port <name> = <number>` | the number the service listens on for a port name; one port for now | required |
-| `ready_timeout = <duration>` | how long to wait for every port to accept a connection (`500ms`, `10s`, `2m`) | `30s` |
+| `ready_timeout = <duration>` | how long to wait for every port to accept a connection (`500ms`, `10s`, `2m`, `1h`) | `30s` |
 
 Strings in `command` and `env` may name a port, as in `"{api}"`, which stands for its number. With
 `pbt run --no-isolation`, the command runs on the host; a `workdir` inside a layer's path is that layer's
@@ -78,6 +79,7 @@ The first alternative is the simplest, and shrinking moves towards it.
 | `text` | any text, shrinking towards the empty string |
 | `text matching /<regex>/` | text that matches the regular expression, shrinking towards the shortest match |
 | `integer between <a> and <b>` | an integer from `a` to `b`, both included, often a boundary value (the ends, the values next to them, and the value closest to 0); shrinking towards the value closest to 0 |
+| `duration between <a> and <b>` | a duration from `a` to `b`, such as `duration between 1s and 24h`, in whole steps of the smallest unit in `a` and `b` (here seconds); boundary values and shrinking as for integers |
 | `earlier <random>` | a value drawn from that definition earlier in the same test case |
 | `one of <state>` | an element of a set, or a key of a map, from the model's state; the smallest is the simplest |
 
@@ -128,6 +130,10 @@ action size() {
   expect status 200, body "{count(store)}"
 }
 ```
+
+An action without a `request` changes the environment rather than the service. It has no expectations,
+and its `afterwards` lines may only set `now` (see [Time](#time)); a change to the model needs a request
+whose response shows it.
 
 ## Expectations
 
@@ -234,14 +240,52 @@ change `source`, at the transfer. When the model holds only values the specifica
 failure means the specification is wrong. When it holds values the service returned, it can also mean the
 service is.
 
+## Time
+
+A specification that uses `now` tests how the service behaves as time passes. The framework controls the
+service's clock, so this needs isolation: `pbt run --no-isolation` refuses such a specification.
+
+```text
+random ttls = duration between 1s and 24h
+random delays = duration between 1s and 28h or earlier ttls
+
+// Time passes between requests.
+action timestep(delay from delays) {
+  afterwards now becomes now + delay
+}
+
+action create(ttl from ttls) {
+  request http POST "/sessions" on api with body {"ttl": ttl as seconds}
+  expect status 201, body {"token": any token, "expires_at": (now + ttl) as unix seconds}
+    where token not in issued
+  afterwards expiry[token] becomes now + ttl
+  afterwards lifetime[token] becomes ttl
+  afterwards token in issued
+}
+```
+
+- **Durations** are amounts of time: a whole number and a unit, `ms`, `s`, `m` or `h`, such as `10s`.
+- **Times** are instants. `now` is the current time of the test case; there are no time literals.
+- **`now`** is a built-in state. Every test case starts at 2030-01-01 00:00:00 UTC, which `pbt run`
+  reports. Time stands still unless an action sets `now`, as `timestep` above does. `now` is always a
+  whole number of seconds; setting it to anything else is a mistake in the specification. It can also
+  move backwards, as a wall clock does when it is corrected.
+- **The service's clock** is set to `now` before every request.
+- **`as`** writes a time or a duration in the form the service uses: `<duration> as seconds` and
+  `<time> as unix seconds` are integers. A time or a duration in a JSON value, a path or interpolated text
+  needs `as`. `as` binds more tightly than any operator, so a sum needs parentheses:
+  `(now + ttl) as unix seconds`. A value that is not a whole number of seconds is a mistake in the
+  specification.
+
 ## Expressions
 
 | Kind | Forms |
 |---|---|
-| Values | text `"…"` with `{…}` interpolation; integers such as `-5`; `true`, `false`; `empty map`, `empty set` |
-| Names | arguments, bound values and states |
-| Arithmetic | `a + b`, `a - b`, `-a`, on integers; leaving the 64-bit range is a mistake in the specification |
-| Comparison | `=`, `!=`, and on integers `<`, `<=`, `>`, `>=`; comparisons do not chain |
+| Values | text `"…"` with `{…}` interpolation; integers such as `-5`; durations such as `10s`; `true`, `false`; `empty map`, `empty set` |
+| Names | arguments, bound values, states, and `now` |
+| Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; leaving the 64-bit range is a mistake in the specification |
+| Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
+| Conversion | `d as seconds`, `t as unix seconds` (see [Time](#time)) |
 | Collections | `x[k]` (a map's entry), `k in x`, `k not in x`, `count(x)` |
 | Logic | `and`, `or`, `not` |
 | Every element | `<condition> for each k in x`: the condition holds for every key of the map `x`, or element of the set `x` |
@@ -252,9 +296,9 @@ parentheses for a narrower scope. After `in` comes a name, possibly indexed, so 
 `sum of m[k] for each k in m = n` the sum is compared with `n`. The name `k` can be used only in that
 expression, and must not already be defined.
 
-There are no type annotations: text, integers, conditions, maps and sets are inferred, and mixing them is
-an error before anything runs. Integers and text are never converted, except that interpolation writes an
-integer in decimal. Looking up a map entry that does not exist is a mistake in the specification.
+There are no type annotations: text, integers, durations, times, conditions, maps and sets are inferred,
+and mixing them is an error before anything runs. Values are never converted, except that interpolation
+writes an integer in decimal, and `as` writes a time or a duration as an integer. Looking up a map entry that does not exist is a mistake in the specification.
 
 ## Layout
 

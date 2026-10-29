@@ -144,11 +144,12 @@ impl Lexer<'_> {
                         "ms" => Tok::Duration(n as u64, DurationUnit::Ms),
                         "s" => Tok::Duration(n as u64, DurationUnit::S),
                         "m" => Tok::Duration(n as u64, DurationUnit::M),
+                        "h" => Tok::Duration(n as u64, DurationUnit::H),
                         unit => {
                             return Err(Diagnostic::new(
                                 start..self.pos,
                                 format!(
-                                    "unknown unit `{unit}`; durations use `ms`, `s` or `m`, such as `10s`"
+                                    "unknown unit `{unit}`; durations use `ms`, `s`, `m` or `h`, such as `10s`"
                                 ),
                             ));
                         }
@@ -361,16 +362,17 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(
-            toks("10s 500ms 2m 3"),
+            toks("10s 500ms 2m 24h 3"),
             [
                 Tok::Duration(10, DurationUnit::S),
                 Tok::Duration(500, DurationUnit::Ms),
                 Tok::Duration(2, DurationUnit::M),
+                Tok::Duration(24, DurationUnit::H),
                 Tok::Num(3),
                 Tok::Eof
             ]
         );
-        assert!(lex("10h").is_err());
+        assert!(lex("10d").is_err());
     }
 
     #[test]

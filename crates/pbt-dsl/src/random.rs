@@ -31,6 +31,13 @@ pub enum Alt {
     Matching(Node),
     /// `integer between lo and hi`, both included.
     Integer(i64, i64),
+    /// `duration between lo and hi`, both included, in milliseconds: whole multiples of `step`, the smallest
+    /// unit written in the bounds (ADR 0020).
+    Duration {
+        lo: i64,
+        hi: i64,
+        step: i64,
+    },
     /// `one of` the state with this name: an element of a set or a key of a map.
     OneOf(String),
 }
@@ -56,7 +63,7 @@ impl Sources<'_> {
         match alt {
             Alt::Earlier(i) => !self.earlier[*i].is_empty(),
             Alt::OneOf(name) => !self.members(name).is_empty(),
-            Alt::Text | Alt::Matching(_) | Alt::Integer(..) => true,
+            Alt::Text | Alt::Matching(_) | Alt::Integer(..) | Alt::Duration { .. } => true,
         }
     }
 }
@@ -84,6 +91,7 @@ pub fn draw(alts: &[Alt], sources: &Sources, c: &mut Choices) -> Value {
         Alt::Earlier(i) => pick(c, &sources.earlier[*i]).clone(),
         Alt::OneOf(name) => (*pick(c, &sources.members(name))).clone(),
         Alt::Integer(lo, hi) => Value::Num(integer(c, *lo, *hi)),
+        Alt::Duration { lo, hi, step } => Value::Duration(integer(c, lo / step, hi / step) * step),
         Alt::Text => Value::Text(string(c, TEXT_ALPHABET, 0, TEXT_MAX, 3)),
         Alt::Matching(node) => {
             let mut s = String::new();
@@ -196,6 +204,24 @@ mod tests {
         );
         assert_eq!(boundaries(1, 2000), [1, 2000, 2, 1999]);
         assert_eq!(boundaries(5, 5), [5]);
+    }
+
+    #[test]
+    fn durations_are_whole_steps_with_boundary_values() {
+        let alts = [Alt::Duration {
+            lo: 1_000,
+            hi: 86_400_000,
+            step: 1_000,
+        }];
+        let state = no_state();
+        let sources = Sources {
+            earlier: &[],
+            state: &state,
+        };
+        let draw = |choices: &[u64]| draw(&alts, &sources, &mut Choices::replay(choices));
+        assert_eq!(draw(&[0, 0]), Value::Duration(1_000));
+        assert_eq!(draw(&[0, 4]), Value::Duration(5_000));
+        assert_eq!(draw(&[3, 1]), Value::Duration(86_400_000));
     }
 
     #[test]

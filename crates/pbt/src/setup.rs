@@ -52,6 +52,12 @@ pub fn sut_factory<'a>(
             "--free-ports only applies with --no-isolation".into(),
         ));
     }
+    if options.no_isolation && spec.uses_time() {
+        return Err(SetupError::Spec(format!(
+            "`{}` uses time (`now`), which needs the service's clock; run it without --no-isolation",
+            service.name
+        )));
+    }
     if options.no_isolation {
         process(spec, service, dir, options)
     } else {

@@ -112,7 +112,13 @@ fn run_code(path: &Path, options: &RunOptions) -> u8 {
 
     match result {
         Ok(report) => {
-            print!("{}", report::render(&name, &report, seed, &setup));
+            let start = spec
+                .uses_time()
+                .then(|| pbt_dsl::Value::Time(pbt_dsl::START).to_string());
+            print!(
+                "{}",
+                report::render(&name, &report, seed, start.as_deref(), &setup)
+            );
             match &report.result {
                 RunResult::Passed { .. } => exit::PASSED,
                 RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. }

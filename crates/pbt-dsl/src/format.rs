@@ -122,6 +122,11 @@ fn source(s: &Source) -> String {
         SourceKind::Text => "text".into(),
         SourceKind::Matching(re, _) => format!("text matching /{re}/"),
         SourceKind::Integer(lo, hi) => format!("integer between {lo} and {hi}"),
+        SourceKind::Duration((lo, lu), (hi, hu)) => format!(
+            "duration between {lo}{} and {hi}{}",
+            lu.as_str(),
+            hu.as_str()
+        ),
         SourceKind::OneOf(name) => format!("one of {}", name.name),
     }
 }
@@ -339,6 +344,7 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         }
         ExprKind::Duration(n, unit) => format!("{n}{}", unit.as_str()),
         ExprKind::Index(m, k) => format!("{}[{}]", prec_expr(m, POSTFIX), expr(k)),
+        ExprKind::As(inner, form) => format!("{} as {}", prec_expr(inner, POSTFIX), form.as_str()),
         ExprKind::Not(inner) => format!("not {}", prec_expr(inner, NOT)),
         ExprKind::Binary(op, l, r) => {
             let p = op.precedence();
@@ -428,6 +434,15 @@ mod tests {
         );
         let src = "state x = not (a and b)\n";
         assert_eq!(fmt(src), src);
+    }
+
+    #[test]
+    fn as_keeps_the_parentheses_it_needs() {
+        let src = "state x = (now + ttl) as unix seconds = (a) as seconds + 1\n";
+        assert_eq!(
+            fmt(src),
+            "state x = (now + ttl) as unix seconds = a as seconds + 1\n"
+        );
     }
 
     #[test]

@@ -26,6 +26,14 @@ const OUTPUT_TAIL: usize = 64 * 1024;
 pub trait Sut {
     /// Opens a new byte stream to the SUT's port.
     fn connect(&self) -> io::Result<Box<dyn Stream>>;
+
+    /// Sets the SUT's wall clock to `unix_ms` milliseconds since the Unix epoch (ADR 0020). A SUT whose
+    /// clock cannot be set ignores this; `pbt run` refuses a specification that uses time without
+    /// isolation.
+    fn set_clock(&mut self, unix_ms: i64) -> io::Result<()> {
+        let _ = unix_ms;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]

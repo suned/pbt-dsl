@@ -182,6 +182,8 @@ pub enum SourceKind {
     Matching(String, Span),
     /// `integer between <lo> and <hi>`, both included.
     Integer(i64, i64),
+    /// `duration between <lo> and <hi>`, both included, as written (ADR 0020).
+    Duration((i64, DurationUnit), (i64, DurationUnit)),
     /// `one of <state>`: something that is `in` the state.
     OneOf(Ident),
 }
@@ -215,6 +217,8 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     List(Vec<Expr>),
     Duration(u64, DurationUnit),
+    /// `<expr> as <form>`: a time or a duration in the form a service uses (ADR 0020).
+    As(Box<Expr>, Form),
     /// `<body> for each <name> in <collection>`: the condition holds for every key of a map or element of a
     /// set (ADR 0019).
     ForEach(Box<Binder>),
@@ -230,11 +234,12 @@ pub struct Binder {
     pub collection: Expr,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DurationUnit {
     Ms,
     S,
     M,
+    H,
 }
 
 impl DurationUnit {
@@ -243,6 +248,7 @@ impl DurationUnit {
             DurationUnit::Ms => "ms",
             DurationUnit::S => "s",
             DurationUnit::M => "m",
+            DurationUnit::H => "h",
         }
     }
 
@@ -251,9 +257,31 @@ impl DurationUnit {
             DurationUnit::Ms => 1,
             DurationUnit::S => 1_000,
             DurationUnit::M => 60_000,
+            DurationUnit::H => 3_600_000,
         }
     }
 }
+
+/// The form a time or a duration takes on the wire, after `as` (ADR 0020).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// A duration as an integer of seconds.
+    Seconds,
+    /// A time as an integer of seconds since the Unix epoch.
+    UnixSeconds,
+}
+
+impl Form {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Form::Seconds => "seconds",
+            Form::UnixSeconds => "unix seconds",
+        }
+    }
+}
+
+/// The current time of a test case, a built-in state (ADR 0020).
+pub const NOW: &str = "now";
 
 /// A field of a JSON object.
 #[derive(Debug, Clone, PartialEq)]
@@ -355,4 +383,5 @@ pub const KEYWORDS: &[&str] = &[
     "true",
     "false",
     "null",
+    "now",
 ];

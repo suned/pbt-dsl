@@ -10,8 +10,8 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`accounts`](accounts/SPEC.md) | JSON bodies, numbers, ids assigned by the service, actions on two accounts, invariants over the model | Python (stdlib) |
 | [`sessions`](sessions/SPEC.md) | time in the model, a clock the framework controls | Python (stdlib) |
 
-`sessions` has no specification and no acceptance test yet: the DSL cannot express time until
-[ADR 0020](../docs/adr/0020-time-in-the-dsl.md) is accepted and implemented. Its self-check runs.
+`sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
+every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.
