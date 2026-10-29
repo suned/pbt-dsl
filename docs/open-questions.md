@@ -31,6 +31,10 @@ starting points, not recommendations.
   container daemon's images), so that developing a service does not require pushing it.
   [ADR 0010](adr/0010-package-suts-as-oci-images.md) reads images from a registry, and
   [ADR 0013](adr/0013-run-configuration.md)'s `layer` is the workaround for now.
+- **TLS to the service's dependencies.** [ADR 0021](adr/0021-effects-in-the-dsl.md) matches a connection to
+  port 443 by its destination only. Reading the request inside it needs the service to trust a
+  certificate authority the framework controls: added to the image's trust store, passed by environment
+  (`SSL_CERT_FILE` and its equivalents per runtime), or not at all for runtimes that pin their roots.
 - **Resource measurement precision.** What "memory" means (RSS, peak, cgroup accounting), and how to keep
   measurement noise from causing flaky resource-bound failures.
 
@@ -66,17 +70,6 @@ starting points, not recommendations.
   requests. Open: a start instant chosen by the specification or drawn by the framework (to find date
   bugs); time that passes during a request, such as a request expected to time out; and behaviour that
   happens in the background, without a request, such as a job that deletes expired sessions.
-- **Effect expectations.** How a specification states the files a service may or must change and the
-  connections it may or must make, which `corpus/attachments` needs. Undecided: whether effects are
-  checked per action (what one request changed), as state (what the data directory holds, against the
-  model), or both; how a path the service names itself is matched; whether connections to destinations the
-  specification does not declare are forbidden by default; and where the endpoints a service calls are
-  declared, which overlaps with mocks and
-  [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md). The framework also needs a baseline
-  taken once the service is ready, per-action diffs that see a second change to a file created earlier in
-  the same test case, and the outbound connection log wired into the runner.
-  [ADR 0021](adr/0021-effects-in-the-dsl.md) proposes `expect` lines for effects, per rule, as a closed
-  world, with patterns over paths and contents.
 - **Matching text with regular expressions.** Whether `matching /<regex>/`, which draws text in a `random`
   definition, also checks text the service produced. The direction discussed for
   [ADR 0021](adr/0021-effects-in-the-dsl.md): `<text> matching /<regex>/` as a condition, so a value inside
@@ -112,6 +105,21 @@ starting points, not recommendations.
   and to forward requests to it. The ADR on naming values should supersede ADR 0013's port declarations
   (and the `{api}` interpolation, which `--no-isolation --free-ports` relies on) rather than add a second
   way.
+- **Answers to the service's requests.** [ADR 0021](adr/0021-effects-in-the-dsl.md) answers every HTTP
+  request a service sends with `204 No Content`. A service that needs a real answer (an id from a payment
+  service) needs one the specification states, or one an imitated dependency computes
+  ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)). Related: checking the headers of
+  those requests, several requests on one connection, and faults (a timeout, a `5xx`, a refused
+  connection).
+- **Invariants over the environment.** Conditions on the files the service holds, checked after every
+  action, such as "the data directory holds one file for each stored key". ADR 0021 states effects per
+  request instead; whether invariants over the environment are also needed is open until a service needs
+  them.
+- **Allowances for effects.** ADR 0021 is a closed world: every file a request writes must be expected by
+  a line of the action. A service that writes logs or caches as a matter of course needs a line in every
+  action, unless the specification can allow such effects once for the service (`/var/log/...`).
+- **Contents that are not text.** ADR 0021 matches file contents and request bodies as UTF-8 text or JSON.
+  Binary contents (images, archives, protocol buffers) match no pattern.
 
 ## Protocol adapters
 
