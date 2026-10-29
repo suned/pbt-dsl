@@ -41,11 +41,11 @@ long as the temporary file is gone when the response is sent.
 
 ## Notifications
 
-The service is told a **webhook** address (`--webhook <ip>:<port>`). It sends a notification for every
-change, and makes no other outbound connection.
+The service is told a **webhook** URL (`--webhook http://<host>:<port><path>`), whose host is a name or an
+address. It sends a notification for every change, and makes no other outbound connection.
 
 - A notification is one TCP connection to the webhook, carrying one HTTP request:
-  `POST /events` with the JSON body `{"event": <event>, "key": <key>}`, where the event is `"created"`,
+  `POST <path>` with the JSON body `{"event": <event>, "key": <key>}`, where the event is `"created"`,
   `"replaced"` or `"deleted"`. The service closes its side after the request, reads the reply until the
   webhook closes, and ignores what it says.
 - A change is a `PUT` that stores a new key (`created`), a `PUT` that replaces a value with a different
@@ -83,5 +83,5 @@ In `expected.json`, each step's outcome is its response and its effects:
   `modified` or `deleted`) and, unless it was deleted, its `contents` as text, sorted. A path in the data directory is written with `*` for the name the
   service chose: `/data/*` is a file directly in the data directory, `/data/a/*` a file in a directory
   `a` below it.
-- `connections`: the outbound connections the request made, in order. `"webhook"` is the webhook address;
-  any other connection is written as `<ip>:<port>`.
+- `connections`: the outbound connections the request made, in order. `"webhook"` is the webhook; any
+  other connection is written as `<host>:<port>`, with the name the service looked up.

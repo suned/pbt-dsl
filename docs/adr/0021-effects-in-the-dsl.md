@@ -26,7 +26,7 @@ responses passes them all:
 - `unescaped-key`: a key with a `/` writes into a directory below `/data`, or above it;
 - `read-writes`: `GET` writes the value back to its file;
 - `delete-keeps-file`: `DELETE` renames the file instead of deleting it;
-- `phone-home`: the first `PUT` also connects to `198.51.100.7:443`;
+- `phone-home`: the first `PUT` also connects to `telemetry.example:443`;
 - `missing-notify`: `DELETE` sends no notification;
 - `notify-unchanged`: a `PUT` of the value the key already has sends a notification;
 - `newline-on-disk`: every file holds its value with a newline added, which reading removes again.
@@ -44,9 +44,10 @@ Two earlier records bear on the form:
 - ADR 0019's consequences expected that effects would be invariants. That was an expectation, not a
   decision; option 1 revisits it.
 
-Three facts about the observations shape the meaning. The agent reports changes since the guest booted, as
+Four facts about the observations shape the meaning. The agent reports changes since the guest booted, as
 paths with a kind of change. A file that is created and then removed before the agent is asked does not
-appear. And the network records the destination of each connection, but not what is sent on it.
+appear. The network records the destination address of each connection, but not what is sent on it. And
+the guest has no name resolution: a service that looks up a host name finds nothing.
 
 ## Options considered
 
@@ -96,13 +97,23 @@ appear. And the network records the destination of each connection, but not what
    - (b) **A field of a file expectation, matched like a response body**: `contents value`, or a JSON
      pattern with `...` and `any`, or text with `{…}` and `{any name}`. Left out, it is not checked, as a
      response field is not. The agent reads the contents of created and changed files from the overlay.
-5. **Where the service's outbound connections may go.**
-   - (a) **An endpoint declared in the `service` block** (`endpoint webhook`). The framework chooses its
-     address on the VM's network, and a `command` or `env` string names it as `"{webhook}"`, as it names
-     ports (ADR 0013). An action expects `connection to webhook`. A connection to anywhere else is never
-     expected, so the closed world forbids it.
-   - (b) Literal addresses. The reviewer reads numbers instead of names, and the framework cannot move them.
-   - (c) The full design of ADR 0017's dependencies. That record is still `Proposed`, and leaves its syntax
+5. **How the service's outbound connections are named.** A service learns where to connect in many ways:
+   a host name built into its code (`api.stripe.com`), a configuration file in its image, an environment
+   variable it reads, or an argument. The framework must not depend on which, or a service would have to
+   change to be tested (ADR 0003).
+   - (a) An endpoint whose address the framework chooses, passed to the service through `command` or `env`
+     as `"{webhook}"`, as ports are (ADR 0013). Works only for a service that takes its destinations as
+     configuration, and only for configuration the `service` block can reach.
+   - (b) **An endpoint declared by the destination the service uses**: `endpoint webhook =
+     "hooks.test:80"`, a host name or an address, with a port. The framework intercepts connections to it
+     however the service learned it. It owns the VM's network, so it can capture a connection to any
+     address; for names, it answers the service's lookups itself, with addresses it controls, and remembers
+     which name each address stands for. A service configured by argument is given the same destination as
+     a literal in its `command`. Interpolating the endpoint into `command`, as in (a), is not kept: every
+     case it serves, (b) serves too, and a second way to name a destination is one more thing to read.
+   - (c) Literal addresses in each `expect` line, without a declaration. The reviewer reads numbers and
+     names repeated across actions instead of one name for one dependency.
+   - (d) The full design of ADR 0017's dependencies. That record is still `Proposed`, and leaves its syntax
      to a later record.
 6. **What an endpoint answers, and what the service sent it.** For now an endpoint accepts every
    connection, reads until the service closes its side, and closes without answering. What the service sent
@@ -123,7 +134,7 @@ appear. And the network records the destination of each connection, but not what
 
 ## Decision
 
-1c, 2b, 3d, 4b, 5a, 6, 7a, 8, if accepted.
+1c, 2b, 3d, 4b, 5b, 6, 7a, 8, if accepted.
 
 ### `attachments` in the proposed syntax
 
@@ -133,9 +144,9 @@ service attachments {
   image = "python:3.12-alpine@sha256:5789aa194f757888f41fa3d48e14b6feaa1b57c0af0b56fcb1372d6474d3bff0"
   layer "." at "/sut"
   workdir = "/sut"
-  command = ["python3", "server.py", "--port", "{api}", "--webhook", "{webhook}"]
+  command = ["python3", "server.py", "--port", "{api}", "--webhook", "http://hooks.test/events"]
   port api = 8080
-  endpoint webhook
+  endpoint webhook = "hooks.test:80"
   ready_timeout = 10s
 }
 
@@ -200,13 +211,13 @@ How each bug is caught, at the last step of its minimal case:
 | `unescaped-key` | `/data/a/a%2F.blob` created | `file created at "/data/{any name}"`: `{any}` stops at `/` |
 | `read-writes` | `/data/a.blob` changed | |
 | `delete-keeps-file` | `/data/a.blob.deleted` created | |
-| `phone-home` | connection to `198.51.100.7:443` | |
+| `phone-home` | connection to `telemetry.example:443` | |
 | `missing-notify` | | `connection to webhook` |
 | `notify-unchanged` | connection to `webhook` | |
 | `newline-on-disk` | `/data/a.blob` created, contents `"\n"` | the same file, contents `""` |
 
 `get`, `put_long` and the `404` rules expect no effects, so the closed world says they have none. No line
-forbids `/tmp` or `198.51.100.7`: nothing allows them.
+forbids `/tmp` or `telemetry.example`: nothing allows them.
 
 ### New elements
 
@@ -244,10 +255,15 @@ forbids `/tmp` or `198.51.100.7`: nothing allows them.
   renamed over another, while the request was handled is not seen. A file created and then changed in the
   same request is created. A file changed by an earlier request is changed again when its contents or
   metadata change.
-- **Endpoints.** `endpoint <name>` in the `service` block declares an address the service may connect to.
-  The framework chooses it on the VM's network. A string in `command` or `env` names it as `"{<name>}"`,
-  which stands for `<ip>:<port>`. The endpoint accepts every TCP connection, reads until the service
-  closes its side, and closes. Endpoint and port names share one namespace.
+- **Endpoints.** `endpoint <name> = "<host>:<port>"` in the `service` block declares a destination the
+  service connects to, by the host name or IPv4 address and the port it uses. The framework intercepts
+  every TCP connection to it, accepts it, reads until the service closes its side, and closes. The name is
+  only what the specification calls it; it does not appear in `command` or `env`. Endpoint and port names
+  share one namespace.
+- **Name resolution.** The framework answers every DNS lookup the service makes, for any name, with an
+  address on the VM's network that stands for that name. A connection to it is reported by the name the
+  service looked up and the port: to a declared endpoint, or, for any other name, as `telemetry.example:443`,
+  and then refused. A lookup is not an effect; the connection that follows is.
 - **The baseline** is taken once the service is ready, before the VM is saved.
 - **Without isolation.** With `--no-isolation`, a specification with an effect expectation or an
   `endpoint` is refused with exit code 2: "`attachments.pbt` expects effects, which need a VM to observe;
@@ -258,8 +274,10 @@ forbids `/tmp` or `198.51.100.7`: nothing allows them.
 
 ### Out of scope
 
-- What the service sends on a connection, and what an endpoint answers (option 6); faults; UDP and name
-  resolution, which the guest does not provide.
+- What the service sends on a connection, and what an endpoint answers (option 6); faults; UDP other than
+  name resolution. A connection to port 443 is matched by its destination; matching what is sent on it
+  would also need the service to trust a certificate the framework issues.
+- An endpoint for a host on any port, or a name that only part of the service's lookups use.
 - Invariants over the environment, such as the number of files in a directory.
 - Allowances declared once for a service (logs, caches).
 - Contents that are not text, and a pattern for part of a text (a line in a log).
@@ -280,6 +298,9 @@ forbids `/tmp` or `198.51.100.7`: nothing allows them.
   service chose for files.
 - `invariant` keeps ADR 0019's meaning; invariants over the environment are left for when a service needs
   them.
+- A service is tested with the destinations it really uses, without being changed to accept them as
+  configuration. Its host names, built in or configured, all resolve inside the VM, so nothing it does
+  reaches the real network.
 - `endpoint` is the first part of ADR 0017's dependencies. What an endpoint answers, and what it was sent,
   extend this declaration rather than replace it.
 - ADR 0004's "side effect" violation kind is written `effect`, in reports and in `expected.json`.
@@ -291,8 +312,9 @@ Work, once accepted:
 1. Guest agent (`guest/agent`, `pbt-agent-proto`): report, for each changed file, enough to tell a second
    change to a file created earlier in the test case (size, modification time, inode), and the contents of
    created and changed files, up to a limit the report states.
-2. `pbt-vm` and `pbt-net`: a baseline once the service is ready; endpoints as accepting sinks at addresses
-   the framework chooses; per-request lists of file changes and connections from the runner.
+2. `pbt-vm` and `pbt-net`: a baseline once the service is ready; a DNS resolver on the VM's network that
+   gives each name an address of its own; endpoints as accepting sinks; per-request lists of file changes
+   and connections, by name where the service looked one up, from the runner.
 3. `pbt-dsl`: `endpoint` in the `service` block; effect `expect` lines; path patterns with `{…}`,
    `{any}` and `...`; `{any}` in text patterns; contents matching; the closed-world pairing and the `effect`
    violation. In the lexer, parser, checker, formatter and interpreter.

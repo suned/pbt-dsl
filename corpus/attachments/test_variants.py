@@ -7,9 +7,9 @@ first disagree at the step and with the outcome that expected.json records.
 An outcome includes the request's effects, which this check observes without a VM. The server runs in this
 process with its paths moved into a temporary directory that stands for `/`: the data directory is
 `<root>/data` and stray-log's file is `<root>/tmp/attachments.log`. Files are compared before and after each
-step. The webhook is a local listener, and so is phone-home's destination, which is reported under its real
-address. Notifications are sent before the response (SPEC.md), so every connection is recorded by the time
-the step's response arrives.
+step. The webhook is a local listener, and so is phone-home's destination, which is reported under the
+name the service looked up. Notifications are sent before the response (SPEC.md), so every connection is
+recorded by the time the step's response arrives.
 """
 
 import http.client

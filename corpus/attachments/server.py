@@ -11,7 +11,7 @@ import os
 import socket
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import unquote_to_bytes
+from urllib.parse import unquote_to_bytes, urlsplit
 
 VARIANTS = (
     "correct",
@@ -31,8 +31,9 @@ SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 VARIANT = "correct"
 DATA = "/data"
 LOG = "/tmp/attachments.log"  # stray-log
-TELEMETRY = ("198.51.100.7", 443)  # phone-home
-WEBHOOK: tuple[str, int] | None = None
+TELEMETRY = ("telemetry.example", 443)  # phone-home
+WEBHOOK: tuple[str, int] | None = None  # the webhook's host and port
+WEBHOOK_PATH = "/"
 
 phoned_home = False
 
@@ -83,7 +84,7 @@ def notify(event: str, key: str) -> None:
     host, port = WEBHOOK
     body = json.dumps({"event": event, "key": key}).encode()
     head = (
-        f"POST /events HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n"
+        f"POST {WEBHOOK_PATH} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n"
         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
     )
     try:
@@ -192,20 +193,26 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def address(text: str) -> tuple[str, int]:
-    host, _, port = text.rpartition(":")
-    return host, int(port)
+def webhook(url: str) -> tuple[str, int, str]:
+    """`http://<host>[:<port>]<path>` as its host, port and path."""
+    parts = urlsplit(url)
+    if parts.scheme != "http" or not parts.hostname:
+        raise argparse.ArgumentTypeError(f"not an http URL: {url}")
+    return parts.hostname, parts.port or 80, parts.path or "/"
 
 
 def main() -> None:
-    global VARIANT, DATA, WEBHOOK
+    global VARIANT, DATA, WEBHOOK, WEBHOOK_PATH
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0, help="0 picks a free port")
     parser.add_argument("--variant", choices=VARIANTS, default="correct")
     parser.add_argument("--data", default=DATA, help="the data directory, created if it does not exist")
-    parser.add_argument("--webhook", type=address, help="<ip>:<port> to notify of every change")
+    parser.add_argument("--webhook", type=webhook, help="http://<host>:<port>/<path> to notify of every change")
     args = parser.parse_args()
-    VARIANT, DATA, WEBHOOK = args.variant, args.data, args.webhook
+    VARIANT, DATA = args.variant, args.data
+    if args.webhook:
+        host, port, WEBHOOK_PATH = args.webhook
+        WEBHOOK = (host, port)
     os.makedirs(DATA, exist_ok=True)
 
     server = HTTPServer(("127.0.0.1", args.port), Handler)

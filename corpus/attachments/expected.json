@@ -113,7 +113,7 @@
       }
     },
     "phone-home": {
-      "description": "The first PUT also connects to 198.51.100.7:443, which is not the webhook, and ignores that the connection fails.",
+      "description": "The first PUT also connects to telemetry.example:443, which is not the webhook, and ignores that the connection fails.",
       "violation": "effect",
       "minimal_case": [
         { "op": "put", "key": "a", "value": "" }
@@ -134,7 +134,7 @@
           "files": [
             { "path": "/data/*", "change": "created", "contents": "" }
           ],
-          "connections": ["198.51.100.7:443", "webhook"]
+          "connections": ["telemetry.example:443", "webhook"]
         }
       }
     },
