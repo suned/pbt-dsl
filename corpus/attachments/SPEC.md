@@ -1,0 +1,87 @@
+# attachments
+
+Named blobs stored on disk, with a webhook told about every change. It exercises what the other entries do
+not: effects outside the responses. Every planted bug answers every request correctly. It shows only in
+the files the service writes or the connections it makes, so the framework can catch it only by observing
+those effects and checking them against the specification.
+
+## Interface
+
+A **key** is 1 to 64 printable ASCII characters (`0x20` to `0x7E`), including `.` and `/`. In a path it is
+URL-encoded, so a `/` in a key is sent as `%2F`. A **value** is any sequence of bytes, possibly empty.
+
+| Request | Response |
+|---|---|
+| `PUT /attachments/<key>` with the value as the body | `201` if the key was not stored, `200` if it was |
+| `GET /attachments/<key>` | `200` with the value as the body |
+| `DELETE /attachments/<key>` | `204` |
+
+Every response other than `GET`'s `200` has an empty body. Errors are checked in this order:
+
+1. `400`: the key is empty, longer than 64 characters, or has a character outside printable ASCII.
+2. `404`: for `GET` and `DELETE`, the key is not stored. Any other method or path is also `404`.
+
+## Files
+
+The service keeps each stored value in a file of its own, directly in its **data directory**, `/data`.
+The name of the file is the service's choice. The data directory exists before the service starts, and
+starts empty.
+
+- The service creates, changes and deletes files **only directly in the data directory**: nowhere else
+  in the filesystem, and not in a directory below it.
+- A `PUT` that stores a new key creates one file. A `PUT` that replaces a value with a different one
+  changes one file. A `PUT` with the value the key already has changes no files.
+- A `DELETE` deletes one file and creates none.
+- A `GET`, and any request that fails, changes no files.
+- After any sequence of requests, the data directory holds exactly one file for each stored key.
+
+A file written through a temporary file that is then renamed counts as one created or changed file, as
+long as the temporary file is gone when the response is sent.
+
+## Notifications
+
+The service is told a **webhook** address (`--webhook <ip>:<port>`). It sends a notification for every
+change, and makes no other outbound connection.
+
+- A notification is one TCP connection to the webhook, carrying one HTTP request:
+  `POST /events` with the JSON body `{"event": <event>, "key": <key>}`, where the event is `"created"`,
+  `"replaced"` or `"deleted"`. The service closes its side after the request, reads the reply until the
+  webhook closes, and ignores what it says.
+- A change is a `PUT` that stores a new key (`created`), a `PUT` that replaces a value with a different
+  one (`replaced`), or a successful `DELETE` (`deleted`). Each change sends exactly one notification. A
+  `PUT` with the value the key already has is not a change.
+- A notification is sent **before the response** to the request that caused it, so every notification
+  belongs to one request.
+- If the webhook cannot be reached or fails, the request still succeeds. Without `--webhook`, no
+  notifications are sent.
+
+## State
+
+The service starts with no stored keys. Its state is the files in its data directory; nothing is cached
+in memory. After any sequence of requests:
+
+- `GET` returns the value of the last successful `PUT` of its key, unless a `DELETE` of the key came after
+  it;
+- no request returns a `5xx` status.
+
+## Running
+
+```sh
+mkdir -p "$TMPDIR/attachments"
+devbox run -- python3 corpus/attachments/server.py --port 0 --variant correct \
+  --data "$TMPDIR/attachments"                    # from the repository root
+```
+
+The server prints `listening on <port>` as its first line. `--variant` selects a planted bug, and
+`--data` replaces `/data` for running on a host. The variants and their expected failures are listed in
+[`expected.json`](expected.json).
+
+In `expected.json`, each step's outcome is its response and its effects:
+
+- `status` and `body`: the response, with the body as text.
+- `files`: the files the request created, changed or deleted, each a `path` and a `change` (`created`,
+  `modified` or `deleted`), sorted. A path in the data directory is written with `*` for the name the
+  service chose: `/data/*` is a file directly in the data directory, `/data/a/*` a file in a directory
+  `a` below it.
+- `connections`: the outbound connections the request made, in order. `"webhook"` is the webhook address;
+  any other connection is written as `<ip>:<port>`.

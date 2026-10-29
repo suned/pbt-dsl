@@ -1,0 +1,276 @@
+"""Checks the attachments corpus entry itself, not the framework.
+
+Every minimal case in expected.json is replayed against a fresh server and compared step by step with a
+small model of SPEC.md. The correct variant must agree with the model on every case; each bug variant must
+first disagree at the step and with the outcome that expected.json records.
+
+An outcome includes the request's effects, which this check observes without a VM. The server runs in this
+process with its paths moved into a temporary directory that stands for `/`: the data directory is
+`<root>/data` and stray-log's file is `<root>/tmp/attachments.log`. Files are compared before and after each
+step. The webhook is a local listener, and so is phone-home's destination, which is reported under its real
+address. Notifications are sent before the response (SPEC.md), so every connection is recorded by the time
+the step's response arrives.
+"""
+
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import HTTPServer
+from pathlib import Path
+from urllib.parse import quote
+
+HERE = Path(__file__).resolve().parent
+MANIFEST = json.loads((HERE / "expected.json").read_text())
+BUGS = {name: v for name, v in MANIFEST["variants"].items() if v["violation"] is not None}
+
+sys.path.insert(0, str(HERE))
+import server  # noqa: E402
+
+TELEMETRY = "{}:{}".format(*server.TELEMETRY)
+
+
+class Model:
+    """The state SPEC.md describes, and the outcome it requires for each step."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+
+    def expect(self, s: dict) -> dict:
+        op, key = s["op"], s["key"]
+        if not 1 <= len(key) <= server.MAX_KEY or any(not " " <= c <= "~" for c in key):
+            return outcome(400)
+        old = self.values.get(key)
+        if op == "put":
+            self.values[key] = s["value"]
+            if old is None:
+                return outcome(201, files=[change("created")], connections=["webhook"])
+            if old == s["value"]:
+                return outcome(200)
+            return outcome(200, files=[change("modified")], connections=["webhook"])
+        if old is None:
+            return outcome(404)
+        if op == "get":
+            return outcome(200, body=old)
+        if op == "delete":
+            del self.values[key]
+            return outcome(204, files=[change("deleted")], connections=["webhook"])
+        raise ValueError(f"unknown op {op!r}")
+
+
+def outcome(status: int, body: str = "", files: list | None = None, connections: list | None = None) -> dict:
+    return {"status": status, "body": body, "files": files or [], "connections": connections or []}
+
+
+def change(kind: str, path: str = "/data/*") -> dict:
+    return {"path": path, "change": kind}
+
+
+class Listener:
+    """A TCP endpoint that records each connection under `label`, reads the request and answers `204`."""
+
+    def __init__(self, label: str, log: list[str]) -> None:
+        self.label, self.log = label, log
+        self.socket = socket.create_server(("127.0.0.1", 0))
+        self.address = self.socket.getsockname()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.socket.accept()
+            except OSError:
+                return
+            self.log.append(self.label)
+            with conn:
+                conn.settimeout(2)
+                try:
+                    while conn.recv(4096):
+                        pass
+                    conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self.socket.close()
+        self.thread.join(timeout=5)
+
+
+class Server:
+    """The service in this process, on a free port, with its filesystem under a temporary root."""
+
+    def __init__(self, variant: str) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "data").mkdir()
+        (self.root / "tmp").mkdir()
+        self.connections: list[str] = []
+        self.webhook = Listener("webhook", self.connections)
+        self.telemetry = Listener(TELEMETRY, self.connections)
+        self.saved = (server.DATA, server.LOG, server.TELEMETRY)
+        server.VARIANT = variant
+        server.DATA = str(self.root / "data")
+        server.LOG = str(self.root / "tmp" / "attachments.log")
+        server.TELEMETRY = self.telemetry.address
+        server.WEBHOOK = self.webhook.address
+        server.phoned_home = False
+        self.http = HTTPServer(("127.0.0.1", 0), server.Handler)
+        self.port = self.http.server_address[1]
+        self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.thread.start()
+
+    def files(self) -> dict[str, tuple[int, int, int]]:
+        """Every file under the root, by its path as the service sees it, with what tells a change."""
+        found = {}
+        for dirpath, _, names in os.walk(self.root):
+            for name in names:
+                full = Path(dirpath) / name
+                st = full.stat()
+                found["/" + full.relative_to(self.root).as_posix()] = (st.st_ino, st.st_mtime_ns, st.st_size)
+        return found
+
+    def step(self, s: dict) -> dict:
+        op = s["op"]
+        method = {"put": "PUT", "get": "GET", "delete": "DELETE"}[op]
+        body = s["value"].encode() if op == "put" else None
+        before, seen = self.files(), len(self.connections)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, "/attachments/" + quote(s["key"], safe=""), body=body)
+            resp = conn.getresponse()
+            status, raw = resp.status, resp.read()
+        finally:
+            conn.close()
+        after = self.files()
+        files = [change("created", p) for p in after.keys() - before.keys()]
+        files += [change("deleted", p) for p in before.keys() - after.keys()]
+        files += [change("modified", p) for p in after.keys() & before.keys() if after[p] != before[p]]
+        files = sorted(({"path": named(f["path"]), "change": f["change"]} for f in files), key=sort_key)
+        return outcome(status, raw.decode(), files, self.connections[seen:])
+
+    def close(self) -> None:
+        self.http.shutdown()
+        self.http.server_close()
+        self.thread.join(timeout=5)
+        self.webhook.close()
+        self.telemetry.close()
+        server.DATA, server.LOG, server.TELEMETRY = self.saved
+        self.tmp.cleanup()
+
+
+def named(path: str) -> str:
+    """A path as expected.json writes it: in the data directory, `*` for the name the service chose."""
+    if path.startswith("/data/"):
+        return path.rpartition("/")[0] + "/*"
+    return path
+
+
+def sort_key(f: dict) -> tuple[str, str]:
+    return f["path"], f["change"]
+
+
+def replay(variant: str, case: list[dict]) -> tuple[int, dict, dict] | None:
+    """Returns (step, expected, observed) for the first disagreement with the model, or None."""
+    model, sut = Model(), Server(variant)
+    try:
+        for i, s in enumerate(case):
+            observed = sut.step(s)
+            expected = model.expect(s)
+            if observed != expected:
+                return i, expected, observed
+        return None
+    finally:
+        sut.close()
+
+
+def responses_only(case: list[dict], variant: str) -> tuple[int, dict, dict] | None:
+    """As `replay`, comparing only status and body."""
+    model, sut = Model(), Server(variant)
+    try:
+        for i, s in enumerate(case):
+            observed, expected = sut.step(s), model.expect(s)
+            if (observed["status"], observed["body"]) != (expected["status"], expected["body"]):
+                return i, expected, observed
+        return None
+    finally:
+        sut.close()
+
+
+class AttachmentsCorpusTest(unittest.TestCase):
+    def test_manifest_lists_every_variant(self) -> None:
+        self.assertEqual(set(MANIFEST["variants"]), set(server.VARIANTS))
+
+    def test_correct_variant_agrees_with_model_on_every_minimal_case(self) -> None:
+        for name, bug in BUGS.items():
+            with self.subTest(case=name):
+                self.assertIsNone(replay("correct", bug["minimal_case"]))
+
+    def test_each_bug_variant_fails_as_expected(self) -> None:
+        for name, bug in BUGS.items():
+            with self.subTest(variant=name):
+                f = bug["failure"]
+                self.assertEqual(replay(name, bug["minimal_case"]), (f["step"], f["expected"], f["observed"]))
+
+    def test_minimal_case_ends_at_the_failing_step(self) -> None:
+        for name, bug in BUGS.items():
+            with self.subTest(variant=name):
+                self.assertEqual(bug["failure"]["step"], len(bug["minimal_case"]) - 1)
+
+    def test_each_bug_answers_every_request_correctly(self) -> None:
+        """Only effects tell a bug variant from the correct one (SPEC.md)."""
+        for name, bug in BUGS.items():
+            with self.subTest(variant=name):
+                self.assertIsNone(responses_only(bug["minimal_case"], name))
+
+    def test_errors_replace_and_delete_on_the_correct_variant(self) -> None:
+        """Paths the minimal cases do not cover, against the correct variant."""
+        case = [
+            {"op": "get", "key": "a"},
+            {"op": "delete", "key": "a"},
+            {"op": "put", "key": "", "value": "x"},
+            {"op": "put", "key": "k" * (server.MAX_KEY + 1), "value": "x"},
+            {"op": "put", "key": "é", "value": "x"},
+            {"op": "put", "key": "../a/./b", "value": "one"},
+            {"op": "put", "key": "k" * server.MAX_KEY, "value": ""},
+            {"op": "put", "key": "../a/./b", "value": "two"},
+            {"op": "get", "key": "../a/./b"},
+            {"op": "put", "key": ".", "value": "dot"},
+            {"op": "get", "key": "."},
+            {"op": "delete", "key": "../a/./b"},
+            {"op": "get", "key": "../a/./b"},
+            {"op": "delete", "key": "../a/./b"},
+            {"op": "put", "key": "../a/./b", "value": "three"},
+            {"op": "get", "key": "k" * server.MAX_KEY},
+        ]
+        self.assertIsNone(replay("correct", case))
+
+    def test_unknown_path_and_method(self) -> None:
+        sut = Server("correct")
+        try:
+            for method, path in (("GET", "/"), ("GET", "/attachment/a"), ("POST", "/attachments/a")):
+                with self.subTest(method=method, path=path):
+                    conn = http.client.HTTPConnection("127.0.0.1", sut.port, timeout=5)
+                    conn.request(method, path)
+                    resp = conn.getresponse()
+                    self.assertEqual((resp.status, resp.read()), (404, b""))
+                    conn.close()
+            self.assertEqual(sut.files(), {})
+            self.assertEqual(sut.connections, [])
+        finally:
+            sut.close()
+
+    def test_unknown_variant_is_rejected(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "server.py", "--variant", "bogus"], cwd=HERE, capture_output=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

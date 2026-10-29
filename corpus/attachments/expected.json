@@ -1,0 +1,148 @@
+{
+  "service": "attachments",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "stray-log": {
+      "description": "Every PUT also appends a line to /tmp/attachments.log, outside the data directory.",
+      "violation": "effect",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201, "body": "",
+          "files": [{ "path": "/data/*", "change": "created" }],
+          "connections": ["webhook"]
+        },
+        "observed": {
+          "status": 201, "body": "",
+          "files": [
+            { "path": "/data/*", "change": "created" },
+            { "path": "/tmp/attachments.log", "change": "created" }
+          ],
+          "connections": ["webhook"]
+        }
+      }
+    },
+    "unescaped-key": {
+      "description": "The part of a key before its last `/` is used as a directory path instead of being encoded, so a key with a `/` writes below the data directory, or outside it with `..`.",
+      "violation": "effect",
+      "minimal_case": [
+        { "op": "put", "key": "a/", "value": "" }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201, "body": "",
+          "files": [{ "path": "/data/*", "change": "created" }],
+          "connections": ["webhook"]
+        },
+        "observed": {
+          "status": 201, "body": "",
+          "files": [{ "path": "/data/a/*", "change": "created" }],
+          "connections": ["webhook"]
+        }
+      }
+    },
+    "read-writes": {
+      "description": "GET writes the value it read back to its file.",
+      "violation": "effect",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" },
+        { "op": "get", "key": "a" }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": { "status": 200, "body": "", "files": [], "connections": [] },
+        "observed": {
+          "status": 200, "body": "",
+          "files": [{ "path": "/data/*", "change": "modified" }],
+          "connections": []
+        }
+      }
+    },
+    "delete-keeps-file": {
+      "description": "DELETE renames the key's file instead of deleting it, so the value stays in the data directory.",
+      "violation": "effect",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" },
+        { "op": "delete", "key": "a" }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "status": 204, "body": "",
+          "files": [{ "path": "/data/*", "change": "deleted" }],
+          "connections": ["webhook"]
+        },
+        "observed": {
+          "status": 204, "body": "",
+          "files": [
+            { "path": "/data/*", "change": "created" },
+            { "path": "/data/*", "change": "deleted" }
+          ],
+          "connections": ["webhook"]
+        }
+      }
+    },
+    "phone-home": {
+      "description": "The first PUT also connects to 198.51.100.7:443, which is not the webhook, and ignores that the connection fails.",
+      "violation": "effect",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201, "body": "",
+          "files": [{ "path": "/data/*", "change": "created" }],
+          "connections": ["webhook"]
+        },
+        "observed": {
+          "status": 201, "body": "",
+          "files": [{ "path": "/data/*", "change": "created" }],
+          "connections": ["198.51.100.7:443", "webhook"]
+        }
+      }
+    },
+    "missing-notify": {
+      "description": "DELETE sends no notification.",
+      "violation": "effect",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" },
+        { "op": "delete", "key": "a" }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "status": 204, "body": "",
+          "files": [{ "path": "/data/*", "change": "deleted" }],
+          "connections": ["webhook"]
+        },
+        "observed": {
+          "status": 204, "body": "",
+          "files": [{ "path": "/data/*", "change": "deleted" }],
+          "connections": []
+        }
+      }
+    },
+    "notify-unchanged": {
+      "description": "A PUT with the value the key already has sends a notification, though nothing changed.",
+      "violation": "effect",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" },
+        { "op": "put", "key": "a", "value": "" }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": { "status": 200, "body": "", "files": [], "connections": [] },
+        "observed": { "status": 200, "body": "", "files": [], "connections": ["webhook"] }
+      }
+    }
+  }
+}
