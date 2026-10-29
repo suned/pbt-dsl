@@ -77,6 +77,15 @@ starting points, not recommendations.
   the same test case, and the outbound connection log wired into the runner.
   [ADR 0021](adr/0021-effects-in-the-dsl.md) proposes `expect` lines for effects, per rule, as a closed
   world, with patterns over paths and contents.
+- **Matching text with regular expressions.** Whether `matching /<regex>/`, which draws text in a `random`
+  definition, also checks text the service produced. The direction discussed for
+  [ADR 0021](adr/0021-effects-in-the-dsl.md): `<text> matching /<regex>/` as a condition, so a value inside
+  a JSON body is bound with `any` and tested in `where`, as every condition is (ADR 0015); the same for a
+  name bound in a file path; and `text matching /<regex>/` in place of a whole body or a file's contents, as
+  in a `random` definition. A match covers the whole text, captures do not bind, and drawing and matching
+  share one dialect, which matching needs extended with negated classes. It is what makes part of a text
+  (a line in a log) and values with a known shape (tokens, ids) checkable. A corpus bug that only it
+  catches is needed, such as a log line written without its newline.
 - **Naming values.** Whether a specification can give a value a name once and use it in several places,
   like a local variable or a constant: a destination several actions expect a connection to
   ([ADR 0021](adr/0021-effects-in-the-dsl.md) writes it in each), a path prefix, a limit. Undecided:

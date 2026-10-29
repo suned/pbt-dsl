@@ -316,7 +316,8 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
 - Naming a value once, such as a destination several actions expect (option 5b).
 - Invariants over the environment, such as the number of files in a directory.
 - Allowances declared once for a service (logs, caches).
-- Contents that are not text, and a pattern for part of a text (a line in a log).
+- Contents that are not text. Matching part of a text (a line in a log) or a value's shape (a file name,
+  a token) with a regular expression, which is an open question of its own.
 - Effects of work the service does after it answers, without a request.
 
 ## Consequences
