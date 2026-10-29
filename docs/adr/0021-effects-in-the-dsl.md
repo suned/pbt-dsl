@@ -57,13 +57,13 @@ the guest has no name resolution: a service that looks up a host name finds noth
      did, depending on which rule matched: an unchanged `PUT` notifies nobody, a changed one notifies once.
      An invariant would have to name the action and its rule, which the action already knows.
    - (b) **New kinds of line in an action**, next to `expect`: `creates a file in "/data"`,
-     `connects to webhook`. Reads as prose, but adds a construct per kind of effect, each with its own
+     `connects to "hooks.test:80"`. Reads as prose, but adds a construct per kind of effect, each with its own
      verb, for what is in every case an expectation.
    - (c) **More `expect` lines.** A rule's `expect` lines state the outcome of the request: one for the
      response, as now, and one for each effect: `expect file created at "/data/{any name}"`,
-     `expect connection to webhook`. Effects reuse the form of a response expectation, a subject followed
-     by fields after commas, and the patterns, bindings and `where` of a response. A reader learns one
-     construct, and the rule's `expect` lines become the whole outcome. Each effect stays a line of its
+     `expect connection to "hooks.test:80"`. Effects reuse the form of a response expectation, a subject
+     followed by fields after commas, and the patterns, bindings and `where` of a response. A reader learns
+     one construct, and the rule's `expect` lines become the whole outcome. Each effect stays a line of its
      own, not a field of the response, which is what ADR 0012 cared about.
 2. **What an action that states no effect is allowed to do.**
    - (a) **Open world**: only the effects stated are checked. `stray-log`, `phone-home` and `read-writes`
@@ -100,30 +100,32 @@ the guest has no name resolution: a service that looks up a host name finds noth
 5. **How the service's outbound connections are named.** A service learns where to connect in many ways:
    a host name built into its code (`api.stripe.com`), a configuration file in its image, an environment
    variable it reads, or an argument. The framework must not depend on which, or a service would have to
-   change to be tested (ADR 0003).
-   - (a) An endpoint whose address the framework chooses, passed to the service through `command` or `env`
-     as `"{webhook}"`, as ports are (ADR 0013). Works only for a service that takes its destinations as
+   change to be tested (ADR 0003). In every option below, the framework intercepts connections however the
+   service learned the destination: it owns the VM's network, so it can capture a connection to any
+   address, and for names it answers the service's lookups itself, with addresses it controls, and
+   remembers which name each address stands for.
+   - (a) An address the framework chooses, passed to the service through `command` or `env` as
+     `"{webhook}"`, as ports are (ADR 0013). Works only for a service that takes its destinations as
      configuration, and only for configuration the `service` block can reach.
-   - (b) **An endpoint declared by the destination the service uses**: `endpoint webhook =
-     "hooks.test:80"`, a host name or an address, with a port. The framework intercepts connections to it
-     however the service learned it. It owns the VM's network, so it can capture a connection to any
-     address; for names, it answers the service's lookups itself, with addresses it controls, and remembers
-     which name each address stands for. A service configured by argument is given the same destination as
-     a literal in its `command`. Interpolating the endpoint into `command`, as in (a), is not kept: every
-     case it serves, (b) serves too, and a second way to name a destination is one more thing to read.
-   - (c) Literal addresses in each `expect` line, without a declaration. The reviewer reads numbers and
-     names repeated across actions instead of one name for one dependency.
+   - (b) A named endpoint in the `service` block, declared by the destination the service uses
+     (`endpoint webhook = "hooks.test:80"`), and expected by its name. One name for one dependency, but the
+     name is not part of how the service is set up: it is a value the specification names for its own
+     reading, and belongs with naming values in general, which is a question of its own.
+   - (c) **The destination written in each `expect` line**: `expect connection to "hooks.test:80"`, a host
+     name or an address, with a port. Nothing is declared. A destination used by several actions is
+     repeated, until the language can name a value once.
    - (d) The full design of ADR 0017's dependencies. That record is still `Proposed`, and leaves its syntax
      to a later record.
-6. **What an endpoint answers, and what the service sent it.** For now an endpoint accepts every
-   connection, reads until the service closes its side, and closes without answering. What the service sent
-   on a connection is not matched yet: a useful match needs the endpoint to speak the protocol (parse an
-   HTTP request, send a response), which is ADR 0017's imitation and the work on faults. The form is left
-   open for it: a field of `expect connection`, as `contents` is of a file.
+6. **What the framework answers on a connection, and what the service sent.** For now the framework
+   accepts every connection to a destination the specification expects anywhere, reads until the service
+   closes its side, and closes without answering. What the service sent on a connection is not matched
+   yet: a useful match needs the framework to speak the protocol (parse an HTTP request, send a response),
+   which is ADR 0017's imitation and the work on faults. The form is left open for it: a field of
+   `expect connection`, as `contents` is of a file.
 7. **Without isolation** (`pbt run --no-isolation`, ADR 0014), nothing can observe effects.
-   - (a) **A specification that expects any effect, or declares an endpoint, is refused**, with exit
-     code 2, as ADR 0020 refuses one that uses `now`. One that expects none runs as before, and the report
-     says that effects were not checked, as ADR 0013 already requires.
+   - (a) **A specification that expects any effect is refused**, with exit code 2, as ADR 0020 refuses
+     one that uses `now`. One that expects none runs as before, and the report says that effects were not
+     checked, as ADR 0013 already requires.
    - (b) Run it and skip the effect lines. `attachments` would pass every bug, and a run that says "no
      violation" when it means "could not look" is worse than one that refuses.
 8. **When effects are observed.** After the response, the framework compares the agent's list of file
@@ -134,7 +136,7 @@ the guest has no name resolution: a service that looks up a host name finds noth
 
 ## Decision
 
-1c, 2b, 3d, 4b, 5b, 6, 7a, 8, if accepted.
+1c, 2b, 3d, 4b, 5c, 6, 7a, 8, if accepted.
 
 ### `attachments` in the proposed syntax
 
@@ -146,7 +148,6 @@ service attachments {
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}", "--webhook", "http://hooks.test/events"]
   port api = 8080
-  endpoint webhook = "hooks.test:80"
   ready_timeout = 10s
 }
 
@@ -166,14 +167,14 @@ action put(key from keys, value from values) {
   when key not in store   -> {
     expect status 201, body ""
     expect file created at "/data/{any name}", contents value
-    expect connection to webhook
+    expect connection to "hooks.test:80"
     afterwards files[key] becomes name
   }
   when store[key] = value -> expect status 200, body ""
   otherwise               -> {
     expect status 200, body ""
     expect file changed at "/data/{files[key]}", contents value
-    expect connection to webhook
+    expect connection to "hooks.test:80"
   }
   afterwards store[key] becomes value
 }
@@ -195,7 +196,7 @@ action delete(key from keys) {
   when key in store -> {
     expect status 204, body ""
     expect file deleted at "/data/{files[key]}"
-    expect connection to webhook
+    expect connection to "hooks.test:80"
   }
   otherwise         -> expect status 404, body ""
   afterwards key not in store
@@ -212,8 +213,8 @@ How each bug is caught, at the last step of its minimal case:
 | `read-writes` | `/data/a.blob` changed | |
 | `delete-keeps-file` | `/data/a.blob.deleted` created | |
 | `phone-home` | connection to `telemetry.example:443` | |
-| `missing-notify` | | `connection to webhook` |
-| `notify-unchanged` | connection to `webhook` | |
+| `missing-notify` | | `connection to "hooks.test:80"` |
+| `notify-unchanged` | connection to `hooks.test:80` | |
 | `newline-on-disk` | `/data/a.blob` created, contents `"\n"` | the same file, contents `""` |
 
 `get`, `put_long` and the `404` rules expect no effects, so the closed world says they have none. No line
@@ -229,7 +230,7 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
   | `expect file created at <path>[, contents <value>]` | file that did not exist before the request and does after |
   | `expect file changed at <path>[, contents <value>]` | file that existed before and after, whose contents or metadata changed |
   | `expect file deleted at <path>` | file that existed before the request and does not after |
-  | `expect connection to <endpoint>` | TCP connection to a declared endpoint |
+  | `expect connection to "<host>:<port>"` | TCP connection to that host name or IPv4 address and port |
 
   Each line matches exactly one effect, so two connections are two lines. An effect line outside the rules
   applies whatever rule matched, as `afterwards` does. Directories are not effects: creating `/data/a/`
@@ -255,29 +256,29 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
   renamed over another, while the request was handled is not seen. A file created and then changed in the
   same request is created. A file changed by an earlier request is changed again when its contents or
   metadata change.
-- **Endpoints.** `endpoint <name> = "<host>:<port>"` in the `service` block declares a destination the
-  service connects to, by the host name or IPv4 address and the port it uses. The framework intercepts
-  every TCP connection to it, accepts it, reads until the service closes its side, and closes. The name is
-  only what the specification calls it; it does not appear in `command` or `env`. Endpoint and port names
-  share one namespace.
+- **Connections.** The destination in `expect connection to` is a string literal: the host name or IPv4
+  address the service connects to, and the port. The framework accepts every TCP connection to a
+  destination that some `expect connection` line in the specification names, reads until the service
+  closes its side, and closes. A connection to any other destination is refused, and is still an effect.
 - **Name resolution.** The framework answers every DNS lookup the service makes, for any name, with an
   address on the VM's network that stands for that name. A connection to it is reported by the name the
-  service looked up and the port: to a declared endpoint, or, for any other name, as `telemetry.example:443`,
-  and then refused. A lookup is not an effect; the connection that follows is.
+  service looked up and the port, such as `telemetry.example:443`. A lookup is not an effect; the
+  connection that follows is.
 - **The baseline** is taken once the service is ready, before the VM is saved.
-- **Without isolation.** With `--no-isolation`, a specification with an effect expectation or an
-  `endpoint` is refused with exit code 2: "`attachments.pbt` expects effects, which need a VM to observe;
-  run it without `--no-isolation`". One without them runs, and the report says that effects were not
-  checked. `pbt check` and `pbt fmt` work as before.
+- **Without isolation.** With `--no-isolation`, a specification with an effect expectation is refused with
+  exit code 2: "`attachments.pbt` expects effects, which need a VM to observe; run it without
+  `--no-isolation`". One without them runs, and the report says that effects were not checked. `pbt check`
+  and `pbt fmt` work as before.
 - **ADR 0012's sentence** that interactions which are not a reply "are not fitted into `expect`" is replaced:
   they are expected with `expect` lines of their own, not as fields of the response.
 
 ### Out of scope
 
-- What the service sends on a connection, and what an endpoint answers (option 6); faults; UDP other than
+- What the service sends on a connection, and what the framework answers (option 6); faults; UDP other than
   name resolution. A connection to port 443 is matched by its destination; matching what is sent on it
   would also need the service to trust a certificate the framework issues.
-- An endpoint for a host on any port, or a name that only part of the service's lookups use.
+- A destination with any port, or a pattern over destinations.
+- Naming a value once, such as a destination several actions expect (option 5b).
 - Invariants over the environment, such as the number of files in a directory.
 - Allowances declared once for a service (logs, caches).
 - Contents that are not text, and a pattern for part of a text (a line in a log).
@@ -301,8 +302,10 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
 - A service is tested with the destinations it really uses, without being changed to accept them as
   configuration. Its host names, built in or configured, all resolve inside the VM, so nothing it does
   reaches the real network.
-- `endpoint` is the first part of ADR 0017's dependencies. What an endpoint answers, and what it was sent,
-  extend this declaration rather than replace it.
+- `expect connection` is where ADR 0017's dependencies attach: what a dependency answers, and what it was
+  sent, extend this line rather than replace it.
+- A destination several actions expect is written in each of them, until the language can name a value
+  once.
 - ADR 0004's "side effect" violation kind is written `effect`, in reports and in `expected.json`.
 - If accepted, ADR 0012's status line records that ADR 0021 replaces its sentence on interactions that are
   not a reply.
@@ -313,17 +316,17 @@ Work, once accepted:
    change to a file created earlier in the test case (size, modification time, inode), and the contents of
    created and changed files, up to a limit the report states.
 2. `pbt-vm` and `pbt-net`: a baseline once the service is ready; a DNS resolver on the VM's network that
-   gives each name an address of its own; endpoints as accepting sinks; per-request lists of file changes
-   and connections, by name where the service looked one up, from the runner.
-3. `pbt-dsl`: `endpoint` in the `service` block; effect `expect` lines; path patterns with `{…}`,
-   `{any}` and `...`; `{any}` in text patterns; contents matching; the closed-world pairing and the `effect`
-   violation. In the lexer, parser, checker, formatter and interpreter.
+   gives each name an address of its own; accepting sinks for expected destinations; per-request lists of
+   file changes and connections, by name where the service looked one up, from the runner.
+3. `pbt-dsl`: effect `expect` lines; path patterns with `{…}`, `{any}` and `...`; `{any}` in text
+   patterns; contents matching; the closed-world pairing and the `effect` violation. In the lexer, parser,
+   checker, formatter and interpreter.
 4. `crates/pbt`: refuse effects with `--no-isolation`; report unaccounted effects, unmatched lines and
    contents differences.
 5. `corpus/attachments/attachments.pbt`, `crates/pbt-corpus/tests/attachments_vm.rs`, and the acceptance
    comparison of a failure's effects with `expected.json`.
 6. `docs/language.md`.
 
-New open questions if accepted: what is sent on a connection and what an endpoint answers; invariants over
-the environment; allowances; contents that are not text, and partial matches of text. The open question on
-effect expectations is settled and removed.
+New open questions if accepted: what is sent on a connection and what the framework answers; naming a
+value once; invariants over the environment; allowances; contents that are not text, and partial matches of
+text. The open question on effect expectations is settled and removed.

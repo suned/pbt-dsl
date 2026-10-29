@@ -77,6 +77,11 @@ starting points, not recommendations.
   the same test case, and the outbound connection log wired into the runner.
   [ADR 0021](adr/0021-effects-in-the-dsl.md) proposes `expect` lines for effects, per rule, as a closed
   world, with patterns over paths and contents.
+- **Naming values.** Whether a specification can give a value a name once and use it in several places,
+  like a local variable or a constant: a destination several actions expect a connection to
+  ([ADR 0021](adr/0021-effects-in-the-dsl.md) writes it in each), a path prefix, a limit. Undecided:
+  where such a name is declared and what it may stand for (a literal only, or an expression over the
+  model), and how it differs from a `state` that never changes.
 
 ## Protocol adapters
 
