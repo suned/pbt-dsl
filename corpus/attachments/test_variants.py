@@ -49,10 +49,10 @@ class Model:
         if op == "put":
             self.values[key] = s["value"]
             if old is None:
-                return outcome(201, files=[change("created")], connections=["webhook"])
+                return outcome(201, files=[change("created", s["value"])], connections=["webhook"])
             if old == s["value"]:
                 return outcome(200)
-            return outcome(200, files=[change("modified")], connections=["webhook"])
+            return outcome(200, files=[change("modified", s["value"])], connections=["webhook"])
         if old is None:
             return outcome(404)
         if op == "get":
@@ -67,8 +67,12 @@ def outcome(status: int, body: str = "", files: list | None = None, connections:
     return {"status": status, "body": body, "files": files or [], "connections": connections or []}
 
 
-def change(kind: str, path: str = "/data/*") -> dict:
-    return {"path": path, "change": kind}
+def change(kind: str, contents: str | None = None, path: str = "/data/*") -> dict:
+    """A file effect; `contents` is the file's text afterwards, left out for a deleted file."""
+    effect = {"path": path, "change": kind}
+    if contents is not None:
+        effect["contents"] = contents
+    return effect
 
 
 class Listener:
@@ -125,14 +129,15 @@ class Server:
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
 
-    def files(self) -> dict[str, tuple[int, int, int]]:
+    def files(self) -> dict[str, tuple[int, int, int, str]]:
         """Every file under the root, by its path as the service sees it, with what tells a change."""
         found = {}
         for dirpath, _, names in os.walk(self.root):
             for name in names:
                 full = Path(dirpath) / name
                 st = full.stat()
-                found["/" + full.relative_to(self.root).as_posix()] = (st.st_ino, st.st_mtime_ns, st.st_size)
+                path = "/" + full.relative_to(self.root).as_posix()
+                found[path] = (st.st_ino, st.st_mtime_ns, st.st_size, full.read_bytes().decode())
         return found
 
     def step(self, s: dict) -> dict:
@@ -148,10 +153,12 @@ class Server:
         finally:
             conn.close()
         after = self.files()
-        files = [change("created", p) for p in after.keys() - before.keys()]
-        files += [change("deleted", p) for p in before.keys() - after.keys()]
-        files += [change("modified", p) for p in after.keys() & before.keys() if after[p] != before[p]]
-        files = sorted(({"path": named(f["path"]), "change": f["change"]} for f in files), key=sort_key)
+        files = [change("created", after[p][3], p) for p in after.keys() - before.keys()]
+        files += [change("deleted", None, p) for p in before.keys() - after.keys()]
+        files += [
+            change("modified", after[p][3], p) for p in after.keys() & before.keys() if after[p] != before[p]
+        ]
+        files = sorted(({**f, "path": named(f["path"])} for f in files), key=sort_key)
         return outcome(status, raw.decode(), files, self.connections[seen:])
 
     def close(self) -> None:

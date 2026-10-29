@@ -15,15 +15,19 @@
       "failure": {
         "step": 0,
         "expected": {
-          "status": 201, "body": "",
-          "files": [{ "path": "/data/*", "change": "created" }],
+          "status": 201,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "created", "contents": "" }
+          ],
           "connections": ["webhook"]
         },
         "observed": {
-          "status": 201, "body": "",
+          "status": 201,
+          "body": "",
           "files": [
-            { "path": "/data/*", "change": "created" },
-            { "path": "/tmp/attachments.log", "change": "created" }
+            { "path": "/data/*", "change": "created", "contents": "" },
+            { "path": "/tmp/attachments.log", "change": "created", "contents": "put 'a' (0 bytes)\n" }
           ],
           "connections": ["webhook"]
         }
@@ -38,13 +42,19 @@
       "failure": {
         "step": 0,
         "expected": {
-          "status": 201, "body": "",
-          "files": [{ "path": "/data/*", "change": "created" }],
+          "status": 201,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "created", "contents": "" }
+          ],
           "connections": ["webhook"]
         },
         "observed": {
-          "status": 201, "body": "",
-          "files": [{ "path": "/data/a/*", "change": "created" }],
+          "status": 201,
+          "body": "",
+          "files": [
+            { "path": "/data/a/*", "change": "created", "contents": "" }
+          ],
           "connections": ["webhook"]
         }
       }
@@ -58,10 +68,18 @@
       ],
       "failure": {
         "step": 1,
-        "expected": { "status": 200, "body": "", "files": [], "connections": [] },
+        "expected": {
+          "status": 200,
+          "body": "",
+          "files": [],
+          "connections": []
+        },
         "observed": {
-          "status": 200, "body": "",
-          "files": [{ "path": "/data/*", "change": "modified" }],
+          "status": 200,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "modified", "contents": "" }
+          ],
           "connections": []
         }
       }
@@ -76,14 +94,18 @@
       "failure": {
         "step": 1,
         "expected": {
-          "status": 204, "body": "",
-          "files": [{ "path": "/data/*", "change": "deleted" }],
+          "status": 204,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "deleted" }
+          ],
           "connections": ["webhook"]
         },
         "observed": {
-          "status": 204, "body": "",
+          "status": 204,
+          "body": "",
           "files": [
-            { "path": "/data/*", "change": "created" },
+            { "path": "/data/*", "change": "created", "contents": "" },
             { "path": "/data/*", "change": "deleted" }
           ],
           "connections": ["webhook"]
@@ -99,13 +121,19 @@
       "failure": {
         "step": 0,
         "expected": {
-          "status": 201, "body": "",
-          "files": [{ "path": "/data/*", "change": "created" }],
+          "status": 201,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "created", "contents": "" }
+          ],
           "connections": ["webhook"]
         },
         "observed": {
-          "status": 201, "body": "",
-          "files": [{ "path": "/data/*", "change": "created" }],
+          "status": 201,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "created", "contents": "" }
+          ],
           "connections": ["198.51.100.7:443", "webhook"]
         }
       }
@@ -120,13 +148,19 @@
       "failure": {
         "step": 1,
         "expected": {
-          "status": 204, "body": "",
-          "files": [{ "path": "/data/*", "change": "deleted" }],
+          "status": 204,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "deleted" }
+          ],
           "connections": ["webhook"]
         },
         "observed": {
-          "status": 204, "body": "",
-          "files": [{ "path": "/data/*", "change": "deleted" }],
+          "status": 204,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "deleted" }
+          ],
           "connections": []
         }
       }
@@ -140,8 +174,44 @@
       ],
       "failure": {
         "step": 1,
-        "expected": { "status": 200, "body": "", "files": [], "connections": [] },
-        "observed": { "status": 200, "body": "", "files": [], "connections": ["webhook"] }
+        "expected": {
+          "status": 200,
+          "body": "",
+          "files": [],
+          "connections": []
+        },
+        "observed": {
+          "status": 200,
+          "body": "",
+          "files": [],
+          "connections": ["webhook"]
+        }
+      }
+    },
+    "newline-on-disk": {
+      "description": "Every file holds its value with a newline added, which reading removes again, so the files no longer hold exactly the values.",
+      "violation": "effect",
+      "minimal_case": [
+        { "op": "put", "key": "a", "value": "" }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "created", "contents": "" }
+          ],
+          "connections": ["webhook"]
+        },
+        "observed": {
+          "status": 201,
+          "body": "",
+          "files": [
+            { "path": "/data/*", "change": "created", "contents": "\n" }
+          ],
+          "connections": ["webhook"]
+        }
       }
     }
   }

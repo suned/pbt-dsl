@@ -22,6 +22,7 @@ VARIANTS = (
     "phone-home",
     "missing-notify",
     "notify-unchanged",
+    "newline-on-disk",
 )
 PREFIX = "/attachments/"
 MAX_KEY = 64
@@ -59,16 +60,19 @@ def file_for(key: str) -> str:
 def read(path: str) -> bytes | None:
     try:
         with open(path, "rb") as f:
-            return f.read()
+            value = f.read()
     except FileNotFoundError:
         return None
+    if VARIANT == "newline-on-disk":
+        value = value.removesuffix(b"\n")
+    return value
 
 
 def write(path: str, value: bytes) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
-        f.write(value)
+        f.write(value + b"\n" if VARIANT == "newline-on-disk" else value)
     os.replace(tmp, path)
 
 

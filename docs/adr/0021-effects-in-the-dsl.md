@@ -6,21 +6,21 @@
 - **Related:** [0003](0003-black-box-testing-over-network-protocols.md), [0004](0004-verify-framework-with-planted-bug-corpus.md),
   [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md), [0011](0011-form-of-the-dsl-and-its-model-language.md),
   [0012](0012-syntax-of-the-dsl-version-1.md), [0013](0013-run-configuration.md), [0014](0014-command-line-interface.md),
-  [0017](0017-test-services-that-depend-on-other-services.md), [0019](0019-check-invariants-after-every-action.md),
-  [0020](0020-time-in-the-dsl.md), [open questions: DSL](../open-questions.md#dsl)
+  [0015](0015-syntax-of-the-dsl-version-2.md), [0017](0017-test-services-that-depend-on-other-services.md),
+  [0019](0019-check-invariants-after-every-action.md), [0020](0020-time-in-the-dsl.md),
+  [open questions: DSL](../open-questions.md#dsl)
 
 ## Context
 
-ADR 0011 lists "expected and forbidden file and network effects" among what the language must express, and
-ADR 0012 sends everything a service does that is not a reply (webhooks, calls to other services) to an
-effects construct rather than to `expect`. The virtualization layer can already observe both kinds of
-effect (ADR 0007, criteria 2 and 4): the guest agent lists the files changed under the service's root, and
-the host-side network records every outbound connection the guest attempts. A specification cannot use
-either yet.
+ADR 0011 lists "expected and forbidden file and network effects" among what the language must express. The
+virtualization layer can already observe both kinds of effect (ADR 0007, criteria 2 and 4): the guest agent
+lists the files changed under the service's root, and the host-side network records every outbound
+connection the guest attempts. A specification cannot use either yet.
 
 The corpus entry [`attachments`](../../corpus/attachments/SPEC.md) needs both. It stores each value in a
-file of its own in `/data`, and notifies a webhook of every change before it answers. Its seven planted bugs
-all answer every request correctly, so a specification that checks only responses passes them all:
+file of its own in `/data`, holding exactly the value, and notifies a webhook of every change before it
+answers. Its eight planted bugs all answer every request correctly, so a specification that checks only
+responses passes them all:
 
 - `stray-log`: every `PUT` also appends to `/tmp/attachments.log`;
 - `unescaped-key`: a key with a `/` writes into a directory below `/data`, or above it;
@@ -28,89 +28,102 @@ all answer every request correctly, so a specification that checks only response
 - `delete-keeps-file`: `DELETE` renames the file instead of deleting it;
 - `phone-home`: the first `PUT` also connects to `198.51.100.7:443`;
 - `missing-notify`: `DELETE` sends no notification;
-- `notify-unchanged`: a `PUT` of the value the key already has sends a notification.
+- `notify-unchanged`: a `PUT` of the value the key already has sends a notification;
+- `newline-on-disk`: every file holds its value with a newline added, which reading removes again.
 
-This record decides the syntax and meaning of effects, scoped to what `attachments` needs, with
-`attachments` written out in full as the worked example (ADR 0011).
+This record decides the syntax and meaning of effects, with `attachments` written out in full as the
+worked example (ADR 0011). It goes beyond the least that `attachments` needs where a real service would
+otherwise be out of reach at once: services choose the names of their files, write below directories, and
+the contents of a file are as much a service's behaviour as a response body.
 
-Three facts about the observations shape it. The agent reports changes since the guest booted, as paths
-with a kind of change (created, modified, deleted) and without contents. A file that is created and then
-removed before the agent is asked does not appear. And the network records the destination of each
-connection, but not what is sent on it.
+Two earlier records bear on the form:
 
-ADR 0019's consequences expected that effects, "when they are designed, are invariants in this sense: the
-framework sees them from outside the VM, without a request." That was an expectation, not a decision, and
-option 1 below revisits it.
+- ADR 0012 says that interactions which are not a reply to an action, such as webhooks, "are not fitted
+  into `expect`", because `expect` lists the fields of the response. This record keeps that reason, since
+  an effect does not become a field of the response, but replaces the conclusion (option 1).
+- ADR 0019's consequences expected that effects would be invariants. That was an expectation, not a
+  decision; option 1 revisits it.
+
+Three facts about the observations shape the meaning. The agent reports changes since the guest booted, as
+paths with a kind of change. A file that is created and then removed before the agent is asked does not
+appear. And the network records the destination of each connection, but not what is sent on it.
 
 ## Options considered
 
 1. **Where effects are stated.**
-   - (a) **As invariants over the environment**: conditions on the files and connections, checked after
-     every action, such as "the data directory holds as many files as the store has keys". This fits ADR
-     0019's expectation, and suits rules about the state of the disk. But most of `attachments`' rules are
-     about what one request did: a `GET` writes nothing, a change notifies once, an unchanged `PUT`
-     notifies nobody. An invariant would have to name the action that just ran and which of its rules
-     matched, which the action already knows.
-   - (b) **In the action, next to `expect`, per rule.** An effect is part of the outcome of a request, as the
-     response is: which rule applies decides both. `put`'s "new key" rule creates a file and notifies, its
-     "same value" rule does neither. The reader finds everything a request does in one place.
-   - (c) Both. Invariants over the files on disk would catch `delete-keeps-file` a second way, but every
-     bug in `attachments` is caught by (b) alone, and a second construct can come when a service needs
-     it.
+   - (a) **As invariants over the environment**, checked after every action, as ADR 0019 expected. They
+     suit rules about the state of the disk, but most of `attachments`' rules are about what one request
+     did, depending on which rule matched: an unchanged `PUT` notifies nobody, a changed one notifies once.
+     An invariant would have to name the action and its rule, which the action already knows.
+   - (b) **New kinds of line in an action**, next to `expect`: `creates a file in "/data"`,
+     `connects to webhook`. Reads as prose, but adds a construct per kind of effect, each with its own
+     verb, for what is in every case an expectation.
+   - (c) **More `expect` lines.** A rule's `expect` lines state the outcome of the request: one for the
+     response, as now, and one for each effect: `expect file created at "/data/{any name}"`,
+     `expect connection to webhook`. Effects reuse the form of a response expectation, a subject followed
+     by fields after commas, and the patterns, bindings and `where` of a response. A reader learns one
+     construct, and the rule's `expect` lines become the whole outcome. Each effect stays a line of its
+     own, not a field of the response, which is what ADR 0012 cared about.
 2. **What an action that states no effect is allowed to do.**
-   - (a) **Open world**: only the effects stated are checked, and anything else is allowed. Existing
-     specifications mean what they did. But `stray-log`, `phone-home` and `read-writes` are caught only if
-     the author thought to forbid each, which is what a specification that has to be reviewed should not
-     depend on.
-   - (b) **Closed world**: the effects a rule states are **everything** the request did. A file change or a
-     connection that no line accounts for is a violation, and so is a line that nothing matched. An action
-     that states no effects has none. This is how `expect` already treats a JSON object, which matches
-     only one with exactly those fields unless it ends with `...` (ADR 0015). The reviewer reads the
-     effects as a complete list. Existing specifications gain "writes no files and connects nowhere" for
-     every action, which kv-store, accounts and sessions meet.
-   - (c) Closed world with allowances declared once for the service, such as "may write anywhere in
-     `/var/log`", for files a service changes as a matter of course (logs, caches). Useful, but no corpus
-     entry needs one yet, and an allowance is easy to add to (b) later; it is harder to take one away.
-3. **How a file is named.** The service often chooses the name, as `attachments` does.
-   - (a) **A file directly in a directory, with any name** (`a file in "/data"`), or **a path**
-     (`file "/data/index"`). The first matches any one file whose parent is that directory, not a
-     directory below it, which is what catches `unescaped-key`.
-   - (b) Patterns over paths (`"/data/*.blob"`, `"/data/**"`). More precise, but a second pattern language
-     next to the regular expressions of `text matching`, and `attachments` does not need it.
-   - (c) Binding the name the service chose, like `any` in a response (`creates a file any f in "/data"`),
-     so a later action can say which file it deletes. Stronger, but `attachments`' bugs do not need it,
-     and it adds state that holds paths.
-4. **Where the service's outbound connections may go.** A connection must have a destination, and the
-   service must be told it.
+   - (a) **Open world**: only the effects stated are checked. `stray-log`, `phone-home` and `read-writes`
+     are caught only if the author thought to forbid each.
+   - (b) **Closed world**: a rule's `expect` lines are **everything** the request did. An effect that no
+     line accounts for is a violation, and so is a line that nothing matched. This is how a JSON object
+     already matches, exactly unless it ends with `...` (ADR 0015), and it is what lets a reviewer read
+     the expectations as a complete list. Existing specifications gain "writes no files and connects
+     nowhere" for every action, which kv-store, accounts and sessions meet.
+   - (c) Closed world with allowances declared once for the service, such as "may write anywhere below
+     `/var/log`". No corpus entry needs one yet, and an allowance is easy to add to (b) later; it is
+     harder to take one away.
+3. **How a file's path is matched.** The service often chooses names, and may write below a directory.
+   - (a) A file directly in a directory, with any name, or an exact path. Too little: a name cannot be
+     remembered, so a later request cannot say *which* file it changes or deletes, and nothing below a
+     directory can be allowed.
+   - (b) Glob patterns (`"/data/*.blob"`, `"/data/**"`). Familiar, but a second pattern language beside the
+     language's own patterns, without bindings.
+   - (c) Regular expressions, as in `text matching`. Precise, but a path full of escaped slashes is hard to
+     read, and captures would be a second binding mechanism beside `any`.
+   - (d) **The patterns the language already has, in a path.** A path is a string, so `{expression}`
+     inserts a value, as in a request's path: `"/data/{files[key]}"`. `{any name}` matches part of the
+     path and binds it, as `any` does in a JSON body; in a path it stops at `/`, so it matches within one
+     segment, as in `"/data/{any name}.blob"`. `...` at the end of a path matches anything below it, at any
+     depth, as `...` in a JSON object allows any further fields: `"/var/log/..."`. `where` adds conditions
+     on what was bound. A name bound when a file is created goes into the model with `afterwards`, so the
+     request that later changes or deletes the file names it exactly.
+4. **File contents.**
+   - (a) Not checked. `newline-on-disk` passes, and a service that stores the wrong thing on disk while
+     answering from a cache is invisible.
+   - (b) **A field of a file expectation, matched like a response body**: `contents value`, or a JSON
+     pattern with `...` and `any`, or text with `{…}` and `{any name}`. Left out, it is not checked, as a
+     response field is not. The agent reads the contents of created and changed files from the overlay.
+5. **Where the service's outbound connections may go.**
    - (a) **An endpoint declared in the `service` block** (`endpoint webhook`). The framework chooses its
-     address on the VM's network, and a `command` or `env` string names it as `"{webhook}"`, as ports are
-     named (ADR 0013). An action states `connects to webhook`. A connection to anywhere else is never
-     stated by any action, so the closed world forbids it.
-   - (b) Literal addresses in the specification. The reviewer reads numbers instead of names, and the
-     framework cannot move them.
-   - (c) The full design of ADR 0017's dependencies: what the endpoint answers, its model, imitation from a
-     specification. That record is still `Proposed`, and its syntax is left to a later record.
-     `attachments` ignores what its webhook answers, so an endpoint here only needs to accept connections.
-5. **What an endpoint answers.** It accepts every connection, reads until the service closes its side, and
-   closes without answering. That is enough for a service that ignores the reply, such as `attachments`,
-   and it leaves the reply to ADR 0017's imitation and to faults. A service that needs an answer cannot be
-   specified yet.
-6. **Without isolation** (`pbt run --no-isolation`, ADR 0014), nothing can observe effects.
-   - (a) **A specification that states any effect, or declares an endpoint, is refused**, with exit
-     code 2, as ADR 0020 refuses one that uses `now`. A specification that states none runs as before, and
-     the report says that effects were not checked, as ADR 0013 already requires.
-   - (b) Run it, and skip the effect lines. `attachments` would pass all seven bugs, and a run that says
-     "no violation" when it means "could not look" is worse than one that refuses.
-7. **When effects are observed.** After the response, the framework asks the agent for its list of file
-   changes and the network for its connections, and compares each with the list taken before the request.
-   A **baseline** is taken once the service is ready, before the VM is saved, so that what the service does
-   while starting is not an effect of the first request. What the service does after it answers, such as
-   work in a background thread, may land in the next action's window; specifying it is part of ADR 0020's
-   open question on behaviour without a request.
+     address on the VM's network, and a `command` or `env` string names it as `"{webhook}"`, as it names
+     ports (ADR 0013). An action expects `connection to webhook`. A connection to anywhere else is never
+     expected, so the closed world forbids it.
+   - (b) Literal addresses. The reviewer reads numbers instead of names, and the framework cannot move them.
+   - (c) The full design of ADR 0017's dependencies. That record is still `Proposed`, and leaves its syntax
+     to a later record.
+6. **What an endpoint answers, and what the service sent it.** For now an endpoint accepts every
+   connection, reads until the service closes its side, and closes without answering. What the service sent
+   on a connection is not matched yet: a useful match needs the endpoint to speak the protocol (parse an
+   HTTP request, send a response), which is ADR 0017's imitation and the work on faults. The form is left
+   open for it: a field of `expect connection`, as `contents` is of a file.
+7. **Without isolation** (`pbt run --no-isolation`, ADR 0014), nothing can observe effects.
+   - (a) **A specification that expects any effect, or declares an endpoint, is refused**, with exit
+     code 2, as ADR 0020 refuses one that uses `now`. One that expects none runs as before, and the report
+     says that effects were not checked, as ADR 0013 already requires.
+   - (b) Run it and skip the effect lines. `attachments` would pass every bug, and a run that says "no
+     violation" when it means "could not look" is worse than one that refuses.
+8. **When effects are observed.** After the response, the framework compares the agent's list of file
+   changes and the network's connections with the lists taken before the request. A **baseline** is taken
+   once the service is ready, before the VM is saved, so what the service does while starting is not an
+   effect of the first request. Work the service does after it answers may land in the next action's
+   window; specifying it is part of ADR 0020's open question on behaviour without a request.
 
 ## Decision
 
-1b, 2b, 3a, 4a, 5, 6a, 7, if accepted.
+1c, 2b, 3d, 4b, 5a, 6, 7a, 8, if accepted.
 
 ### `attachments` in the proposed syntax
 
@@ -126,26 +139,30 @@ service attachments {
   ready_timeout = 10s
 }
 
+// The value of every stored key, and the name of the file in /data that holds it.
 state store = empty map
+state files = empty map
 
 random keys = earlier keys or text matching /[ -~]{1,64}/
 // Keys the service must refuse.
 random long_keys = text matching /[A-Za-z0-9]{65,80}/
 random values = earlier values or text
 
-// Each value is a file of its own, directly in /data; every change is notified.
+// Each value is a file of its own, directly in /data, holding exactly the value. Every change is
+// notified.
 action put(key from keys, value from values) {
   request http PUT "/attachments/{key}" on api with body value
   when key not in store   -> {
     expect status 201, body ""
-    creates a file in "/data"
-    connects to webhook
+    expect file created at "/data/{any name}", contents value
+    expect connection to webhook
+    afterwards files[key] becomes name
   }
   when store[key] = value -> expect status 200, body ""
   otherwise               -> {
     expect status 200, body ""
-    changes a file in "/data"
-    connects to webhook
+    expect file changed at "/data/{files[key]}", contents value
+    expect connection to webhook
   }
   afterwards store[key] becomes value
 }
@@ -166,104 +183,125 @@ action delete(key from keys) {
   request http DELETE "/attachments/{key}" on api
   when key in store -> {
     expect status 204, body ""
-    deletes a file in "/data"
-    connects to webhook
+    expect file deleted at "/data/{files[key]}"
+    expect connection to webhook
   }
   otherwise         -> expect status 404, body ""
   afterwards key not in store
+  afterwards key not in files
 }
 ```
 
-How each bug is caught, at the step of its minimal case:
+How each bug is caught, at the last step of its minimal case:
 
-| Bug | Unaccounted for | Not seen |
+| Bug | Effect no line accounts for | Line nothing matched |
 |---|---|---|
-| `stray-log` | created `/tmp/attachments.log` | |
-| `unescaped-key` | created `/data/a/a%2F.blob` | a file created in `/data` |
-| `read-writes` | modified a file in `/data` | |
-| `delete-keeps-file` | created `/data/a.blob.deleted` | |
+| `stray-log` | `/tmp/attachments.log` created | |
+| `unescaped-key` | `/data/a/a%2F.blob` created | `file created at "/data/{any name}"`: `{any}` stops at `/` |
+| `read-writes` | `/data/a.blob` changed | |
+| `delete-keeps-file` | `/data/a.blob.deleted` created | |
 | `phone-home` | connection to `198.51.100.7:443` | |
-| `missing-notify` | | a connection to `webhook` |
+| `missing-notify` | | `connection to webhook` |
 | `notify-unchanged` | connection to `webhook` | |
+| `newline-on-disk` | `/data/a.blob` created, contents `"\n"` | the same file, contents `""` |
 
-`get` states no effects, and nor do the `400` and `404` rules, so the closed world says they have none.
-No line forbids `/tmp` or `198.51.100.7`: nothing allows them.
+`get`, `put_long` and the `404` rules expect no effects, so the closed world says they have none. No line
+forbids `/tmp` or `198.51.100.7`: nothing allows them.
 
 ### New elements
 
-- **Effect lines.** In an action, wherever an `expect` line can stand (alone, or in a rule's block), and
-  next to it:
+- **Effect expectations** are `expect` lines. A rule, or an action without rules, has exactly one `expect`
+  line for the response, as now, and any number for effects, in a block:
 
   | Line | Matches one |
   |---|---|
-  | `creates a file in "<dir>"` | file created directly in `dir`, with any name |
-  | `changes a file in "<dir>"` | file directly in `dir` whose contents or metadata changed |
-  | `deletes a file in "<dir>"` | file deleted directly in `dir` |
-  | `creates file "<path>"`, `changes file "<path>"`, `deletes file "<path>"` | that file |
-  | `connects to <endpoint>` | TCP connection to a declared endpoint |
+  | `expect file created at <path>[, contents <value>]` | file that did not exist before the request and does after |
+  | `expect file changed at <path>[, contents <value>]` | file that existed before and after, whose contents or metadata changed |
+  | `expect file deleted at <path>` | file that existed before the request and does not after |
+  | `expect connection to <endpoint>` | TCP connection to a declared endpoint |
 
-  Each line matches exactly one observed effect, so two connections are two lines. A line outside the rules
-  applies whatever rule matched, as `afterwards` does. Paths are absolute, in the service's filesystem.
-  Directories are not effects: creating `/data/a/` and a file in it is one effect, the file.
-- **The closed world.** The effects of the matched rule, with the lines outside the rules, are all the
-  effects the request may have. After the response, every observed effect is matched to a line, and every
-  line to an observed effect. Anything left over on either side is an `effect` violation, reported with
-  the unaccounted effects and the unmatched lines. An action with no effect lines has no effects. An
-  action without a request (ADR 0020) has none either, and none is observed for it.
-- **What counts as an effect.** The net change of the request: a file created and removed while it was
-  handled, such as a temporary file renamed over another, is not seen. A file that is created and then
-  changed in the same request is created. A file changed by an earlier request, or by the same test case's
-  earlier requests, is changed again when its contents or metadata change.
+  Each line matches exactly one effect, so two connections are two lines. An effect line outside the rules
+  applies whatever rule matched, as `afterwards` does. Directories are not effects: creating `/data/a/`
+  and a file in it is one effect, the file.
+- **Paths** are absolute strings in the service's filesystem. In a path:
+  - `{<expression>}` inserts a text value as it is (not URL-encoded, unlike a request's path). A value
+    that contains `/` is a mistake in the specification.
+  - `{any <name>}` matches one or more characters other than `/`, and binds them as text, usable in `where`
+    and in the rule's `afterwards` lines, as a binding in a response is (ADR 0015). Two `{any}` side by
+    side are an error.
+  - `...` as the last segment (`"/var/log/..."`) matches any path below, at any depth.
+- **Contents** is matched like a response body: text, with `{…}` and `{any <name>}` (here matching any
+  characters), or a JSON pattern. Contents that are not UTF-8 text match no pattern. `{any <name>}` in a
+  text pattern becomes available in response bodies too, with the same meaning.
+- **`where`** after a file expectation adds conditions on its bindings, as after a response expectation.
+- **The closed world.** A rule's `expect` lines, with the effect lines outside the rules, are all the
+  request may do. After the response, the framework pairs each observed effect with one line that matches
+  it, path and contents. Anything left over on either side is an `effect` violation, reported with the
+  effects no line accounts for and the lines nothing matched. A line and an effect that agree on the kind
+  and the path but not the contents are reported together, as a contents difference. An action without a
+  request (ADR 0020) has no effects, and none are observed for it.
+- **What counts as an effect** is the net change of the request: a temporary file created and removed, or
+  renamed over another, while the request was handled is not seen. A file created and then changed in the
+  same request is created. A file changed by an earlier request is changed again when its contents or
+  metadata change.
 - **Endpoints.** `endpoint <name>` in the `service` block declares an address the service may connect to.
   The framework chooses it on the VM's network. A string in `command` or `env` names it as `"{<name>}"`,
   which stands for `<ip>:<port>`. The endpoint accepts every TCP connection, reads until the service
   closes its side, and closes. Endpoint and port names share one namespace.
-- **The baseline.** The framework takes the lists of file changes and connections once the service is
-  ready, before the VM is saved, and observes each request against the lists taken before it.
-- **Without isolation.** With `--no-isolation`, a specification with an effect line or an `endpoint` is
-  refused with exit code 2: "`attachments.pbt` states effects, which need a VM to observe; run it without
-  `--no-isolation`". One without them runs, and the report says that effects were not checked.
-  `pbt check` and `pbt fmt` work as before.
+- **The baseline** is taken once the service is ready, before the VM is saved.
+- **Without isolation.** With `--no-isolation`, a specification with an effect expectation or an
+  `endpoint` is refused with exit code 2: "`attachments.pbt` expects effects, which need a VM to observe;
+  run it without `--no-isolation`". One without them runs, and the report says that effects were not
+  checked. `pbt check` and `pbt fmt` work as before.
+- **ADR 0012's sentence** that interactions which are not a reply "are not fitted into `expect`" is replaced:
+  they are expected with `expect` lines of their own, not as fields of the response.
 
 ### Out of scope
 
+- What the service sends on a connection, and what an endpoint answers (option 6); faults; UDP and name
+  resolution, which the guest does not provide.
 - Invariants over the environment, such as the number of files in a directory.
-- Patterns over paths, files in a directory at any depth, and binding the name of a file the service chose.
-- File contents, and what a service sends on a connection.
 - Allowances declared once for a service (logs, caches).
-- What an endpoint answers; faults; UDP and name resolution, which the guest does not provide.
+- Contents that are not text, and a pattern for part of a text (a line in a log).
 - Effects of work the service does after it answers, without a request.
 
 ## Consequences
 
-- `attachments` can be specified and all seven bugs caught, but only in a VM, as with `sessions`. Its
+- `attachments` can be specified and all eight bugs caught, but only in a VM, as with `sessions`. Its
   acceptance test runs with `devbox run test-vm`.
-- Every specification run in a VM now also checks that each request writes no files and connects nowhere.
+- `expect` means "the outcome of the request", of which the response is one part. A reviewer reads a rule's
+  `expect` lines as everything the request did.
+- Every specification run in a VM also checks that each request writes no files and connects nowhere.
   kv-store, accounts and sessions should meet that unchanged; if one does not, its effects are found, not
   hidden. With `--no-isolation`, they run as before.
-- An action is read as a complete statement of what the request did: its response, its effects and the
-  change to the model. Adding a file the service writes, such as a log, means adding a line to every action
-  that writes it, until allowances exist.
-- `invariant` keeps ADR 0019's meaning. Effects of a request belong to the action; invariants over the
-  environment's state are left for when a service needs them.
-- `endpoint` is the first part of ADR 0017's dependencies. What an endpoint answers, and whether it is
-  imitated from a specification, extend this declaration rather than replace it.
+- Adding a file the service writes as a matter of course, such as a log, means adding a line to every
+  action that writes it, until allowances exist. `...` keeps that line short.
+- `{any <name>}` in text patterns is new for response bodies as well, and the model can now hold names the
+  service chose for files.
+- `invariant` keeps ADR 0019's meaning; invariants over the environment are left for when a service needs
+  them.
+- `endpoint` is the first part of ADR 0017's dependencies. What an endpoint answers, and what it was sent,
+  extend this declaration rather than replace it.
 - ADR 0004's "side effect" violation kind is written `effect`, in reports and in `expected.json`.
+- If accepted, ADR 0012's status line records that ADR 0021 replaces its sentence on interactions that are
+  not a reply.
 
 Work, once accepted:
 
-1. Guest agent (`guest/agent`, `pbt-agent-proto`): report, for each file, enough to tell a second change to a
-   file created earlier in the test case (its size, modification time and inode), not only whether a lower
-   layer has it.
-2. `pbt-vm` and `pbt-net`: a baseline once the service is ready; endpoints as accepting sinks, at addresses
+1. Guest agent (`guest/agent`, `pbt-agent-proto`): report, for each changed file, enough to tell a second
+   change to a file created earlier in the test case (size, modification time, inode), and the contents of
+   created and changed files, up to a limit the report states.
+2. `pbt-vm` and `pbt-net`: a baseline once the service is ready; endpoints as accepting sinks at addresses
    the framework chooses; per-request lists of file changes and connections from the runner.
-3. `pbt-dsl`: `endpoint` in the `service` block, the effect lines, the closed-world match, and the
-   `effect` violation. In the lexer, parser, checker, formatter and interpreter.
-4. `crates/pbt`: refuse effects with `--no-isolation`; report effects and unmatched lines.
+3. `pbt-dsl`: `endpoint` in the `service` block; effect `expect` lines; path patterns with `{…}`,
+   `{any}` and `...`; `{any}` in text patterns; contents matching; the closed-world pairing and the `effect`
+   violation. In the lexer, parser, checker, formatter and interpreter.
+4. `crates/pbt`: refuse effects with `--no-isolation`; report unaccounted effects, unmatched lines and
+   contents differences.
 5. `corpus/attachments/attachments.pbt`, `crates/pbt-corpus/tests/attachments_vm.rs`, and the acceptance
    comparison of a failure's effects with `expected.json`.
 6. `docs/language.md`.
 
-New open questions if accepted: invariants over the environment; patterns over paths and binding a file's
-name; file contents and what is sent on a connection; allowances; what an endpoint answers. The open
-question on effect expectations is settled and removed.
+New open questions if accepted: what is sent on a connection and what an endpoint answers; invariants over
+the environment; allowances; contents that are not text, and partial matches of text. The open question on
+effect expectations is settled and removed.

@@ -75,7 +75,8 @@ starting points, not recommendations.
   [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md). The framework also needs a baseline
   taken once the service is ready, per-action diffs that see a second change to a file created earlier in
   the same test case, and the outbound connection log wired into the runner.
-  [ADR 0021](adr/0021-effects-in-the-dsl.md) proposes effects stated per action, as a closed world.
+  [ADR 0021](adr/0021-effects-in-the-dsl.md) proposes `expect` lines for effects, per rule, as a closed
+  world, with patterns over paths and contents.
 
 ## Protocol adapters
 

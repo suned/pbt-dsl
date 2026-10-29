@@ -24,14 +24,15 @@ Every response other than `GET`'s `200` has an empty body. Errors are checked in
 ## Files
 
 The service keeps each stored value in a file of its own, directly in its **data directory**, `/data`.
-The name of the file is the service's choice. The service creates the data directory when it starts, if
+The file holds exactly the value, byte for byte. Its name is the service's choice, but stays the same
+while the key is stored. The service creates the data directory when it starts, if
 it does not exist; what it does before it is ready is not an effect of any request.
 
 - The service creates, changes and deletes files **only directly in the data directory**: nowhere else
   in the filesystem, and not in a directory below it.
 - A `PUT` that stores a new key creates one file. A `PUT` that replaces a value with a different one
-  changes one file. A `PUT` with the value the key already has changes no files.
-- A `DELETE` deletes one file and creates none.
+  changes that key's file. A `PUT` with the value the key already has changes no files.
+- A `DELETE` deletes that key's file and creates none.
 - A `GET`, and any request that fails, changes no files.
 - After any sequence of requests, the data directory holds exactly one file for each stored key.
 
@@ -78,8 +79,8 @@ The server prints `listening on <port>` as its first line. `--variant` selects a
 In `expected.json`, each step's outcome is its response and its effects:
 
 - `status` and `body`: the response, with the body as text.
-- `files`: the files the request created, changed or deleted, each a `path` and a `change` (`created`,
-  `modified` or `deleted`), sorted. A path in the data directory is written with `*` for the name the
+- `files`: the files the request created, changed or deleted, each a `path`, a `change` (`created`,
+  `modified` or `deleted`) and, unless it was deleted, its `contents` as text, sorted. A path in the data directory is written with `*` for the name the
   service chose: `/data/*` is a file directly in the data directory, `/data/a/*` a file in a directory
   `a` below it.
 - `connections`: the outbound connections the request made, in order. `"webhook"` is the webhook address;
