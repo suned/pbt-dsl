@@ -7,8 +7,9 @@ first disagree at the step and with the outcome that expected.json records.
 An outcome includes the request's effects, which this check observes without a VM. The server runs in this
 process with its paths moved into a temporary directory that stands for `/`: the data directory is
 `<root>/data` and stray-log's file is `<root>/tmp/attachments.log`. Files are compared before and after each
-step. The webhook is a local listener, and so is phone-home's destination, which is reported under the
-name the service looked up. Notifications are sent before the response (SPEC.md), so every connection is
+step. The webhook is a local listener that records each request's method, path and JSON body and answers
+`204`; phone-home's destination is one too, reported under the name the service looked up. Notifications are
+sent before the response (SPEC.md), and the service waits for the webhook's answer, so every connection is
 recorded by the time the step's response arrives.
 """
 
@@ -49,17 +50,17 @@ class Model:
         if op == "put":
             self.values[key] = s["value"]
             if old is None:
-                return outcome(201, files=[change("created", s["value"])], connections=["webhook"])
+                return outcome(201, files=[change("created", s["value"])], connections=[event("created", key)])
             if old == s["value"]:
                 return outcome(200)
-            return outcome(200, files=[change("modified", s["value"])], connections=["webhook"])
+            return outcome(200, files=[change("modified", s["value"])], connections=[event("replaced", key)])
         if old is None:
             return outcome(404)
         if op == "get":
             return outcome(200, body=old)
         if op == "delete":
             del self.values[key]
-            return outcome(204, files=[change("deleted")], connections=["webhook"])
+            return outcome(204, files=[change("deleted")], connections=[event("deleted", key)])
         raise ValueError(f"unknown op {op!r}")
 
 
@@ -75,10 +76,16 @@ def change(kind: str, contents: str | None = None, path: str = "/data/*") -> dic
     return effect
 
 
-class Listener:
-    """A TCP endpoint that records each connection under `label`, reads the request and answers `204`."""
+def event(kind: str, key: str) -> dict:
+    """The notification SPEC.md requires: one request to the webhook."""
+    return {"to": "webhook", "method": "POST", "path": "/events", "body": {"event": kind, "key": key}}
 
-    def __init__(self, label: str, log: list[str]) -> None:
+
+class Listener:
+    """A TCP endpoint that records each connection under `label`, reads until the service closes its side
+    and answers `204`. For the webhook, it also records the HTTP request's method, path and JSON body."""
+
+    def __init__(self, label: str, log: list[dict]) -> None:
         self.label, self.log = label, log
         self.socket = socket.create_server(("127.0.0.1", 0))
         self.address = self.socket.getsockname()
@@ -91,15 +98,26 @@ class Listener:
                 conn, _ = self.socket.accept()
             except OSError:
                 return
-            self.log.append(self.label)
             with conn:
                 conn.settimeout(2)
+                data = b""
                 try:
-                    while conn.recv(4096):
-                        pass
+                    while chunk := conn.recv(4096):
+                        data += chunk
+                except OSError:
+                    pass
+                self.log.append(self.record(data))
+                try:
                     conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                 except OSError:
                     pass
+
+    def record(self, data: bytes) -> dict:
+        if self.label != "webhook":
+            return {"to": self.label}
+        head, _, body = data.partition(b"\r\n\r\n")
+        method, path, _ = head.split(b"\r\n", 1)[0].decode().split(" ", 2)
+        return {"to": self.label, "method": method, "path": path, "body": json.loads(body)}
 
     def close(self) -> None:
         self.socket.close()
@@ -114,15 +132,16 @@ class Server:
         self.root = Path(self.tmp.name)
         (self.root / "data").mkdir()
         (self.root / "tmp").mkdir()
-        self.connections: list[str] = []
+        self.connections: list[dict] = []
         self.webhook = Listener("webhook", self.connections)
         self.telemetry = Listener(TELEMETRY, self.connections)
-        self.saved = (server.DATA, server.LOG, server.TELEMETRY)
+        self.saved = (server.DATA, server.LOG, server.TELEMETRY, server.WEBHOOK_PATH)
         server.VARIANT = variant
         server.DATA = str(self.root / "data")
         server.LOG = str(self.root / "tmp" / "attachments.log")
         server.TELEMETRY = self.telemetry.address
         server.WEBHOOK = self.webhook.address
+        server.WEBHOOK_PATH = "/events"
         server.phoned_home = False
         self.http = HTTPServer(("127.0.0.1", 0), server.Handler)
         self.port = self.http.server_address[1]
@@ -167,7 +186,7 @@ class Server:
         self.thread.join(timeout=5)
         self.webhook.close()
         self.telemetry.close()
-        server.DATA, server.LOG, server.TELEMETRY = self.saved
+        server.DATA, server.LOG, server.TELEMETRY, server.WEBHOOK_PATH = self.saved
         self.tmp.cleanup()
 
 

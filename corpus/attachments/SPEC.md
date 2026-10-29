@@ -83,5 +83,6 @@ In `expected.json`, each step's outcome is its response and its effects:
   `modified` or `deleted`) and, unless it was deleted, its `contents` as text, sorted. A path in the data directory is written with `*` for the name the
   service chose: `/data/*` is a file directly in the data directory, `/data/a/*` a file in a directory
   `a` below it.
-- `connections`: the outbound connections the request made, in order. `"webhook"` is the webhook; any
-  other connection is written as `<host>:<port>`, with the name the service looked up.
+- `connections`: the outbound connections the request made, in order, each with the destination it went
+  `to`. `"webhook"` is the webhook, and a connection to it also gives the request's `method`, `path` and
+  JSON `body`. Any other destination is written as `<host>:<port>`, with the name the service looked up.

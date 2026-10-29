@@ -23,6 +23,7 @@ VARIANTS = (
     "missing-notify",
     "notify-unchanged",
     "newline-on-disk",
+    "wrong-event",
 )
 PREFIX = "/attachments/"
 MAX_KEY = 64
@@ -122,7 +123,7 @@ def put(key: str, value: bytes) -> tuple[int, bytes]:
             notify("replaced", key)
         return 200, b""
     write(path, value)
-    notify("created" if old is None else "replaced", key)
+    notify("created" if old is None and VARIANT != "wrong-event" else "replaced", key)
     return (201 if old is None else 200), b""
 
 
