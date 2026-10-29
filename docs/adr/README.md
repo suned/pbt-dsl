@@ -58,3 +58,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0019](0019-check-invariants-after-every-action.md) | Check invariants after every action | Accepted |
 | [0020](0020-time-in-the-dsl.md) | Time in the DSL | Accepted |
 | [0021](0021-effects-in-the-dsl.md) | Effects in the DSL | Accepted |
+| [0022](0022-pin-test-cases-in-the-specification.md) | Pin test cases in the specification | Proposed |
