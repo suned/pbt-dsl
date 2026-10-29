@@ -141,13 +141,11 @@ starting points, not recommendations.
   published interpreter image, and none is a binary built on the host and added with `layer`, or an image
   built for the service. Testing several toolchains and packaging styles side by side, as one effort, may
   serve better than spreading them over entries chosen for other reasons.
-- **Shrinking `sessions` within budget.** `sessions`' `sliding-get` is shrunk to its known minimal case
-  only on the last of its 1,000 shrink attempts. Since
+- **Services that act on the random values they choose.** Since
   [ADR 0023](adr/0023-draw-one-of-in-the-order-values-entered-the-state.md) a run is reproducible from its
-  seed, so it does so in every run, but a change to the runtime or the specification can tip it over and
-  fail `devbox run test-vm`. Open: whether shrinking `timestep` steps needs to get cheaper, or the budget
-  larger. Related: a service whose behaviour depends on the random values it chooses still varies from
-  run to run, unless the guest's random number generator is made repeatable.
+  seed when the service's behaviour does not depend on the random values it chooses. One whose behaviour
+  does (a bug that shows only for some tokens) still varies from run to run, unless the guest's random
+  number generator is made repeatable.
 - **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
   contributors on macOS run the corpus locally. Depends on the host platform question above.
 

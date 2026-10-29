@@ -146,3 +146,32 @@ fn a_flaky_failure_is_reported_as_nondeterministic() {
         RunResult::Nondeterministic { .. }
     ));
 }
+
+/// Fails when a list of large numbers has one of at least `limit`.
+fn any_at_least(limit: u64) -> impl FnMut(&mut Choices) -> Outcome {
+    move |c| {
+        let xs = list(c, 0, 20, 3, |c| int_in(c, 0, u64::from(u32::MAX)));
+        if xs.iter().any(|&x| x >= limit) {
+            fail("at least")
+        } else {
+            Outcome::Pass
+        }
+    }
+}
+
+#[test]
+fn a_large_value_is_lowered_by_binary_search() {
+    // Halving the value and restarting every pass after each step took 234 to 461 attempts on these
+    // seeds; searching for the smallest failing value before restarting takes 67 to 126.
+    let limit = 1_000_000_000;
+    for seed in 0..20 {
+        let f = failed(search::run(&config(seed), any_at_least(limit)))
+            .expect("these seeds draw a large number");
+        assert_eq!(f.choices, [1, limit, 0], "seed {seed}");
+        assert!(
+            f.shrink_attempts <= 150,
+            "seed {seed}: {} attempts",
+            f.shrink_attempts
+        );
+    }
+}

@@ -196,12 +196,66 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
                 && v.same_failure(&violation)
                 && shortlex_lt(&record.drawn, &best.drawn)
             {
+                let lowered = lowered_choice(&best.drawn, &candidate);
                 best = record;
                 violation = v;
+                if let Some(i) = lowered {
+                    (best, violation) = bisect(exec, best, violation, i, budget);
+                }
                 continue 'improve;
             }
         }
         break;
+    }
+    (best, violation)
+}
+
+/// The position of the one choice `candidate` lowers in `drawn`, if that is all it changes.
+fn lowered_choice(drawn: &[u64], candidate: &[u64]) -> Option<usize> {
+    if candidate.len() != drawn.len() {
+        return None;
+    }
+    let mut changed = (0..drawn.len()).filter(|&i| candidate[i] != drawn[i]);
+    match (changed.next(), changed.next()) {
+        (Some(i), None) if candidate[i] < drawn[i] => Some(i),
+        _ => None,
+    }
+}
+
+/// Lowers choice `i` of `best`, which just failed with a lowered value, to the smallest value that still
+/// fails the same way, by binary search between 0 and that value. Without it, every step down restarts the
+/// passes of `candidates`, whose deletions cannot succeed again, so a large value such as a duration in
+/// seconds costs tens of runs per halving.
+fn bisect<F: FnMut(&mut Choices) -> Outcome>(
+    exec: &mut Executor<F>,
+    mut best: Record,
+    mut violation: Violation,
+    i: usize,
+    budget: usize,
+) -> (Record, Violation) {
+    // `lowered` tries 0 first, so 0 is known not to fail the same way, unless it is the value that failed.
+    let (mut lo, mut hi) = (0, best.drawn[i]);
+    while hi - lo > 1 && exec.runs < budget {
+        let mid = lo + (hi - lo) / 2;
+        let mut c = best.drawn.clone();
+        c[i] = mid;
+        let (outcome, record) = exec.run(&c);
+        match outcome {
+            Outcome::Fail(v)
+                if v.same_failure(&violation) && shortlex_lt(&record.drawn, &best.drawn) =>
+            {
+                // Lowering a choice may change how many choices follow it; the search goes on at `i`
+                // only while the sequence keeps its shape.
+                let same_shape = record.drawn.len() == best.drawn.len();
+                best = record;
+                violation = v;
+                if !same_shape || best.drawn[i] != mid {
+                    break;
+                }
+                hi = mid;
+            }
+            _ => lo = mid,
+        }
     }
     (best, violation)
 }
