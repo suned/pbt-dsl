@@ -95,9 +95,9 @@ starting points, not recommendations.
   read better for a host and a port, and if so both change to it together. With services named, a file
   can declare several, and one service can expect a request to another in the same file
   (`on hooks:api`), which is how [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)'s
-  services running together would be written. Related to naming values below: with `<service>:<port>`, a port name is part of a service's
-  address rather than a value the specification names for itself, which bears on whether port names stay
-  in the `service` block.
+  services running together would be written. Related to naming values below: with `<service>:<port>`, a
+  port name is part of a service's address rather than a value the specification names for itself, which
+  bears on whether port names stay in the `service` block.
 - **Naming values.** Whether a specification can give a value a name once and use it in several places,
   like a local variable or a constant: a destination several actions expect a connection to
   ([ADR 0021](adr/0021-effects-in-the-dsl.md) writes it in each), a path prefix, a limit. Undecided:
