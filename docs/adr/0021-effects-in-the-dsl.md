@@ -125,14 +125,20 @@ the guest has no name resolution: a service that looks up a host name finds noth
      protocol, but for HTTP the bytes include headers, their order and the framing, which a specification
      should not have to match. And most HTTP clients do not close their side after sending: they wait for a
      response, so a framework that only reads never sees the end.
-   - (c) **HTTP requests understood as requests.** `expect http request to "hooks.test:80", method "POST",
-     path "/events", body {"event": "created", "key": key}` reuses the form of a response expectation:
-     fields after commas, each checked only when given, with the body matched as a response body is. The
-     framework reads one HTTP/1.1 request from the connection, answers `204 No Content`, and closes. A
-     fixed answer is enough for a service that only notifies or ignores the answer; one that needs a real
-     answer (an id from a payment service) needs ADR 0017's imitation, which will replace the fixed answer
-     with one the specification gives. For other protocols, `expect connection to` takes `contents`, as in
-     (b), and the framework reads until the service closes its side.
+   - (c) **HTTP requests understood as requests, written as a request line is.**
+     `expect http POST to "hooks.test:80/events", body {"event": "created", "key": key}` has the shape of
+     the line that sends a request to the service, `request http PUT "/attachments/{key}" on api`: the
+     protocol, the method, then where the request goes, here the destination and the path in one string.
+     The body is a field after a comma, checked only when given and matched as a response body is. A
+     reader sees one shape for requests the service receives and requests it sends. The framework reads
+     one HTTP/1.1 request from the connection, answers `204 No Content`, and closes. A fixed answer is
+     enough for a service that only notifies or ignores the answer; one that needs a real answer (an id from
+     a payment service) needs ADR 0017's imitation, which will replace the fixed answer with one the
+     specification gives. For other protocols, `expect connection to` takes `contents`, as in (b), and the
+     framework reads until the service closes its side.
+   - (d) As (c), but with the method and path as fields of their own: `expect http request to
+     "hooks.test:80", method "POST", path "/events", body …`. Each field could be left out, but it is a
+     second shape for an HTTP request beside the request line, and a longer one.
 7. **Without isolation** (`pbt run --no-isolation`, ADR 0014), nothing can observe effects.
    - (a) **A specification that expects any effect is refused**, with exit code 2, as ADR 0020 refuses
      one that uses `now`. One that expects none runs as before, and the report says that effects were not
@@ -178,16 +184,14 @@ action put(key from keys, value from values) {
   when key not in store   -> {
     expect status 201, body ""
     expect file created at "/data/{any name}", contents value
-    expect http request to "hooks.test:80", method "POST", path "/events",
-      body {"event": "created", "key": key}
+    expect http POST to "hooks.test:80/events", body {"event": "created", "key": key}
     afterwards files[key] becomes name
   }
   when store[key] = value -> expect status 200, body ""
   otherwise               -> {
     expect status 200, body ""
     expect file changed at "/data/{files[key]}", contents value
-    expect http request to "hooks.test:80", method "POST", path "/events",
-      body {"event": "replaced", "key": key}
+    expect http POST to "hooks.test:80/events", body {"event": "replaced", "key": key}
   }
   afterwards store[key] becomes value
 }
@@ -209,8 +213,7 @@ action delete(key from keys) {
   when key in store -> {
     expect status 204, body ""
     expect file deleted at "/data/{files[key]}"
-    expect http request to "hooks.test:80", method "POST", path "/events",
-      body {"event": "deleted", "key": key}
+    expect http POST to "hooks.test:80/events", body {"event": "deleted", "key": key}
   }
   otherwise         -> expect status 404, body ""
   afterwards key not in store
@@ -227,7 +230,7 @@ How each bug is caught, at the last step of its minimal case:
 | `read-writes` | `/data/a.blob` changed | |
 | `delete-keeps-file` | `/data/a.blob.deleted` created | |
 | `phone-home` | connection to `telemetry.example:443` | |
-| `missing-notify` | | `http request to "hooks.test:80"`, event `"deleted"` |
+| `missing-notify` | | `http POST to "hooks.test:80/events"`, event `"deleted"` |
 | `notify-unchanged` | request to `hooks.test:80`, event `"replaced"` | |
 | `newline-on-disk` | `/data/a.blob` created, contents `"\n"` | the same file, contents `""` |
 | `wrong-event` | request to `hooks.test:80`, event `"replaced"` | the same request, event `"created"` |
@@ -245,7 +248,7 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
   | `expect file created at <path>[, contents <value>]` | file that did not exist before the request and does after |
   | `expect file changed at <path>[, contents <value>]` | file that existed before and after, whose contents or metadata changed |
   | `expect file deleted at <path>` | file that existed before the request and does not after |
-  | `expect http request to "<host>:<port>"[, method <text>][, path <text>][, body <value>]` | HTTP request sent to that destination |
+  | `expect http <METHOD> to "<host>:<port><path>"[, body <value>]` | HTTP request with that method, sent to that destination and path |
   | `expect connection to "<host>:<port>"[, contents <value>]` | TCP connection to that destination, for a protocol other than HTTP |
 
   Each line matches exactly one effect, so two connections are two lines. An effect line outside the rules
@@ -273,21 +276,23 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
   renamed over another, while the request was handled is not seen. A file created and then changed in the
   same request is created. A file changed by an earlier request is changed again when its contents or
   metadata change.
-- **Destinations.** The destination in `expect http request to` and `expect connection to` is a string
-  literal: the host name or IPv4 address the service connects to, and the port. A destination is either
+- **Destinations.** The destination in `expect http … to` and `expect connection to` is a string: the
+  host name or IPv4 address the service connects to, and the port, followed for HTTP by the path. The host
+  and port are written literally, so the framework knows from the specification alone which destinations
+  to accept. A destination is either
   HTTP or not, across the whole specification: naming it in both kinds of line is an error. A connection
   to a destination that no line in the specification names is refused, and is still an effect.
 - **HTTP requests.** On a connection to an HTTP destination, the framework reads one HTTP/1.1 request,
   with a body framed by `Content-Length` or chunked, answers `204 No Content`, and closes the connection.
-  Each request is one effect. `method` and `path` are text; the path includes the query, as sent. `body`
-  is matched like a response body: text with `{…}` and `{any <name>}`, or a JSON pattern, which matches a
-  body that parses as JSON. Headers are not checked, as a response's headers are not yet. Bindings in
-  `body` are usable in `where` and `afterwards`, as in a response.
+  Each request is one effect. The method is written as in a request line. The path is matched like a
+  file's path: `{…}` inserts a value, URL-encoded as in a request line, and `{any <name>}` matches and
+  binds part of one segment; the query, if any, is part of the path, as sent. `body` is matched like a
+  response body: text with `{…}` and `{any <name>}`, or a JSON pattern, which matches a body that parses
+  as JSON. Headers are not checked, as a response's headers are not yet. Bindings in the path and `body`
+  are usable in `where` and `afterwards`, as in a response.
 - **Other connections.** On a connection to any other expected destination, the framework reads until the
   service closes its side, and closes without answering. `contents` is matched against what was read, as
   text, like a file's contents.
-- **Layout.** A line longer than 100 characters breaks after a comma, and continues indented two spaces
-  further, as the `expect http request` lines above do.
 - **Name resolution.** The framework answers every DNS lookup the service makes, for any name, with an
   address on the VM's network that stands for that name. A connection to it is reported by the name the
   service looked up and the port, such as `telemetry.example:443`. A lookup is not an effect; the
@@ -332,7 +337,7 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
 - A service is tested with the destinations it really uses, without being changed to accept them as
   configuration. Its host names, built in or configured, all resolve inside the VM, so nothing it does
   reaches the real network.
-- `expect http request` is where ADR 0017's dependencies attach: the fixed `204` gives way to an answer
+- `expect http` is where ADR 0017's dependencies attach: the fixed `204` gives way to an answer
   the specification states, or one an imitated dependency computes.
 - A destination several actions expect is written in each of them, until the language can name a value
   once.
@@ -350,9 +355,8 @@ Work, once accepted:
    answers `204`, or a sink that reads until the service closes its side; per-request lists of file
    changes, connections and requests, by name where the service looked one up, from the runner.
 3. `pbt-dsl`: effect `expect` lines; path patterns with `{…}`, `{any}` and `...`; `{any}` in text
-   patterns; contents and request matching; the closed-world pairing and the `effect` violation;
-   breaking long `expect` lines after a comma. In the lexer, parser,
-   checker, formatter and interpreter.
+   patterns; contents and request matching; the closed-world pairing and the `effect` violation. In the
+   lexer, parser, checker, formatter and interpreter.
 4. `crates/pbt`: refuse effects with `--no-isolation`; report unaccounted effects, unmatched lines and
    differences in contents and requests.
 5. `corpus/attachments/attachments.pbt`, `crates/pbt-corpus/tests/attachments_vm.rs`, and the acceptance
