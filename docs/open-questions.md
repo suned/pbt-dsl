@@ -92,6 +92,15 @@ starting points, not recommendations.
   where such a name is declared and what it may stand for (a literal only, or an expression over the
   model), and how it differs from a `state` that never changes.
 
+  The port names of [ADR 0013](adr/0013-run-configuration.md) (`port api = 8080` in the `service` block,
+  `on api` in a request, `"{api}"` in `command`) are the same kind of name, and are considered a mistake
+  of the same kind that ADR 0021 avoided with endpoints: the number is the service's, but the name is one
+  the specification gives a value for its own reading, and belongs in the mechanism that holds named
+  values, not in the service's configuration. The framework still needs to know the port, to wait for it
+  and to forward requests to it. The ADR on naming values should supersede ADR 0013's port declarations
+  (and the `{api}` interpolation, which `--no-isolation --free-ports` relies on) rather than add a second
+  way.
+
 ## Protocol adapters
 
 - **Adapter interface.** The boundary between the runtime and adapters, so new protocols (gRPC, WebSocket)
