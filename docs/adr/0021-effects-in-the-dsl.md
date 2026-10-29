@@ -126,19 +126,23 @@ the guest has no name resolution: a service that looks up a host name finds noth
      should not have to match. And most HTTP clients do not close their side after sending: they wait for a
      response, so a framework that only reads never sees the end.
    - (c) **HTTP requests understood as requests, written as a request line is.**
-     `expect http POST to "hooks.test:80/events", body {"event": "created", "key": key}` has the shape of
-     the line that sends a request to the service, `request http PUT "/attachments/{key}" on api`: the
-     protocol, the method, then where the request goes, here the destination and the path in one string.
-     The body is a field after a comma, checked only when given and matched as a response body is. A
-     reader sees one shape for requests the service receives and requests it sends. The framework reads
-     one HTTP/1.1 request from the connection, answers `204 No Content`, and closes. A fixed answer is
-     enough for a service that only notifies or ignores the answer; one that needs a real answer (an id from
-     a payment service) needs ADR 0017's imitation, which will replace the fixed answer with one the
-     specification gives. For other protocols, `expect connection to` takes `contents`, as in (b), and the
-     framework reads until the service closes its side.
-   - (d) As (c), but with the method and path as fields of their own: `expect http request to
+     `expect http POST "/events" on "hooks.test:80" with body {"event": "created", "key": key}` is the
+     line that sends a request to the service, `request http PUT "/attachments/{key}" on api with body
+     value`, with `expect` in place of `request`: the protocol, the method, the path, `on` where the
+     request goes, and `with body`. A reader sees one form for requests the service receives and requests
+     it sends. The one difference is what leaving the body out means: a request line without `with body`
+     sends no body, an expectation without it does not check the body. The framework reads one HTTP/1.1
+     request from the connection, answers `204 No Content`, and closes. A fixed answer is enough for a
+     service that only notifies or ignores the answer; one that needs a real answer (an id from a payment
+     service) needs ADR 0017's imitation, which will replace the fixed answer with one the specification
+     gives. For other protocols, `expect connection to` takes `contents`, as in (b), and the framework
+     reads until the service closes its side.
+   - (d) As (c), but with the destination and path in one string after `to`, and the body as a field after
+     a comma: `expect http POST to "hooks.test:80/events", body …`. Shorter, but close enough to the request
+     line to read as the same thing and different enough in its words to be learned twice.
+   - (e) As (c), but with the method and path as fields of their own: `expect http request to
      "hooks.test:80", method "POST", path "/events", body …`. Each field could be left out, but it is a
-     second shape for an HTTP request beside the request line, and a longer one.
+     second form for an HTTP request beside the request line, and a longer one.
 7. **Without isolation** (`pbt run --no-isolation`, ADR 0014), nothing can observe effects.
    - (a) **A specification that expects any effect is refused**, with exit code 2, as ADR 0020 refuses
      one that uses `now`. One that expects none runs as before, and the report says that effects were not
@@ -184,14 +188,14 @@ action put(key from keys, value from values) {
   when key not in store   -> {
     expect status 201, body ""
     expect file created at "/data/{any name}", contents value
-    expect http POST to "hooks.test:80/events", body {"event": "created", "key": key}
+    expect http POST "/events" on "hooks.test:80" with body {"event": "created", "key": key}
     afterwards files[key] becomes name
   }
   when store[key] = value -> expect status 200, body ""
   otherwise               -> {
     expect status 200, body ""
     expect file changed at "/data/{files[key]}", contents value
-    expect http POST to "hooks.test:80/events", body {"event": "replaced", "key": key}
+    expect http POST "/events" on "hooks.test:80" with body {"event": "replaced", "key": key}
   }
   afterwards store[key] becomes value
 }
@@ -213,7 +217,7 @@ action delete(key from keys) {
   when key in store -> {
     expect status 204, body ""
     expect file deleted at "/data/{files[key]}"
-    expect http POST to "hooks.test:80/events", body {"event": "deleted", "key": key}
+    expect http POST "/events" on "hooks.test:80" with body {"event": "deleted", "key": key}
   }
   otherwise         -> expect status 404, body ""
   afterwards key not in store
@@ -230,7 +234,7 @@ How each bug is caught, at the last step of its minimal case:
 | `read-writes` | `/data/a.blob` changed | |
 | `delete-keeps-file` | `/data/a.blob.deleted` created | |
 | `phone-home` | connection to `telemetry.example:443` | |
-| `missing-notify` | | `http POST to "hooks.test:80/events"`, event `"deleted"` |
+| `missing-notify` | | `http POST "/events" on "hooks.test:80"`, event `"deleted"` |
 | `notify-unchanged` | request to `hooks.test:80`, event `"replaced"` | |
 | `newline-on-disk` | `/data/a.blob` created, contents `"\n"` | the same file, contents `""` |
 | `wrong-event` | request to `hooks.test:80`, event `"replaced"` | the same request, event `"created"` |
@@ -248,7 +252,7 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
   | `expect file created at <path>[, contents <value>]` | file that did not exist before the request and does after |
   | `expect file changed at <path>[, contents <value>]` | file that existed before and after, whose contents or metadata changed |
   | `expect file deleted at <path>` | file that existed before the request and does not after |
-  | `expect http <METHOD> to "<host>:<port><path>"[, body <value>]` | HTTP request with that method, sent to that destination and path |
+  | `expect http <METHOD> "<path>" on "<host>:<port>" [with body <value>]` | HTTP request with that method and path, sent to that destination |
   | `expect connection to "<host>:<port>"[, contents <value>]` | TCP connection to that destination, for a protocol other than HTTP |
 
   Each line matches exactly one effect, so two connections are two lines. An effect line outside the rules
@@ -276,20 +280,20 @@ forbids `/tmp` or `telemetry.example`: nothing allows them.
   renamed over another, while the request was handled is not seen. A file created and then changed in the
   same request is created. A file changed by an earlier request is changed again when its contents or
   metadata change.
-- **Destinations.** The destination in `expect http … to` and `expect connection to` is a string: the
-  host name or IPv4 address the service connects to, and the port, followed for HTTP by the path. The host
-  and port are written literally, so the framework knows from the specification alone which destinations
-  to accept. A destination is either
-  HTTP or not, across the whole specification: naming it in both kinds of line is an error. A connection
+- **Destinations.** The destination after `on` in `expect http` and after `to` in `expect connection` is a
+  string: the host name or IPv4 address the service connects to, and the port. It is written literally,
+  so the framework knows from the specification alone which destinations to accept. A destination is
+  either HTTP or not, across the whole specification: naming it in both kinds of line is an error. A connection
   to a destination that no line in the specification names is refused, and is still an effect.
 - **HTTP requests.** On a connection to an HTTP destination, the framework reads one HTTP/1.1 request,
   with a body framed by `Content-Length` or chunked, answers `204 No Content`, and closes the connection.
   Each request is one effect. The method is written as in a request line. The path is matched like a
   file's path: `{…}` inserts a value, URL-encoded as in a request line, and `{any <name>}` matches and
-  binds part of one segment; the query, if any, is part of the path, as sent. `body` is matched like a
-  response body: text with `{…}` and `{any <name>}`, or a JSON pattern, which matches a body that parses
-  as JSON. Headers are not checked, as a response's headers are not yet. Bindings in the path and `body`
-  are usable in `where` and `afterwards`, as in a response.
+  binds part of one segment; the query, if any, is part of the path, as sent. The body after `with body`
+  is matched like a response body: text with `{…}` and `{any <name>}`, or a JSON pattern, which matches a
+  body that parses as JSON. Without `with body`, the body is not checked. Headers are not checked, as a
+  response's headers are not yet. Bindings in the path and the body are usable in `where` and
+  `afterwards`, as in a response.
 - **Other connections.** On a connection to any other expected destination, the framework reads until the
   service closes its side, and closes without answering. `contents` is matched against what was read, as
   text, like a file's contents.
