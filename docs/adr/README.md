@@ -56,4 +56,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0017](0017-test-services-that-depend-on-other-services.md) | Test services that depend on other services | Proposed |
 | [0018](0018-favour-boundary-values-when-generating-integers.md) | Favour boundary values when generating integers | Accepted |
 | [0019](0019-check-invariants-after-every-action.md) | Check invariants after every action | Accepted |
-| [0020](0020-time-in-the-dsl.md) | Time in the DSL | Proposed |
+| [0020](0020-time-in-the-dsl.md) | Time in the DSL | Accepted |

@@ -58,6 +58,14 @@ starting points, not recommendations.
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
   hard for arbitrary conditions. Related: whether `otherwise` becomes optional once explicit cases are
   checked, and a run-time report of rules that no test case exercised.
+- **Forms of time on the wire.** [ADR 0020](adr/0020-time-in-the-dsl.md) converts times and durations to
+  whole seconds and Unix seconds with `as`. Still open: milliseconds, ISO 8601 text, the date format of HTTP
+  headers and time zones, each as another form after `as`; and `as` in a pattern, to bind a value from the
+  wire as a time or duration (`any expires as unix seconds`), when a corpus entry needs it.
+- **More control of time.** ADR 0020 starts every test case at a fixed instant and moves time only between
+  requests. Open: a start instant chosen by the specification or drawn by the framework (to find date
+  bugs); time that passes during a request, such as a request expected to time out; and behaviour that
+  happens in the background, without a request, such as a job that deletes expired sessions.
 
 ## Protocol adapters
 

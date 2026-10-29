@@ -1,6 +1,6 @@
 # 0020. Time in the DSL
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-10-28
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
