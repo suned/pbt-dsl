@@ -3,13 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use pbt_runner::Sut;
+use pbt_runner::{Effect, FileChange, Received, Sut};
 use pbt_runtime::stateful::StateMachine;
 use pbt_runtime::{Choices, Kind, Violation};
 
 use serde_json::Value as Json;
 
-use crate::check::{self, ActionDef, InvariantDef, Program, Scalar, ServiceConfig, Update};
+use crate::check::{
+    self, ActionDef, Destination, EffectDef, EffectDefKind, InvariantDef, PathPattern, Program,
+    Scalar, ServiceConfig, Update,
+};
 use crate::diag::{self, Diagnostic};
 use crate::parser;
 use crate::protocol::http;
@@ -66,8 +69,13 @@ pub struct Ports {
     by_name: BTreeMap<String, Box<dyn Sut>>,
 }
 
-/// A response's fields, or why there is no response.
-pub type Response = Result<Vec<(&'static str, Value)>, String>;
+/// What a request did: the response's fields, or why there is no response; and the effects it had, when
+/// they are observed (ADR 0021), or why they could not be.
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub fields: Result<Vec<(&'static str, Value)>, String>,
+    pub effects: Option<Result<Vec<Effect>, String>>,
+}
 
 impl Spec {
     /// Parses and checks a specification. Errors come back rendered, ready to print.
@@ -125,6 +133,16 @@ impl Spec {
     /// Whether the specification uses `now`, and so needs the service's clock (ADR 0020).
     pub fn uses_time(&self) -> bool {
         self.program.uses_time
+    }
+
+    /// Whether the specification expects effects, and so needs them observed (ADR 0021).
+    pub fn uses_effects(&self) -> bool {
+        self.program.uses_effects
+    }
+
+    /// The destinations the specification expects the service to connect to (ADR 0021).
+    pub fn destinations(&self) -> &[Destination] {
+        &self.program.destinations
     }
 
     /// The service the specification describes, and how to set it up (ADR 0013).
@@ -531,6 +549,417 @@ fn matches(
     })
 }
 
+/// A string pattern's parts as text to match: literal text, and the names `{any …}` binds.
+enum Piece {
+    Lit(String),
+    Any(String),
+}
+
+/// Matches `text` against a string pattern, collecting the values `{any …}` binds, as text. Inserted values
+/// pass through `encode`. With `segment`, a binding matches one or more characters other than `/`; without,
+/// any characters. With `rest`, the pattern matches anything that continues it.
+fn match_text(
+    parts: &[StrPart],
+    text: &str,
+    env: &Env,
+    encode: &dyn Fn(&str) -> String,
+    segment: bool,
+    rest: bool,
+) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+    let mut pieces = Vec::new();
+    for part in parts {
+        match part {
+            StrPart::Lit(s) => pieces.push(Piece::Lit(s.clone())),
+            StrPart::Interp(e) => match &e.kind {
+                ExprKind::Any(id) => pieces.push(Piece::Any(id.name.clone())),
+                _ => pieces.push(Piece::Lit(encode(&eval(e, env)?.to_text()))),
+            },
+        }
+    }
+    fn go(
+        pieces: &[Piece],
+        text: &str,
+        segment: bool,
+        rest: bool,
+        out: &mut Vec<(String, Value)>,
+    ) -> bool {
+        match pieces.split_first() {
+            None => text.is_empty() != rest,
+            Some((Piece::Lit(l), more)) => {
+                text.starts_with(l.as_str()) && go(more, &text[l.len()..], segment, rest, out)
+            }
+            Some((Piece::Any(name), more)) => {
+                for (i, c) in text.char_indices() {
+                    if segment && c == '/' {
+                        break;
+                    }
+                    let end = i + c.len_utf8();
+                    out.push((name.clone(), Value::Text(text[..end].to_string())));
+                    if go(more, &text[end..], segment, rest, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+                false
+            }
+        }
+    }
+    let mut out = Vec::new();
+    Ok(go(&pieces, text, segment, rest, &mut out).then_some(out))
+}
+
+/// Whether `text` matches a file's contents or a request's body pattern: JSON, text with `{any …}`, or a
+/// value, collecting what the pattern binds.
+fn value_matches(
+    e: &Expr,
+    bytes: &[u8],
+    env: &Env,
+    kinds: &[(String, Scalar)],
+) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    if is_json(e) {
+        let Ok(json) = serde_json::from_str::<Json>(text) else {
+            return Ok(None);
+        };
+        let mut bound = Vec::new();
+        return Ok(matches(e, &json, env, kinds, &mut bound)?.then_some(bound));
+    }
+    if let ExprKind::Str(parts) = &e.kind
+        && check::binds_in_text(e)
+    {
+        return match_text(parts, text, env, &|s| s.to_string(), false, false);
+    }
+    Ok((eval(e, env)?.to_text() == text).then(Vec::new))
+}
+
+/// What an effect line binds when it matches `effect`, or `None` when it does not (ADR 0021).
+fn effect_matches(
+    line: &EffectDef,
+    effect: &Effect,
+    env: &Env,
+    kinds: &[(String, Scalar)],
+) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+    let mut bound = Vec::new();
+    let mut part = |m: Option<Vec<(String, Value)>>| match m {
+        Some(b) => {
+            bound.extend(b);
+            true
+        }
+        None => false,
+    };
+    let matched = match (&line.kind, effect) {
+        (
+            EffectDefKind::File {
+                change,
+                path,
+                contents,
+            },
+            Effect::File {
+                path: p,
+                change: c,
+                contents: actual,
+            },
+        ) => {
+            change == c
+                && part(match_path(path, p, env, &|s| s.to_string())?)
+                && match (contents, actual) {
+                    (None, _) => true,
+                    (Some(e), Some(bytes)) => part(value_matches(e, bytes, env, kinds)?),
+                    (Some(_), None) => false,
+                }
+        }
+        (
+            EffectDefKind::Http {
+                method,
+                path,
+                destination,
+                body,
+            },
+            Effect::Connection {
+                destination: d,
+                received:
+                    Received::Http {
+                        method: m,
+                        path: p,
+                        body: b,
+                    },
+            },
+        ) => {
+            destination == d
+                && method == m
+                && part(match_path(path, p, env, &http::encode_path_segment)?)
+                && match body {
+                    None => true,
+                    Some(e) => part(value_matches(e, b, env, kinds)?),
+                }
+        }
+        (
+            EffectDefKind::Connection {
+                destination,
+                contents,
+            },
+            Effect::Connection {
+                destination: d,
+                received,
+            },
+        ) => {
+            destination == d
+                && match (contents, received) {
+                    (None, _) => true,
+                    (Some(e), Received::Bytes(bytes)) => part(value_matches(e, bytes, env, kinds)?),
+                    (Some(_), _) => false,
+                }
+        }
+        _ => false,
+    };
+    if !matched {
+        return Ok(None);
+    }
+    if let Some(w) = &line.where_ {
+        let mut bindings = env.bindings.to_vec();
+        bindings.extend(bound.iter().cloned());
+        let env = Env {
+            args: env.args,
+            bindings: &bindings,
+            state: env.state,
+        };
+        if !truth(w, &env)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(bound))
+}
+
+fn match_path(
+    path: &PathPattern,
+    actual: &str,
+    env: &Env,
+    encode: &dyn Fn(&str) -> String,
+) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+    match_text(&path.parts, actual, env, encode, true, path.rest)
+}
+
+/// Pairs the effect lines with the observed effects, each line with one effect it matches (ADR 0021). On
+/// success, what the lines bound; otherwise what to report: the lines nothing matched and the effects no line
+/// accounts for, from the pairing that matches the most lines.
+#[allow(clippy::type_complexity)]
+fn match_effects(
+    lines: &[&EffectDef],
+    effects: &[Effect],
+    env: &Env,
+    kinds: &[(String, Scalar)],
+) -> Result<Result<Vec<(String, Value)>, (String, String)>, EvalError> {
+    let mut candidates = Vec::new();
+    for line in lines {
+        let mut row = Vec::new();
+        for effect in effects {
+            row.push(effect_matches(line, effect, env, kinds)?);
+        }
+        candidates.push(row);
+    }
+    // The pairing that matches the most lines, by search: specifications expect few effects per request.
+    fn search(
+        candidates: &[Vec<Option<Vec<(String, Value)>>>],
+        line: usize,
+        used: &mut Vec<bool>,
+        current: &mut Vec<Option<usize>>,
+        best: &mut Vec<Option<usize>>,
+    ) {
+        let count = |p: &[Option<usize>]| p.iter().flatten().count();
+        if line == candidates.len() {
+            if count(current) > count(best) || best.len() < current.len() {
+                *best = current.clone();
+            }
+            return;
+        }
+        if count(best) == candidates.len() {
+            return;
+        }
+        for (j, c) in candidates[line].iter().enumerate() {
+            if c.is_some() && !used[j] {
+                used[j] = true;
+                current.push(Some(j));
+                search(candidates, line + 1, used, current, best);
+                current.pop();
+                used[j] = false;
+            }
+        }
+        current.push(None);
+        search(candidates, line + 1, used, current, best);
+        current.pop();
+    }
+    let mut best = Vec::new();
+    search(
+        &candidates,
+        0,
+        &mut vec![false; effects.len()],
+        &mut Vec::new(),
+        &mut best,
+    );
+    let used: Vec<usize> = best.iter().flatten().copied().collect();
+    let unmatched: Vec<&EffectDef> = lines
+        .iter()
+        .zip(&best)
+        .filter(|(_, m)| m.is_none())
+        .map(|(l, _)| *l)
+        .collect();
+    let unaccounted: Vec<&Effect> = effects
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| !used.contains(j))
+        .map(|(_, e)| e)
+        .collect();
+    if unmatched.is_empty() && unaccounted.is_empty() {
+        let mut bound = Vec::new();
+        for (row, j) in candidates.iter_mut().zip(&best) {
+            bound.extend(row[j.expect("every line matched")].take().expect("a match"));
+        }
+        return Ok(Ok(bound));
+    }
+    let expected = if unmatched.is_empty() {
+        "no other effects".to_string()
+    } else {
+        unmatched
+            .iter()
+            .map(|l| show_line(l, env))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("; ")
+    };
+    let observed = if unaccounted.is_empty() {
+        "no such effect".to_string()
+    } else {
+        unaccounted
+            .iter()
+            .map(|e| show_effect(e))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    Ok(Err((expected, observed)))
+}
+
+/// An effect line as a report shows it: its values evaluated, and `{any name}` where a value is bound.
+fn show_line(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
+    let text = |parts: &[StrPart], encode: &dyn Fn(&str) -> String| -> Result<String, EvalError> {
+        let mut s = String::new();
+        for part in parts {
+            match part {
+                StrPart::Lit(l) => s.push_str(l),
+                StrPart::Interp(e) => match &e.kind {
+                    ExprKind::Any(id) => s.push_str(&format!("{{any {}}}", id.name)),
+                    _ => s.push_str(&encode(&eval(e, env)?.to_text())),
+                },
+            }
+        }
+        Ok(s)
+    };
+    let path = |p: &PathPattern, encode: &dyn Fn(&str) -> String| -> Result<String, EvalError> {
+        let mut s = text(&p.parts, encode)?;
+        if p.rest {
+            s.push_str("...");
+        }
+        Ok(Json::String(s).to_string())
+    };
+    let value = |e: &Expr| -> Result<String, EvalError> {
+        if is_json(e) {
+            show_pattern(e, env)
+        } else if let ExprKind::Str(parts) = &e.kind
+            && check::binds_in_text(e)
+        {
+            Ok(Json::String(text(parts, &|s| s.to_string())?).to_string())
+        } else {
+            Ok(Json::String(eval(e, env)?.to_text()).to_string())
+        }
+    };
+    Ok(match &line.kind {
+        EffectDefKind::File {
+            change,
+            path: p,
+            contents,
+        } => {
+            let mut s = format!(
+                "file {} at {}",
+                change.as_str(),
+                path(p, &|s| s.to_string())?
+            );
+            if let Some(c) = contents {
+                s.push_str(&format!(", contents {}", value(c)?));
+            }
+            s
+        }
+        EffectDefKind::Http {
+            method,
+            path: p,
+            destination,
+            body,
+        } => {
+            let mut s = format!(
+                "http {method} {} on {}",
+                path(p, &http::encode_path_segment)?,
+                Json::String(destination.clone())
+            );
+            if let Some(b) = body {
+                s.push_str(&format!(" with body {}", value(b)?));
+            }
+            s
+        }
+        EffectDefKind::Connection {
+            destination,
+            contents,
+        } => {
+            let mut s = format!("connection on {}", Json::String(destination.clone()));
+            if let Some(c) = contents {
+                s.push_str(&format!(", contents {}", value(c)?));
+            }
+            s
+        }
+    })
+}
+
+/// An observed effect as a report shows it.
+fn show_effect(effect: &Effect) -> String {
+    let bytes = |b: &[u8]| match std::str::from_utf8(b) {
+        Ok(text) => match serde_json::from_str::<Json>(text) {
+            Ok(json) if text.trim_start().starts_with(['{', '[']) => json.to_string(),
+            _ => Json::String(text.to_string()).to_string(),
+        },
+        Err(_) => format!("{} bytes that are not text", b.len()),
+    };
+    match effect {
+        Effect::File {
+            path,
+            change,
+            contents,
+        } => {
+            let mut s = format!("file {} at {}", change.as_str(), Json::String(path.clone()));
+            match (change, contents) {
+                (FileChange::Deleted, _) => {}
+                (_, Some(c)) => s.push_str(&format!(", contents {}", bytes(c))),
+                (_, None) => s.push_str(", contents that could not be read"),
+            }
+            s
+        }
+        Effect::Connection {
+            destination,
+            received,
+        } => {
+            let to = Json::String(destination.clone());
+            match received {
+                Received::Refused => format!("connection on {to}, refused"),
+                Received::Http { method, path, body } => {
+                    let mut s = format!("http {method} {} on {to}", Json::String(path.clone()));
+                    if !body.is_empty() {
+                        s.push_str(&format!(" with body {}", bytes(body)));
+                    }
+                    s
+                }
+                Received::Bytes(b) => format!("connection on {to}, contents {}", bytes(b)),
+            }
+        }
+    }
+}
+
 /// A mistake in the specification that only shows while it runs, such as `store[key]` for a key that is
 /// not in `store`. It stops the run as a panic with this payload, so that a caller can report it as a
 /// problem with the specification rather than with the service.
@@ -614,7 +1043,10 @@ impl StateMachine for Spec {
         let action = self.action(call);
         // An action without a request changes only the model's `now`.
         let Some(req) = &action.request else {
-            return Ok(Vec::new());
+            return Response {
+                fields: Ok(Vec::new()),
+                effects: None,
+            };
         };
         // Requests are built from the arguments only; the checker rejects state in a request.
         let state = BTreeMap::new();
@@ -638,16 +1070,21 @@ impl StateMachine for Spec {
             }
         });
         let sut = ports.by_name.get_mut(&req.port).expect("checked: a port");
-        sut.set_clock(call.now)
-            .map_err(|e| format!("the service's clock could not be set: {e}"))?;
-        let mut stream = sut.connect().map_err(|e| e.to_string())?;
-        http::perform(
-            &mut stream,
-            &req.method,
-            &path,
-            body.as_ref().map(|(b, _)| b.as_str()),
-            body.as_ref().and_then(|(_, t)| *t),
-        )
+        let fields = sut
+            .set_clock(call.now)
+            .map_err(|e| format!("the service's clock could not be set: {e}"))
+            .and_then(|()| {
+                let mut stream = sut.connect().map_err(|e| e.to_string())?;
+                http::perform(
+                    &mut stream,
+                    &req.method,
+                    &path,
+                    body.as_ref().map(|(b, _)| b.as_str()),
+                    body.as_ref().and_then(|(_, t)| *t),
+                )
+            });
+        let effects = sut.effects().map_err(|e| e.to_string()).transpose();
+        Response { fields, effects }
     }
 
     fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
@@ -697,7 +1134,7 @@ impl StateMachine for Spec {
             expected.push(format!("{f} {shown}"));
         }
         let expected = expected.join(", ");
-        let fields = match response {
+        let fields = match &response.fields {
             Err(e) => return Err(violation(expected, format!("no response: {e}"))),
             Ok(fields) => fields,
         };
@@ -726,6 +1163,24 @@ impl StateMachine for Spec {
                         observed.push(format!("{f} {actual}"));
                     }
                 }
+            } else if check::binds_in_text(e) {
+                let ExprKind::Str(parts) = &e.kind else {
+                    unreachable!("a text pattern")
+                };
+                match match_text(
+                    parts,
+                    &actual.to_text(),
+                    &env,
+                    &|s| s.to_string(),
+                    false,
+                    false,
+                )
+                .map_err(mistake)?
+                {
+                    Some(b) => bound.extend(b),
+                    None => agrees = false,
+                }
+                observed.push(format!("{f} {actual}"));
             } else {
                 agrees &= eval(e, &env).map_err(mistake)? == *actual;
                 observed.push(format!("{f} {actual}"));
@@ -739,8 +1194,10 @@ impl StateMachine for Spec {
         };
         // The postconditions are evaluated before the response is judged, so that a specification that
         // contradicts itself is reported as such rather than as a violation by the service. A rule's
-        // postconditions may use its bindings, which exist only once the response has matched.
-        let changes = if agrees || rule.bindings.is_empty() {
+        // postconditions may use its bindings, which exist only once the response, and the effects that
+        // bind, have matched.
+        let response_binds_all = rule.response_bindings == rule.bindings.len();
+        let changes = if rule.bindings.is_empty() || (agrees && response_binds_all) {
             Some(self.changes(model, action, rule, &env).map_err(mistake)?)
         } else {
             None
@@ -762,6 +1219,32 @@ impl StateMachine for Spec {
                 format!("{observed}, where {values}"),
             ));
         }
+
+        if let Some(effects) = &response.effects {
+            let effects = effects.as_ref().map_err(|e| Violation {
+                kind: Kind::Effect,
+                check: action.name.clone(),
+                expected: "the request's effects".into(),
+                observed: format!("they could not be observed: {e}"),
+            })?;
+            let lines: Vec<&EffectDef> = rule.effects.iter().chain(&action.effects).collect();
+            match match_effects(&lines, effects, &env, &rule.bindings).map_err(mistake)? {
+                Ok(more) => bound.extend(more),
+                Err((expected, observed)) => {
+                    return Err(Violation {
+                        kind: Kind::Effect,
+                        check: action.name.clone(),
+                        expected,
+                        observed,
+                    });
+                }
+            }
+        }
+        let env = Env {
+            args: &call.args,
+            bindings: &bound,
+            state: &model.state,
+        };
 
         let changes = match changes {
             Some(changes) => changes,

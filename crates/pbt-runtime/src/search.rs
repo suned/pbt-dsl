@@ -10,7 +10,8 @@ use crate::rng::case_seed;
 pub enum Kind {
     Response,
     Invariant,
-    SideEffect,
+    /// Something the SUT did outside its responses, such as a file it wrote (ADR 0021).
+    Effect,
     ResourceBound,
     Timeout,
     /// Not a violation by the SUT: the specification contradicts itself or cannot be evaluated in this
@@ -23,7 +24,7 @@ impl Kind {
         match self {
             Kind::Response => "response",
             Kind::Invariant => "invariant",
-            Kind::SideEffect => "side_effect",
+            Kind::Effect => "effect",
             Kind::ResourceBound => "resource_bound",
             Kind::Timeout => "timeout",
             Kind::Specification => "specification",

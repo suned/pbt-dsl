@@ -432,7 +432,11 @@ impl<'a> Parser<'a> {
                 port,
             }))
         } else if self.eat_word("expect") {
-            Ok(StmtKind::Expect(self.expect_fields()?))
+            if self.effect_follows() {
+                Ok(StmtKind::Effect(self.effect()?))
+            } else {
+                Ok(StmtKind::Expect(self.expect_fields()?))
+            }
         } else if self.eat_word("when") {
             let cond = self.expr()?;
             self.expect_tok(Tok::Arrow, "`->`")?;
@@ -461,8 +465,104 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected("`expect` or `{`"));
             }
             self.next();
+            if self.effect_follows() {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    "a rule written on one line expects only the response; put effects in a block, after its `expect` line",
+                ));
+            }
             Ok(Outcome::Line(self.expect_fields()?))
         }
+    }
+
+    /// Whether the `expect` just read is about an effect rather than the response (ADR 0021).
+    fn effect_follows(&self) -> bool {
+        ["file", "connection", "http"]
+            .iter()
+            .any(|w| self.is_word(w))
+    }
+
+    /// An effect line, after `expect`.
+    fn effect(&mut self) -> Result<Effect> {
+        let kind = if self.eat_word("file") {
+            let word = self.ident("`created`, `changed` or `deleted`")?;
+            let change = match word.name.as_str() {
+                "created" => pbt_runner::FileChange::Created,
+                "changed" => pbt_runner::FileChange::Changed,
+                "deleted" => pbt_runner::FileChange::Deleted,
+                _ => {
+                    return Err(Diagnostic::new(
+                        word.span,
+                        "a file is `created`, `changed` or `deleted`",
+                    ));
+                }
+            };
+            self.expect_word("at")?;
+            let path = self.expr()?;
+            let contents = self.contents()?;
+            if let (pbt_runner::FileChange::Deleted, Some(c)) = (change, &contents) {
+                return Err(Diagnostic::new(
+                    c.span.clone(),
+                    "a deleted file has no contents",
+                ));
+            }
+            EffectKind::File {
+                change,
+                path,
+                contents,
+            }
+        } else if self.eat_word("connection") {
+            self.expect_word("on")?;
+            let destination = self.expr()?;
+            EffectKind::Connection {
+                destination,
+                contents: self.contents()?,
+            }
+        } else {
+            self.expect_word("http")?;
+            let method = match &self.peek().tok {
+                Tok::Ident(w) if protocol::http::METHODS.contains(&w.as_str()) => {
+                    self.ident("a method")?
+                }
+                _ => {
+                    return Err(self.unexpected(&format!(
+                        "an HTTP method ({})",
+                        protocol::http::METHODS.join(", ")
+                    )));
+                }
+            };
+            let path = self.expr()?;
+            self.expect_word("on")?;
+            let destination = self.expr()?;
+            let body = if self.eat_word("with") {
+                self.expect_word("body")?;
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            EffectKind::Http {
+                method,
+                path,
+                destination,
+                body,
+            }
+        };
+        let where_ = if self.eat_word("where") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(Effect { kind, where_ })
+    }
+
+    /// `, contents <value>` after a file or a connection, if it is there.
+    fn contents(&mut self) -> Result<Option<Expr>> {
+        if self.peek().tok != Tok::Comma {
+            return Ok(None);
+        }
+        self.next();
+        self.expect_word("contents")?;
+        Ok(Some(self.expr()?))
     }
 
     fn expect_fields(&mut self) -> Result<Expect> {

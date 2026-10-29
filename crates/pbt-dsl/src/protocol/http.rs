@@ -10,7 +10,7 @@ use crate::value::Value;
 pub const FIELDS: &[(&str, FieldType)] =
     &[("status", FieldType::Integer), ("body", FieldType::Body)];
 
-const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+pub(crate) const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 /// Parses what follows `request http`.
 pub(crate) fn parse(p: &mut Parser) -> Result<(RequestForm, Ident), Diagnostic> {

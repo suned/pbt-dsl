@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pbt_agent_proto::{CONTROL_PORT, Change, FORWARD_PORT, FileEffect, Reply, Request, WORK_DIR};
+use pbt_agent_proto::{
+    CONTROL_PORT, Change, FORWARD_PORT, FileEffect, MAX_CONTENTS, Reply, Request, Version, WORK_DIR,
+};
 
 /// The read-only contents of the work directory, from the initrd.
 const WORK_LOWER: &str = "/work-base";
@@ -28,6 +30,8 @@ const ROOT: &str = "/sut-root";
 const ROOT_UPPER: &str = "/run/root-upper";
 /// Where image layer `n` is mounted, read-only.
 const LAYERS: &str = "/layers";
+/// The framework's name server: the gateway of the VM network (`pbt-net`).
+const NAME_SERVER: &str = "10.0.2.2";
 
 static FORWARD_TO: AtomicU16 = AtomicU16::new(0);
 static SUTS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
@@ -217,6 +221,25 @@ fn handle(request: Request) -> io::Result<Reply> {
             effects.sort();
             Reply::FileEffects { effects }
         }
+        Request::ReadFiles { paths } => {
+            let root = if ROOT_LAYERS.lock().expect("root layers").is_some() {
+                ROOT
+            } else {
+                WORK_DIR
+            };
+            let contents = paths
+                .iter()
+                .map(|p| {
+                    let path = Path::new(root).join(p);
+                    let meta = fs::symlink_metadata(&path).ok()?;
+                    if !meta.is_file() || meta.len() > MAX_CONTENTS {
+                        return None;
+                    }
+                    fs::read(path).ok()
+                })
+                .collect();
+            Reply::Files { contents }
+        }
         Request::Forward { port } => {
             FORWARD_TO.store(port, Ordering::SeqCst);
             Reply::Done
@@ -272,7 +295,7 @@ fn wait_until_ready(child: &mut Child, ports: &[u16], timeout: Duration) -> Resu
 }
 
 /// Mounts each disk as a read-only EROFS layer, stacks them with a tmpfs upper layer at `ROOT`, and gives
-/// the root its own `/proc`, `/sys`, `/dev` and `/tmp`.
+/// the root its own `/proc`, `/sys` and `/dev`.
 fn prepare_root(disks: &[String]) -> io::Result<()> {
     let mut layers = ROOT_LAYERS.lock().expect("root layers");
     if layers.is_some() {
@@ -307,7 +330,15 @@ fn prepare_root(disks: &[String]) -> io::Result<()> {
         libc::MS_BIND | libc::MS_REC,
         "",
     )?;
-    mount("tmpfs", &format!("{ROOT}/tmp"), "tmpfs", 0, "")?;
+    // `/tmp` stays part of the overlay, so that what the SUT writes there is an effect like any other
+    // (ADR 0021). The overlay's upper layer is in memory already.
+    fs::create_dir_all(format!("{ROOT}/tmp"))?;
+    fs::set_permissions(format!("{ROOT}/tmp"), fs::Permissions::from_mode(0o1777))?;
+    // The framework answers every name the SUT looks up, at the gateway (ADR 0021).
+    let resolv = format!("{ROOT}/etc/resolv.conf");
+    fs::create_dir_all(format!("{ROOT}/etc"))?;
+    let _ = fs::remove_file(&resolv);
+    fs::write(&resolv, format!("nameserver {NAME_SERVER}\n"))?;
     *layers = Some(disks.len());
     Ok(())
 }
@@ -370,7 +401,17 @@ fn collect_effects(
         } else {
             Change::Created
         };
-        out.push(FileEffect { path, change });
+        let version = (change != Change::Deleted).then(|| Version {
+            inode: meta.ino(),
+            size: meta.size(),
+            mtime_ns: meta.mtime() * 1_000_000_000 + meta.mtime_nsec(),
+            ctime_ns: meta.ctime() * 1_000_000_000 + meta.ctime_nsec(),
+        });
+        out.push(FileEffect {
+            path,
+            change,
+            version,
+        });
     }
     Ok(())
 }

@@ -14,9 +14,9 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
 
-`attachments` has no specification and no acceptance test yet: the DSL cannot express effects. Every one of
-its bugs answers every request correctly, so a specification that checks only responses passes them all.
-Its self-check runs.
+`attachments` expects effects ([ADR 0021](../docs/adr/0021-effects-in-the-dsl.md)): every one of its bugs
+answers every request correctly and shows only in the files the service writes or the requests it sends.
+Like `sessions`, its bugs are caught only in a VM; with plain processes, only its manifest is checked.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

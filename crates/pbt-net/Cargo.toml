@@ -1,11 +1,12 @@
 [package]
 name = "pbt-net"
-description = "Host-side network handling for SUT VMs: Ethernet frames, a connection log and TCP mocks (ADR 0007)"
+description = "Host-side network handling for SUT VMs: Ethernet frames, a connection log, name resolution and endpoints (ADR 0007, 0021)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+pbt-runner = { path = "../pbt-runner" }
 smoltcp = { version = "0.14", default-features = false, features = [
-    "std", "medium-ethernet", "proto-ipv4", "socket-tcp",
+    "std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp",
 ] }

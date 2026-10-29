@@ -25,6 +25,20 @@ pub struct Program {
     pub invariants: Vec<InvariantDef>,
     /// Whether the specification uses `now`, and so needs the service's clock (ADR 0020).
     pub uses_time: bool,
+    /// Whether the specification expects effects, and so needs them observed (ADR 0021).
+    pub uses_effects: bool,
+    /// Every destination an `expect http` or `expect connection` line names.
+    pub destinations: Vec<Destination>,
+}
+
+/// A destination the service may connect to (ADR 0021).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    /// A host name or an IPv4 address.
+    pub host: String,
+    pub port: u16,
+    /// Whether it is expected with `expect http`, rather than `expect connection`.
+    pub http: bool,
 }
 
 /// Conditions on the model, checked after every action (ADR 0019).
@@ -119,6 +133,9 @@ pub struct ActionDef {
     pub request: Option<HttpRequest>,
     pub rules: Vec<Rule>,
     pub updates: Vec<Update>,
+    /// Effect lines outside the rules of an action with `when` rules, which apply whatever rule matched.
+    /// They bind nothing.
+    pub effects: Vec<EffectDef>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +156,44 @@ pub struct Rule {
     pub bindings: Vec<(String, Scalar)>,
     /// The `afterwards` lines of the rule's block, which apply only when the rule matched.
     pub updates: Vec<Update>,
+    /// The rule's effect lines (ADR 0021). Their bindings follow the response's in `bindings`.
+    pub effects: Vec<EffectDef>,
+    /// How many of `bindings` the response's patterns bind; the rest are bound by effect lines.
+    pub response_bindings: usize,
+}
+
+/// An effect line, checked (ADR 0021).
+#[derive(Debug, Clone)]
+pub struct EffectDef {
+    pub kind: EffectDefKind,
+    pub where_: Option<Expr>,
+}
+
+#[derive(Debug, Clone)]
+pub enum EffectDefKind {
+    File {
+        change: pbt_runner::FileChange,
+        path: PathPattern,
+        contents: Option<Expr>,
+    },
+    Http {
+        method: String,
+        path: PathPattern,
+        destination: String,
+        body: Option<Expr>,
+    },
+    Connection {
+        destination: String,
+        contents: Option<Expr>,
+    },
+}
+
+/// A path to match: text, values inserted with `{…}`, names bound with `{any …}`, which match within one
+/// segment, and with `rest`, anything below (a final `/...`).
+#[derive(Debug, Clone)]
+pub struct PathPattern {
+    pub parts: Vec<StrPart>,
+    pub rest: bool,
 }
 
 /// The kind of value a binding takes from a response.
@@ -214,6 +269,10 @@ struct Checker {
     as_hint: Option<String>,
     /// Where an `as` was reported, so that the arithmetic around it is not reported as well.
     failed_as: Vec<Span>,
+    /// Whether an effect line was checked.
+    uses_effects: bool,
+    /// The destinations effect lines name, and where.
+    destinations: Vec<(Destination, Span)>,
 }
 
 /// A check that waits until the types it needs are known.
@@ -271,10 +330,12 @@ struct PendingBinding {
     span: Span,
 }
 
-/// A rule as written: its condition, its `expect` line, and the `afterwards` lines of its block.
+/// A rule as written: its condition, its `expect` line, its effect lines, and the `afterwards` lines of its
+/// block.
 struct RuleSource<'a> {
     when: Option<&'a Expr>,
     expect: &'a Expect,
+    effects: Vec<&'a Effect>,
     posts: Vec<(&'a Post, Span)>,
 }
 
@@ -284,6 +345,11 @@ const ANY_ONLY_IN_PATTERNS: &str =
 /// Whether an expression is a JSON object or array, as a request's body or a response pattern.
 fn is_json(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Object { .. } | ExprKind::List(_))
+}
+
+/// Whether an expression is a string that binds a value with `{any name}`: a text pattern.
+pub(crate) fn binds_in_text(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Str(parts) if parts.iter().any(|p| matches!(p, StrPart::Interp(x) if matches!(x.kind, ExprKind::Any(_)))))
 }
 
 /// What names an expression may use.
@@ -495,6 +561,23 @@ impl Checker {
             }
             String::new()
         });
+        let mut destinations: Vec<Destination> = Vec::new();
+        for (d, span) in std::mem::take(&mut self.destinations) {
+            match destinations
+                .iter()
+                .find(|e| e.host == d.host && e.port == d.port)
+            {
+                Some(e) if e.http != d.http => self.error(
+                    span,
+                    format!(
+                        "\"{}:{}\" is expected with both `expect http` and `expect connection`; a destination is HTTP or not, in the whole specification",
+                        d.host, d.port
+                    ),
+                ),
+                Some(_) => {}
+                None => destinations.push(d),
+            }
+        }
         Program {
             service,
             port,
@@ -503,6 +586,8 @@ impl Checker {
             actions,
             invariants,
             uses_time: self.uses_time,
+            uses_effects: self.uses_effects,
+            destinations,
         }
     }
 
@@ -1089,6 +1174,8 @@ impl Checker {
         let mut otherwise = false;
         let mut posts: Vec<(&Post, Span)> = Vec::new();
         let mut in_afterwards = false;
+        // Effect lines outside the rules (ADR 0021).
+        let mut outside_effects: Vec<(&Effect, Span)> = Vec::new();
 
         for stmt in &body.stmts {
             let span = stmt.span.clone();
@@ -1132,6 +1219,7 @@ impl Checker {
                             rules.push(RuleSource {
                                 when: None,
                                 expect: e,
+                                effects: Vec::new(),
                                 posts: Vec::new(),
                             });
                         }
@@ -1144,10 +1232,11 @@ impl Checker {
                             } else if otherwise {
                                 self.error(span.clone(), "`otherwise` must be the last rule");
                             }
-                            if let Some((expect, posts)) = self.outcome(outcome, &span) {
+                            if let Some((expect, effects, posts)) = self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: Some(cond),
                                     expect,
+                                    effects,
                                     posts,
                                 });
                             }
@@ -1162,16 +1251,26 @@ impl Checker {
                                 self.error(span.clone(), "there is already an `otherwise` rule");
                             }
                             otherwise = true;
-                            if let Some((expect, posts)) = self.outcome(outcome, &span) {
+                            if let Some((expect, effects, posts)) = self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: None,
                                     expect,
+                                    effects,
                                     posts,
                                 });
                             }
                         }
                         _ => unreachable!(),
                     }
+                }
+                StmtKind::Effect(e) => {
+                    if in_afterwards {
+                        self.error(
+                            span.clone(),
+                            "expectations come before the `afterwards` lines",
+                        );
+                    }
+                    outside_effects.push((e, span));
                 }
                 StmtKind::Afterwards(p) => {
                     in_afterwards = true;
@@ -1184,6 +1283,15 @@ impl Checker {
             .stmts
             .iter()
             .any(|s| matches!(s.kind, StmtKind::Request(_)));
+        if !has_request && !outside_effects.is_empty() {
+            self.error(
+                outside_effects[0].1.clone(),
+                format!(
+                    "`{}` sends no request, so it has no effects to expect",
+                    name.name
+                ),
+            );
+        }
         if !has_request && rules.is_empty() && !posts.is_empty() {
             return self.environment_action(name, checked_params, &posts, &scope, errors_before);
         }
@@ -1230,6 +1338,31 @@ impl Checker {
             self.contradictions(&[], &action_updates);
         }
 
+        // With one `expect`, the effect lines are that rule's. With `when` rules, those outside the rules apply
+        // whatever rule matched, and so cannot bind values for a rule's `afterwards` lines.
+        let mut action_effects = Vec::new();
+        if single_expect {
+            if let Some(r) = rules.first_mut() {
+                r.effects.extend(outside_effects.iter().map(|(e, _)| *e));
+            }
+        } else {
+            for (e, span) in &outside_effects {
+                let mut bound = Vec::new();
+                if let Some(def) = self.effect(e, &scope, &param_types, &mut bound) {
+                    action_effects.push(def);
+                }
+                if !bound.is_empty() {
+                    self.error(
+                        span.clone(),
+                        "an effect line outside the `when` rules applies to every rule, so it cannot bind a value with `any`; move it into the rules that use the value",
+                    );
+                }
+                if let Some(w) = &e.where_ {
+                    self.condition(w, &scope, "`where`");
+                }
+            }
+        }
+
         // Version 1 has only `http`; the parser rejects other protocols.
         let protocol = "http";
         let mut checked_rules = Vec::new();
@@ -1246,6 +1379,48 @@ impl Checker {
             }
             let mut bound: Vec<(String, Ty, Span)> = Vec::new();
             let fields = self.expect(protocol, r.expect, &scope, &param_types, &mut bound);
+            let response_bindings = bound.len();
+            let mut effects = Vec::new();
+            let mut effect_wheres = Vec::new();
+            for e in &r.effects {
+                let start = bound.len();
+                if let Some(def) = self.effect(e, &scope, &param_types, &mut bound) {
+                    effects.push(def);
+                }
+                if let Some(w) = &e.where_ {
+                    effect_wheres.push((w, start..bound.len()));
+                }
+            }
+            let names = |range: std::ops::Range<usize>| -> BTreeMap<String, Ty> {
+                bound[..response_bindings]
+                    .iter()
+                    .chain(&bound[range])
+                    .map(|(n, t, _)| (n.clone(), t.clone()))
+                    .collect()
+            };
+            self.used.clear();
+            // A `where` sees the response's bindings and its own line's, which are what has been matched when
+            // it is evaluated.
+            let response_names = names(0..0);
+            if let Some(w) = &r.expect.where_ {
+                let where_scope = Scope {
+                    params: &param_types,
+                    bindings: Some(&response_names),
+                    states: true,
+                    context: "",
+                };
+                self.condition(w, &where_scope, "`where`");
+            }
+            for (w, range) in effect_wheres {
+                let own = names(range);
+                let where_scope = Scope {
+                    params: &param_types,
+                    bindings: Some(&own),
+                    states: true,
+                    context: "",
+                };
+                self.condition(w, &where_scope, "`where`");
+            }
             let bindings: BTreeMap<String, Ty> = bound
                 .iter()
                 .map(|(n, t, _)| (n.clone(), t.clone()))
@@ -1256,10 +1431,6 @@ impl Checker {
                 states: true,
                 context: "",
             };
-            self.used.clear();
-            if let Some(w) = &r.expect.where_ {
-                self.condition(w, &rule_scope, "`where`");
-            }
             let mut updates = Vec::new();
             for (p, span) in &r.posts {
                 if let Some(u) = self.afterwards(p, &rule_scope) {
@@ -1305,6 +1476,8 @@ impl Checker {
                     .map(|(n, _, _)| (n.clone(), Scalar::Any))
                     .collect(),
                 updates: updates.into_iter().map(|(u, _)| u).collect(),
+                effects,
+                response_bindings,
             });
         }
 
@@ -1317,6 +1490,7 @@ impl Checker {
             request: Some(request?),
             rules: checked_rules,
             updates: action_updates.into_iter().map(|(u, _)| u).collect(),
+            effects: action_effects,
         })
     }
 
@@ -1360,22 +1534,27 @@ impl Checker {
                 where_: None,
                 bindings: Vec::new(),
                 updates: Vec::new(),
+                effects: Vec::new(),
+                response_bindings: 0,
             }],
             updates: updates.into_iter().map(|(u, _)| u).collect(),
+            effects: Vec::new(),
         })
     }
 
-    /// The `expect` line and `afterwards` lines of a rule's outcome.
+    /// The `expect` line, effect lines and `afterwards` lines of a rule's outcome.
+    #[allow(clippy::type_complexity)]
     fn outcome<'b>(
         &mut self,
         outcome: &'b Outcome,
         span: &Span,
-    ) -> Option<(&'b Expect, Vec<(&'b Post, Span)>)> {
+    ) -> Option<(&'b Expect, Vec<&'b Effect>, Vec<(&'b Post, Span)>)> {
         let block = match outcome {
-            Outcome::Line(e) => return Some((e, Vec::new())),
+            Outcome::Line(e) => return Some((e, Vec::new(), Vec::new())),
             Outcome::Block(b) => b,
         };
         let mut expect = None;
+        let mut effects = Vec::new();
         let mut posts = Vec::new();
         for stmt in &block.stmts {
             match &stmt.kind {
@@ -1392,17 +1571,29 @@ impl Checker {
                     }
                     expect = Some(e);
                 }
+                StmtKind::Effect(e) => {
+                    if !posts.is_empty() {
+                        self.error(
+                            stmt.span.clone(),
+                            "expectations come before the `afterwards` lines",
+                        );
+                    }
+                    effects.push(e);
+                }
                 StmtKind::Afterwards(p) => posts.push((p, stmt.span.clone())),
                 _ => self.error(
                     stmt.span.clone(),
-                    "a rule's block holds its `expect` line, then any `afterwards` lines",
+                    "a rule's block holds its `expect` lines, then any `afterwards` lines",
                 ),
             }
         }
         if expect.is_none() {
-            self.error(span.clone(), "this rule's block needs an `expect` line");
+            self.error(
+                span.clone(),
+                "this rule's block needs an `expect` line for the response",
+            );
         }
-        Some((expect?, posts))
+        Some((expect?, effects, posts))
     }
 
     /// Reports each update in `new` that contradicts an update in `old` or an earlier one in `new`: each part
@@ -1526,6 +1717,13 @@ impl Checker {
                 out.push((field.name.clone(), value.clone()));
                 continue;
             }
+            if *field_ty == FieldType::Body && binds_in_text(value) {
+                let before = bound.len();
+                self.text_pattern(value, scope, bound);
+                self.no_shadowing(&bound[before..], params);
+                out.push((field.name.clone(), value.clone()));
+                continue;
+            }
             let ty = self.infer(value, scope);
             let want = match field_ty {
                 FieldType::Integer => Ty::Num,
@@ -1542,6 +1740,233 @@ impl Checker {
             out.push((field.name.clone(), value.clone()));
         }
         out
+    }
+
+    /// Checks an effect line (ADR 0021), collecting the names its patterns bind in `bound`. Its `where` is
+    /// checked by the caller, which knows what else is bound.
+    fn effect(
+        &mut self,
+        e: &Effect,
+        scope: &Scope,
+        params: &BTreeMap<String, Ty>,
+        bound: &mut Vec<(String, Ty, Span)>,
+    ) -> Option<EffectDef> {
+        self.uses_effects = true;
+        let start = bound.len();
+        let errors = self.errors.len();
+        let kind = match &e.kind {
+            EffectKind::File {
+                change,
+                path,
+                contents,
+            } => {
+                let path = self.path_pattern(path, scope, bound);
+                if let Some(c) = contents {
+                    self.value_pattern(c, scope, bound, "contents");
+                }
+                EffectDefKind::File {
+                    change: *change,
+                    path: path?,
+                    contents: contents.clone(),
+                }
+            }
+            EffectKind::Http {
+                method,
+                path,
+                destination,
+                body,
+            } => {
+                let path = self.path_pattern(path, scope, bound);
+                let destination = self.destination(destination, true);
+                if let Some(b) = body {
+                    self.value_pattern(b, scope, bound, "a body");
+                }
+                EffectDefKind::Http {
+                    method: method.name.clone(),
+                    path: path?,
+                    destination: destination?,
+                    body: body.clone(),
+                }
+            }
+            EffectKind::Connection {
+                destination,
+                contents,
+            } => {
+                let destination = self.destination(destination, false);
+                if let Some(c) = contents {
+                    self.value_pattern(c, scope, bound, "contents");
+                }
+                EffectDefKind::Connection {
+                    destination: destination?,
+                    contents: contents.clone(),
+                }
+            }
+        };
+        self.no_shadowing(&bound[start..], params);
+        if self.errors.len() > errors {
+            return None;
+        }
+        Some(EffectDef {
+            kind,
+            where_: e.where_.clone(),
+        })
+    }
+
+    /// Reports names bound in a pattern that are already arguments, states or `random` definitions.
+    fn no_shadowing(&mut self, bound: &[(String, Ty, Span)], params: &BTreeMap<String, Ty>) {
+        for (n, _, span) in bound {
+            if params.contains_key(n) || self.states.contains_key(n) || self.randoms.contains_key(n)
+            {
+                self.errors.push(Diagnostic::new(
+                    span.clone(),
+                    format!("`{n}` is already defined; choose another name for this value"),
+                ));
+            }
+        }
+    }
+
+    /// Binds `id` as text in a pattern.
+    fn bind_text(&mut self, id: &Ident, bound: &mut Vec<(String, Ty, Span)>) {
+        if bound.iter().any(|(n, _, _)| *n == id.name) {
+            self.error(
+                id.span.clone(),
+                format!("`{}` is bound twice in this rule", id.name),
+            );
+        } else {
+            bound.push((id.name.clone(), Ty::Text, id.span.clone()));
+        }
+    }
+
+    /// Checks a string pattern's parts: `{any name}` binds text, any other `{…}` inserts a value.
+    fn text_pattern(&mut self, e: &Expr, scope: &Scope, bound: &mut Vec<(String, Ty, Span)>) {
+        let ExprKind::Str(parts) = &e.kind else {
+            unreachable!("a string pattern")
+        };
+        let mut after_any = false;
+        for part in parts {
+            match part {
+                StrPart::Interp(x) => match &x.kind {
+                    ExprKind::Any(id) => {
+                        if after_any {
+                            self.error(
+                                x.span.clone(),
+                                "two `{any …}` side by side cannot be told apart; put text between them",
+                            );
+                        }
+                        self.bind_text(id, bound);
+                        after_any = true;
+                    }
+                    _ => {
+                        let ty = self.infer(x, scope);
+                        if matches!(self.resolve(&ty), Ty::Map(..) | Ty::Set(_)) {
+                            let found = self.describe(&ty);
+                            self.error(
+                                x.span.clone(),
+                                format!("a value in text is text or an integer; this is {found}"),
+                            );
+                        } else {
+                            self.wire(ty, x);
+                        }
+                        after_any = false;
+                    }
+                },
+                StrPart::Lit(_) => after_any = false,
+            }
+        }
+    }
+
+    /// Checks a file's or a request's path (ADR 0021): an absolute path, with `{…}`, `{any name}` within a
+    /// segment, and a final `/...` for anything below.
+    fn path_pattern(
+        &mut self,
+        e: &Expr,
+        scope: &Scope,
+        bound: &mut Vec<(String, Ty, Span)>,
+    ) -> Option<PathPattern> {
+        let ExprKind::Str(parts) = &e.kind else {
+            self.infer(e, scope);
+            self.error(
+                e.span.clone(),
+                "a path is a string, such as \"/data/{any name}\"",
+            );
+            return None;
+        };
+        if !matches!(parts.first(), Some(StrPart::Lit(s)) if s.starts_with('/')) {
+            self.error(e.span.clone(), "a path starts with `/`");
+        }
+        self.text_pattern(e, scope, bound);
+        let mut parts = parts.clone();
+        let mut rest = false;
+        if let Some(StrPart::Lit(s)) = parts.last_mut()
+            && s.ends_with("/...")
+        {
+            s.truncate(s.len() - "...".len());
+            rest = true;
+        }
+        Some(PathPattern { parts, rest })
+    }
+
+    /// Checks a file's contents or a request's body: text, possibly with `{any name}`, or a JSON pattern.
+    fn value_pattern(
+        &mut self,
+        e: &Expr,
+        scope: &Scope,
+        bound: &mut Vec<(String, Ty, Span)>,
+        what: &str,
+    ) {
+        if is_json(e) {
+            self.json(e, scope, Some(bound));
+        } else if binds_in_text(e) {
+            self.text_pattern(e, scope, bound);
+        } else {
+            let ty = self.infer(e, scope);
+            if !self.unify(&ty, &Ty::Text) {
+                let found = self.describe(&ty);
+                self.error(
+                    e.span.clone(),
+                    format!("{what} is text or a JSON pattern; this is {found}"),
+                );
+            }
+        }
+    }
+
+    /// A destination written literally: `"<host>:<port>"`.
+    fn destination(&mut self, e: &Expr, http: bool) -> Option<String> {
+        const HELP: &str = "a destination is a host name or an IPv4 address and a port, written out, such as \"hooks.test:80\"";
+        let text = match &e.kind {
+            ExprKind::Str(parts) if parts.iter().all(|p| matches!(p, StrPart::Lit(_))) => parts
+                .iter()
+                .map(|p| match p {
+                    StrPart::Lit(s) => s.as_str(),
+                    StrPart::Interp(_) => unreachable!(),
+                })
+                .collect::<String>(),
+            _ => {
+                self.error(e.span.clone(), HELP);
+                return None;
+            }
+        };
+        let parsed = text.rsplit_once(':').and_then(|(host, port)| {
+            let ok = !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+            let port = port.parse::<u16>().ok()?;
+            ok.then(|| (host.to_ascii_lowercase(), port))
+        });
+        let Some((host, port)) = parsed else {
+            self.error(e.span.clone(), HELP);
+            return None;
+        };
+        self.destinations.push((
+            Destination {
+                host: host.clone(),
+                port,
+                http,
+            },
+            e.span.clone(),
+        ));
+        Some(format!("{host}:{port}"))
     }
 
     /// Checks a JSON value: a request's body, or with `bound`, a response pattern whose `any` names are

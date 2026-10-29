@@ -5,6 +5,7 @@ use pbt_dsl::Spec;
 
 const KV_STORE: &str = include_str!("../../../corpus/kv-store/kv-store.pbt");
 const ACCOUNTS: &str = include_str!("../../../corpus/accounts/accounts.pbt");
+const ATTACHMENTS: &str = include_str!("../../../corpus/attachments/attachments.pbt");
 
 /// The rendered errors after replacing `from` with `to` in the specification `src`, named `name`.
 fn errors_in(name: &str, src: &str, from: &str, to: &str) -> String {
@@ -25,6 +26,45 @@ fn accounts_errors(from: &str, to: &str) -> String {
 fn corpus_specifications_are_correct() {
     Spec::parse("kv-store.pbt", KV_STORE).unwrap();
     Spec::parse("accounts.pbt", ACCOUNTS).unwrap();
+    Spec::parse("attachments.pbt", ATTACHMENTS).unwrap();
+}
+
+fn attachments_errors(from: &str, to: &str) -> String {
+    errors_in("attachments.pbt", ATTACHMENTS, from, to)
+}
+
+#[test]
+fn effect_errors() {
+    for (from, to, first_line) in [
+        (
+            r#"on "hooks.test:80" with body {"event": "created""#,
+            r#"on "hooks.test" with body {"event": "created""#,
+            r#"attachments.pbt:28:35: error: a destination is a host name or an IPv4 address and a port, written out, such as "hooks.test:80""#,
+        ),
+        (
+            r#"expect file created at "/data/{any name}""#,
+            r#"expect file created at "data/{any name}""#,
+            "attachments.pbt:27:28: error: a path starts with `/`",
+        ),
+        (
+            r#"expect file deleted at "/data/{files[key]}""#,
+            r#"expect connection on "hooks.test:80""#,
+            r#"attachments.pbt:56:26: error: "hooks.test:80" is expected with both `expect http` and `expect connection`; a destination is HTTP or not, in the whole specification"#,
+        ),
+        (
+            "otherwise         -> expect status 404, body \"\"\n  afterwards key not in store",
+            "otherwise         -> expect status 404, body \"\"\n  expect file created at \"/x/{any n}\"\n  afterwards key not in store",
+            "attachments.pbt:60:3: error: an effect line outside the `when` rules applies to every rule, so it cannot bind a value with `any`; move it into the rules that use the value",
+        ),
+        (
+            "when store[key] = value -> expect status 200, body \"\"",
+            "when store[key] = value -> expect file changed at \"/a\"",
+            "attachments.pbt:31:37: error: a rule written on one line expects only the response; put effects in a block, after its `expect` line",
+        ),
+    ] {
+        let errors = attachments_errors(from, to);
+        assert_eq!(errors.lines().next(), Some(first_line), "{errors}");
+    }
 }
 
 #[test]
@@ -286,7 +326,7 @@ fn one_of_a_random() {
 fn rule_block_without_expect() {
     assert_eq!(
         accounts_errors("    expect status 204\n", ""),
-        "accounts.pbt:85:3: error: this rule's block needs an `expect` line\n   |\n85 |   otherwise               -> {\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:85:3: error: this rule's block needs an `expect` line for the response\n   |\n85 |   otherwise               -> {\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
     );
 }
 

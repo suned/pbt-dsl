@@ -10,8 +10,12 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pbt_agent_proto::{CONTROL_PORT, FORWARD_PORT, Reply, Request};
+use std::collections::BTreeMap;
+
+use pbt_agent_proto::{CONTROL_PORT, Change, FORWARD_PORT, FileEffect, Reply, Request, Version};
+pub use pbt_net::Endpoint;
 use pbt_net::{Mock, Network, Outbound};
+use pbt_runner::{Effect, FileChange};
 
 /// What every VM of one kind is booted from.
 #[derive(Debug, Clone)]
@@ -51,12 +55,15 @@ pub struct Vm {
     dir: PathBuf,
     network: Network,
     agent: Option<Agent>,
+    /// What `effects` last saw: the agent's file list and the number of connections, or `None` before the
+    /// first call.
+    seen: Option<(Vec<FileEffect>, usize)>,
 }
 
 impl Vm {
     /// Boots a fresh VM and waits until its agent answers.
     pub fn boot(config: &VmConfig, mocks: Vec<Mock>) -> io::Result<Vm> {
-        let mut vm = Vm::launch(config, mocks)?;
+        let mut vm = Vm::launch(config, mocks, Vec::new())?;
         vm.control("start")?;
         vm.wait_for_agent(Duration::from_secs(10))?;
         Ok(vm)
@@ -94,16 +101,22 @@ impl Vm {
         vm.save(state)
     }
 
-    /// Starts a VM from a saved state, resumes it, and waits until its agent answers.
-    pub fn restore(config: &VmConfig, state: &Path, mocks: Vec<Mock>) -> io::Result<Vm> {
-        let mut vm = Vm::launch(config, mocks)?;
+    /// Starts a VM from a saved state, resumes it, and waits until its agent answers. Connections to
+    /// `endpoints` are accepted (ADR 0021).
+    pub fn restore(
+        config: &VmConfig,
+        state: &Path,
+        mocks: Vec<Mock>,
+        endpoints: Vec<Endpoint>,
+    ) -> io::Result<Vm> {
+        let mut vm = Vm::launch(config, mocks, endpoints)?;
         vm.control(&format!("restore {}", state.display()))?;
         vm.control("resume")?;
         vm.wait_for_agent(Duration::from_secs(10))?;
         Ok(vm)
     }
 
-    fn launch(config: &VmConfig, mocks: Vec<Mock>) -> io::Result<Vm> {
+    fn launch(config: &VmConfig, mocks: Vec<Mock>, endpoints: Vec<Endpoint>) -> io::Result<Vm> {
         // Unix socket paths are limited to 104 bytes on macOS, so keep the directory short.
         let dir = PathBuf::from(format!(
             "/tmp/pbt-vm-{}-{}",
@@ -112,7 +125,7 @@ impl Vm {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let network = Network::start(&dir.join("net"), mocks)?;
+        let network = Network::start(&dir.join("net"), mocks, endpoints)?;
         let mut child = Command::new(&config.vmm)
             .arg("--kernel")
             .arg(&config.kernel)
@@ -160,6 +173,7 @@ impl Vm {
             dir,
             network,
             agent: None,
+            seen: None,
         })
     }
 
@@ -230,6 +244,14 @@ impl Vm {
         self.network.outbound()
     }
 
+    /// The agent's list of the files changed since boot.
+    fn file_list(&mut self) -> io::Result<Vec<FileEffect>> {
+        match self.agent().request(&Request::FileEffects)? {
+            Reply::FileEffects { effects } => Ok(effects),
+            other => Err(io::Error::other(format!("file effects: {other:?}"))),
+        }
+    }
+
     pub fn pause(&mut self) -> io::Result<()> {
         self.control("pause")
     }
@@ -265,6 +287,100 @@ impl pbt_runner::Sut for Vm {
         })?;
         expect_done(self.agent().request(&Request::SetClock { unix_ns })?)
     }
+
+    /// The files changed since the previous call, by comparing the agent's lists, with the contents of
+    /// those that exist; then the connections made since. The first call only takes the baseline.
+    fn effects(&mut self) -> io::Result<Option<Vec<Effect>>> {
+        let files = self.file_list()?;
+        let connections = self.network.connections();
+        let Some((before, seen)) = self.seen.replace((files.clone(), connections.len())) else {
+            return Ok(Some(Vec::new()));
+        };
+        let changed = file_changes(&before, &files);
+        let readable: Vec<String> = changed
+            .iter()
+            .filter(|(_, c)| *c != FileChange::Deleted)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let mut contents = if readable.is_empty() {
+            Vec::new()
+        } else {
+            match self.agent().request(&Request::ReadFiles {
+                paths: readable.clone(),
+            })? {
+                Reply::Files { contents } => readable.into_iter().zip(contents).collect(),
+                other => return Err(io::Error::other(format!("read files: {other:?}"))),
+            }
+        };
+        let mut effects: Vec<Effect> = changed
+            .into_iter()
+            .map(|(path, change)| {
+                let contents = match contents.iter().position(|(p, _)| *p == path) {
+                    Some(i) => contents.remove(i).1,
+                    None => None,
+                };
+                Effect::File {
+                    path: format!("/{path}"),
+                    change,
+                    contents,
+                }
+            })
+            .collect();
+        effects.extend(
+            connections
+                .into_iter()
+                .skip(seen)
+                .map(|c| Effect::Connection {
+                    destination: c.destination,
+                    received: c.received,
+                }),
+        );
+        Ok(Some(effects))
+    }
+}
+
+/// How each file changed between two of the agent's lists (ADR 0021). A list holds the files that differ
+/// from the image: a file not in a list is as the image has it.
+fn file_changes(before: &[FileEffect], after: &[FileEffect]) -> Vec<(String, FileChange)> {
+    #[derive(PartialEq)]
+    enum State {
+        Absent,
+        AsInImage,
+        Present(Option<Version>),
+    }
+    let index = |list: &[FileEffect]| -> BTreeMap<String, FileEffect> {
+        list.iter().map(|e| (e.path.clone(), e.clone())).collect()
+    };
+    let (before, after) = (index(before), index(after));
+    let state =
+        |list: &BTreeMap<String, FileEffect>, path: &str, in_image: bool| match list.get(path) {
+            Some(e) if e.change == Change::Deleted => State::Absent,
+            Some(e) => State::Present(e.version),
+            None if in_image => State::AsInImage,
+            None => State::Absent,
+        };
+    let paths: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut changes = Vec::new();
+    for path in paths {
+        // A file the image has is `modified` or `deleted` in a list, never `created`.
+        let in_image = before
+            .get(path)
+            .or_else(|| after.get(path))
+            .is_some_and(|e| e.change != Change::Created);
+        let (b, a) = (
+            state(&before, path, in_image),
+            state(&after, path, in_image),
+        );
+        let change = match (&b, &a) {
+            (State::Absent, State::Absent) => continue,
+            (State::Absent, _) => FileChange::Created,
+            (_, State::Absent) => FileChange::Deleted,
+            (b, a) if b == a => continue,
+            _ => FileChange::Changed,
+        };
+        changes.push((path.clone(), change));
+    }
+    changes
 }
 
 impl Drop for Vm {
@@ -321,5 +437,54 @@ fn expect_done(reply: Reply) -> io::Result<()> {
     match reply {
         Reply::Done => Ok(()),
         other => Err(io::Error::other(format!("{other:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, change: Change, inode: u64) -> FileEffect {
+        FileEffect {
+            path: path.into(),
+            change,
+            version: (change != Change::Deleted).then_some(Version {
+                inode,
+                size: 0,
+                mtime_ns: 0,
+                ctime_ns: 0,
+            }),
+        }
+    }
+
+    #[test]
+    fn compares_two_lists_of_changes_since_boot() {
+        let before = [
+            entry("data/a", Change::Created, 1),
+            entry("data/b", Change::Created, 2),
+            entry("etc/conf", Change::Modified, 3),
+            entry("etc/gone", Change::Deleted, 0),
+        ];
+        let after = [
+            // `a` written again: a new inode.
+            entry("data/a", Change::Created, 4),
+            // `b` deleted: it was not in the image, so it leaves the list.
+            entry("etc/conf", Change::Modified, 3),
+            entry("etc/gone", Change::Modified, 5),
+            entry("data/c", Change::Created, 6),
+            // A file of the image, deleted.
+            entry("usr/old", Change::Deleted, 0),
+        ];
+        assert_eq!(
+            file_changes(&before, &after),
+            vec![
+                ("data/a".into(), FileChange::Changed),
+                ("data/b".into(), FileChange::Deleted),
+                ("data/c".into(), FileChange::Created),
+                ("etc/gone".into(), FileChange::Created),
+                ("usr/old".into(), FileChange::Deleted),
+            ]
+        );
+        assert_eq!(file_changes(&after, &after), vec![]);
     }
 }

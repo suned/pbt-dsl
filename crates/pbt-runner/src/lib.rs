@@ -34,6 +34,63 @@ pub trait Sut {
         let _ = unix_ms;
         Ok(())
     }
+
+    /// The effects the SUT has had since the previous call, or since it was ready (ADR 0021). `None` for a
+    /// SUT whose effects cannot be observed; `pbt run` refuses a specification that expects effects
+    /// without isolation.
+    fn effects(&mut self) -> io::Result<Option<Vec<Effect>>> {
+        Ok(None)
+    }
+}
+
+/// Something a SUT did outside its responses (ADR 0021).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// A file created, changed or deleted, by its absolute path in the SUT's filesystem. `contents` is the
+    /// file afterwards, when it exists and could be read.
+    File {
+        path: String,
+        change: FileChange,
+        contents: Option<Vec<u8>>,
+    },
+    /// An outbound TCP connection, to `destination`: `<host>:<port>`, with the host name the SUT looked up
+    /// or the address it connected to.
+    Connection {
+        destination: String,
+        received: Received,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChange {
+    Created,
+    Changed,
+    Deleted,
+}
+
+impl FileChange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileChange::Created => "created",
+            FileChange::Changed => "changed",
+            FileChange::Deleted => "deleted",
+        }
+    }
+}
+
+/// What the framework read on a connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Received {
+    /// Nothing: the destination is not one the specification expects, so the connection was refused.
+    Refused,
+    /// An HTTP request, on a connection to an HTTP destination.
+    Http {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+    },
+    /// The bytes sent until the SUT closed its side, on a connection to any other expected destination.
+    Bytes(Vec<u8>),
 }
 
 #[derive(Debug)]

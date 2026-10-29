@@ -121,13 +121,15 @@ pub struct Stmt {
 pub enum StmtKind {
     Request(Request),
     Expect(Expect),
+    /// An `expect` line for an effect (ADR 0021).
+    Effect(Effect),
     When(Expr, Outcome),
     Otherwise(Outcome),
     Afterwards(Post),
 }
 
-/// What follows a rule's `->`: one `expect` line, or a block with an `expect` and `afterwards` lines that
-/// apply only when the rule matched (ADR 0015).
+/// What follows a rule's `->`: one `expect` line, or a block with an `expect` line, effect lines and
+/// `afterwards` lines that apply only when the rule matched (ADR 0015, 0021).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Line(Expect),
@@ -165,6 +167,36 @@ pub enum RequestForm {
 pub struct Expect {
     pub fields: Vec<(Ident, Expr)>,
     pub where_: Option<Expr>,
+}
+
+/// An `expect` line for something the service does outside its response (ADR 0021), with an optional
+/// `where` on what its patterns bind.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Effect {
+    pub kind: EffectKind,
+    pub where_: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EffectKind {
+    /// `expect file <created|changed|deleted> at <path>[, contents <value>]`
+    File {
+        change: pbt_runner::FileChange,
+        path: Expr,
+        contents: Option<Expr>,
+    },
+    /// `expect http <METHOD> <path> on <destination> [with body <value>]`
+    Http {
+        method: Ident,
+        path: Expr,
+        destination: Expr,
+        body: Option<Expr>,
+    },
+    /// `expect connection on <destination>[, contents <value>]`
+    Connection {
+        destination: Expr,
+        contents: Option<Expr>,
+    },
 }
 
 /// One alternative of a `random` definition.

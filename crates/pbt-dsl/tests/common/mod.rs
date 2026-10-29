@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Write};
 
-use pbt_runner::{Stream, Sut};
+use pbt_runner::{Effect, Stream, Sut};
 
 /// A fake service: answers a request with a status and a body.
 pub trait Handler: Clone + Send + 'static {
@@ -11,6 +11,11 @@ pub trait Handler: Clone + Send + 'static {
     /// The service's clock is set to `unix_ms` before a request (ADR 0020).
     fn set_clock(&self, unix_ms: i64) {
         let _ = unix_ms;
+    }
+
+    /// The effects since the previous call, for a fake whose effects are observed (ADR 0021).
+    fn effects(&self) -> Option<Vec<Effect>> {
+        None
     }
 }
 
@@ -29,6 +34,10 @@ impl<H: Handler> Sut for Fake<H> {
     fn set_clock(&mut self, unix_ms: i64) -> io::Result<()> {
         self.0.set_clock(unix_ms);
         Ok(())
+    }
+
+    fn effects(&mut self) -> io::Result<Option<Vec<Effect>>> {
+        Ok(self.0.effects())
     }
 }
 

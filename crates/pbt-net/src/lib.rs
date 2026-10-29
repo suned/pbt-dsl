@@ -1,9 +1,16 @@
-//! Host-side network handling for a SUT VM (ADR 0007).
+//! Host-side network handling for a SUT VM (ADR 0007, 0021).
 //!
 //! The VM driver delivers the guest's Ethernet frames as datagrams on a Unix socket. This crate records
-//! every outbound connection attempt the guest makes, and answers connections to mocked endpoints with a
-//! user-space TCP/IP stack (smoltcp) that acts as the guest's gateway at 10.0.2.2. Connections to endpoints
-//! without a mock are refused.
+//! every outbound connection attempt the guest makes, and acts as the guest's gateway at 10.0.2.2 with a
+//! user-space TCP/IP stack (smoltcp):
+//!
+//! - it answers every name the guest looks up (DNS on port 53) with an address of its own, so that
+//!   connections are recorded by the name the guest looked up;
+//! - it accepts connections to the endpoints it is given: for an HTTP endpoint it reads one request and
+//!   answers `204 No Content`, for any other it reads until the guest closes its side;
+//! - it answers connections to mocks, by address, with a fixed reply (the virtualization tests' mocks).
+//!
+//! Connections anywhere else are refused.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -15,17 +22,25 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant as StdInstant};
 
+pub use pbt_runner::Received;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
-use smoltcp::socket::tcp;
+use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IpAddress, IpCidr,
     IpListenEndpoint, IpProtocol, Ipv4Packet, TcpPacket, UdpPacket,
 };
 
-/// The host's address on the guest network, and the guest's default gateway.
+/// The host's address on the guest network, the guest's default gateway and its name server.
 pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+
+/// The port the gateway answers name lookups on.
+const DNS_PORT: u16 = 53;
+
+/// The first address handed out for a name: the benchmarking range 198.18.0.0/15 (RFC 2544), which no
+/// real host has.
+const FIRST_NAME_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Protocol {
@@ -33,7 +48,8 @@ pub enum Protocol {
     Udp,
 }
 
-/// One outbound connection attempt (a TCP SYN) or datagram (UDP) from the guest.
+/// One outbound connection attempt (a TCP SYN) or datagram (UDP) from the guest. Name lookups are not
+/// included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Outbound {
     pub protocol: Protocol,
@@ -48,26 +64,49 @@ pub struct Mock {
     pub reply: Vec<u8>,
 }
 
+/// A destination whose connections are accepted (ADR 0021): a host name or an IPv4 address, and a port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: u16,
+    /// Whether the guest speaks HTTP to it: one request is read and answered `204 No Content`.
+    pub http: bool,
+}
+
+/// One outbound TCP connection, and what was read on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    /// `<host>:<port>`, with the name the guest looked up, or the address when it looked up none.
+    pub destination: String,
+    pub received: Received,
+}
+
 /// The network of one VM. Dropping it stops the network thread.
 pub struct Network {
-    log: Arc<Mutex<Vec<Outbound>>>,
+    log: Arc<Mutex<Log>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Log {
+    outbound: Vec<Outbound>,
+    connections: Vec<Connection>,
 }
 
 impl Network {
     /// Binds the framework's frame socket at `path` and serves it on a thread. The VM driver connects to it
     /// from `<path>.vmm`.
-    pub fn start(path: &Path, mocks: Vec<Mock>) -> io::Result<Network> {
+    pub fn start(path: &Path, mocks: Vec<Mock>, endpoints: Vec<Endpoint>) -> io::Result<Network> {
         let _ = std::fs::remove_file(path);
         let socket = UnixDatagram::bind(path)?;
         socket.set_read_timeout(Some(Duration::from_millis(2)))?;
         let peer = PathBuf::from(format!("{}.vmm", path.display()));
-        let log = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::new(Mutex::new(Log::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let (log, stop) = (log.clone(), stop.clone());
-            thread::spawn(move || run(socket, peer, mocks, log, stop))
+            thread::spawn(move || run(socket, peer, mocks, endpoints, log, stop))
         };
         Ok(Network {
             log,
@@ -78,7 +117,12 @@ impl Network {
 
     /// The outbound connection attempts so far, in order, each recorded once.
     pub fn outbound(&self) -> Vec<Outbound> {
-        self.log.lock().expect("network log").clone()
+        self.log.lock().expect("network log").outbound.clone()
+    }
+
+    /// The outbound TCP connections so far, in order, with what has been read on each.
+    pub fn connections(&self) -> Vec<Connection> {
+        self.log.lock().expect("network log").connections.clone()
     }
 }
 
@@ -139,17 +183,60 @@ impl phy::TxToken for TxToken<'_> {
     }
 }
 
-/// A connection to a mock, from accept to close.
-struct MockConnection {
-    reply: Vec<u8>,
-    replied: bool,
+/// How a connection the gateway accepted is served.
+enum Serve {
+    /// Read until the guest closes its side, then send the reply and close.
+    Mock(Vec<u8>),
+    /// Read one HTTP request, then answer `204 No Content` and close.
+    Http,
+    /// Read until the guest closes its side, then close.
+    Bytes,
+}
+
+/// A connection the gateway accepted, from listen to close.
+struct Accepted {
+    serve: Serve,
+    destination: SocketAddrV4,
+    /// The connection's entry in the log.
+    entry: usize,
+    read: Vec<u8>,
+    done: bool,
+}
+
+/// The names the guest has looked up, and the address each was given.
+struct Names {
+    by_address: HashMap<Ipv4Addr, String>,
+    by_name: HashMap<String, Ipv4Addr>,
+    next: u32,
+}
+
+impl Names {
+    fn address(&mut self, name: &str) -> Ipv4Addr {
+        if let Some(&a) = self.by_name.get(name) {
+            return a;
+        }
+        let a = Ipv4Addr::from(self.next);
+        self.next += 1;
+        self.by_name.insert(name.to_string(), a);
+        self.by_address.insert(a, name.to_string());
+        a
+    }
+
+    /// The host as the guest named it: the name it looked up for this address, or the address.
+    fn host(&self, address: Ipv4Addr) -> String {
+        self.by_address
+            .get(&address)
+            .cloned()
+            .unwrap_or_else(|| address.to_string())
+    }
 }
 
 fn run(
     socket: UnixDatagram,
     peer: PathBuf,
     mocks: Vec<Mock>,
-    log: Arc<Mutex<Vec<Outbound>>>,
+    endpoints: Vec<Endpoint>,
+    log: Arc<Mutex<Log>>,
     stop: Arc<AtomicBool>,
 ) {
     let mut device = Frames {
@@ -171,7 +258,7 @@ fn run(
             .expect("one address");
     });
     // With AnyIP and a default route through our own address, the stack accepts packets for any
-    // destination, so mocks can stand in for any host.
+    // destination, so that the gateway can stand in for any host.
     iface.set_any_ip(true);
     iface
         .routes_mut()
@@ -180,46 +267,82 @@ fn run(
 
     let mocks: HashMap<SocketAddrV4, Vec<u8>> =
         mocks.into_iter().map(|m| (m.endpoint, m.reply)).collect();
+    let mut names = Names {
+        by_address: HashMap::new(),
+        by_name: HashMap::new(),
+        next: u32::from(FIRST_NAME_ADDRESS),
+    };
     let mut sockets = SocketSet::new(Vec::new());
+    let dns = sockets.add(udp::Socket::new(
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 8192]),
+        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 8192]),
+    ));
+    sockets
+        .get_mut::<udp::Socket>(dns)
+        .bind((IpAddress::Ipv4(GATEWAY), DNS_PORT))
+        .expect("bind the name server");
+    // The socket listening for the next connection to each destination.
     let mut listening: HashMap<SocketAddrV4, SocketHandle> = HashMap::new();
-    let mut connections: HashMap<SocketHandle, MockConnection> = HashMap::new();
+    let mut accepted: HashMap<SocketHandle, Accepted> = HashMap::new();
     let mut seen: HashSet<(u16, Outbound)> = HashSet::new();
     let mut buf = vec![0; 65536];
 
     while !stop.load(Ordering::SeqCst) {
         while let Ok(n) = device.socket.recv(&mut buf) {
             let frame = buf[..n].to_vec();
-            if let Some((source_port, outbound)) = outbound_of(&frame) {
-                if seen.insert((source_port, outbound)) {
-                    log.lock().expect("network log").push(outbound);
-                }
-                // Listen just before the SYN reaches the stack, so that every connection to a mock finds
-                // a listening socket.
-                if let (Protocol::Tcp, Some(reply)) =
-                    (outbound.protocol, mocks.get(&outbound.destination))
-                    && !listening.contains_key(&outbound.destination)
-                {
-                    let handle = sockets.add(tcp::Socket::new(
-                        tcp::SocketBuffer::new(vec![0; 65536]),
-                        tcp::SocketBuffer::new(vec![0; 65536]),
-                    ));
+            if let Some((source_port, outbound)) = outbound_of(&frame)
+                && outbound.destination != SocketAddrV4::new(GATEWAY, DNS_PORT)
+                && seen.insert((source_port, outbound))
+            {
+                let mut log = log.lock().expect("network log");
+                log.outbound.push(outbound);
+                if outbound.protocol == Protocol::Tcp {
                     let dest = outbound.destination;
-                    let endpoint = IpListenEndpoint {
-                        addr: Some(IpAddress::Ipv4(*dest.ip())),
-                        port: dest.port(),
+                    let host = names.host(*dest.ip());
+                    log.connections.push(Connection {
+                        destination: format!("{host}:{}", dest.port()),
+                        received: Received::Refused,
+                    });
+                    let entry = log.connections.len() - 1;
+                    let serve = if let Some(reply) = mocks.get(&dest) {
+                        Some(Serve::Mock(reply.clone()))
+                    } else {
+                        endpoints
+                            .iter()
+                            .find(|e| e.host == host && e.port == dest.port())
+                            .map(|e| if e.http { Serve::Http } else { Serve::Bytes })
                     };
-                    sockets
-                        .get_mut::<tcp::Socket>(handle)
-                        .listen(endpoint)
-                        .expect("listen");
-                    listening.insert(dest, handle);
-                    connections.insert(
-                        handle,
-                        MockConnection {
-                            reply: reply.clone(),
-                            replied: false,
-                        },
-                    );
+                    // Listen just before the SYN reaches the stack, so that the connection finds a
+                    // listening socket. Without one, the stack refuses it.
+                    if let Some(serve) = serve {
+                        let handle = sockets.add(tcp::Socket::new(
+                            tcp::SocketBuffer::new(vec![0; 65536]),
+                            tcp::SocketBuffer::new(vec![0; 65536]),
+                        ));
+                        let endpoint = IpListenEndpoint {
+                            addr: Some(IpAddress::Ipv4(*dest.ip())),
+                            port: dest.port(),
+                        };
+                        sockets
+                            .get_mut::<tcp::Socket>(handle)
+                            .listen(endpoint)
+                            .expect("listen");
+                        if let Some(old) = listening.insert(dest, handle) {
+                            // A socket still listening for an earlier SYN to the same destination.
+                            accepted.remove(&old);
+                            sockets.remove(old);
+                        }
+                        accepted.insert(
+                            handle,
+                            Accepted {
+                                serve,
+                                destination: dest,
+                                entry,
+                                read: Vec::new(),
+                                done: false,
+                            },
+                        );
+                    }
                 }
             }
             device.received.push_back(frame);
@@ -227,29 +350,158 @@ fn run(
 
         iface.poll(now(), &mut device, &mut sockets);
 
+        let socket = sockets.get_mut::<udp::Socket>(dns);
+        while let Ok((query, meta)) = socket.recv() {
+            if let Some(answer) = answer_lookup(query, &mut names) {
+                let _ = socket.send_slice(&answer, meta.endpoint);
+            }
+        }
+
         let mut finished = Vec::new();
-        for (&handle, conn) in connections.iter_mut() {
+        for (&handle, conn) in accepted.iter_mut() {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
+            if socket.state() != tcp::State::Listen
+                && listening.get(&conn.destination) == Some(&handle)
+            {
+                listening.remove(&conn.destination);
+            }
             while socket.can_recv() {
-                let _ = socket.recv(|data| (data.len(), ()));
+                let _ = socket.recv(|data| {
+                    conn.read.extend_from_slice(data);
+                    (data.len(), ())
+                });
             }
-            // The guest has sent its whole request once it closes its side.
-            if !conn.replied && socket.state() == tcp::State::CloseWait {
-                let _ = socket.send_slice(&conn.reply);
-                socket.close();
-                conn.replied = true;
+            let closed_by_guest = socket.state() == tcp::State::CloseWait;
+            if !conn.done {
+                let received = match &conn.serve {
+                    Serve::Mock(reply) if closed_by_guest => {
+                        let _ = socket.send_slice(reply);
+                        Some(Received::Bytes(conn.read.clone()))
+                    }
+                    Serve::Bytes if closed_by_guest => Some(Received::Bytes(conn.read.clone())),
+                    Serve::Http => match http_request(&conn.read, closed_by_guest) {
+                        Some((method, path, body)) => {
+                            let _ = socket.send_slice(
+                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            Some(Received::Http { method, path, body })
+                        }
+                        None => None,
+                    },
+                    _ => None,
+                };
+                if let Some(received) = received {
+                    log.lock().expect("network log").connections[conn.entry].received = received;
+                    socket.close();
+                    conn.done = true;
+                }
             }
-            if socket.state() == tcp::State::Closed && conn.replied {
+            // A socket waiting out TIME-WAIT has nothing more to do for the guest.
+            if conn.done && matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) {
                 finished.push(handle);
             }
         }
         for handle in finished {
-            connections.remove(&handle);
+            accepted.remove(&handle);
             sockets.remove(handle);
-            listening.retain(|_, h| *h != handle);
         }
         iface.poll(now(), &mut device, &mut sockets);
     }
+}
+
+/// The method, path and body of an HTTP/1.1 request, once all of it has been read: the head, and a body
+/// of `Content-Length` bytes or in chunks. When the guest has closed its side, what was read is all there
+/// is.
+fn http_request(read: &[u8], closed: bool) -> Option<(String, String, Vec<u8>)> {
+    let end = read.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&read[..end]);
+    let mut lines = head.split("\r\n");
+    let mut words = lines.next()?.split(' ');
+    let (method, path) = (words.next()?.to_string(), words.next()?.to_string());
+    let header = |name: &str| {
+        head.split("\r\n").skip(1).find_map(|l| {
+            let (n, v) = l.split_once(':')?;
+            n.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| v.trim().to_string())
+        })
+    };
+    let rest = &read[end + 4..];
+    let body = if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        match dechunk(rest) {
+            Some(body) => body,
+            None if closed => rest.to_vec(),
+            None => return None,
+        }
+    } else {
+        let length = header("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        if rest.len() < length && !closed {
+            return None;
+        }
+        rest[..length.min(rest.len())].to_vec()
+    };
+    Some((method, path, body))
+}
+
+/// A chunked body, once its last chunk has been read.
+fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = String::from_utf8_lossy(&data[..line_end]);
+        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            return Some(body);
+        }
+        if data.len() < size + 2 {
+            return None;
+        }
+        body.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+}
+
+/// The answer to a DNS query: for an `A` question, an address of the gateway's own for the name; for any
+/// other question, no records. `None` for what is not a query.
+fn answer_lookup(query: &[u8], names: &mut Names) -> Option<Vec<u8>> {
+    if query.len() < 12 || query[2] & 0x80 != 0 || u16::from_be_bytes([query[4], query[5]]) != 1 {
+        return None;
+    }
+    let mut labels = Vec::new();
+    let mut i = 12;
+    loop {
+        let len = *query.get(i)? as usize;
+        i += 1;
+        if len == 0 {
+            break;
+        }
+        if len & 0xc0 != 0 {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(query.get(i..i + len)?).to_ascii_lowercase());
+        i += len;
+    }
+    let question_end = i + 4;
+    let qtype = u16::from_be_bytes([*query.get(i)?, *query.get(i + 1)?]);
+    let question = query.get(12..question_end)?;
+    let a = qtype == 1;
+
+    let mut answer = Vec::with_capacity(question_end + 16);
+    answer.extend_from_slice(&query[..2]);
+    // A response, recursion desired and available, no error.
+    answer.extend_from_slice(&[0x81, 0x80]);
+    answer.extend_from_slice(&[0, 1, 0, u8::from(a), 0, 0, 0, 0]);
+    answer.extend_from_slice(question);
+    if a {
+        let address = names.address(&labels.join("."));
+        // The name, by a pointer to the question; type A, class IN, a TTL of 60 s, and four bytes.
+        answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        answer.extend_from_slice(&address.octets());
+    }
+    Some(answer)
 }
 
 /// The source port and destination of an outbound TCP SYN or UDP datagram.
@@ -286,5 +538,61 @@ fn outbound_of(frame: &[u8]) -> Option<(u16, Outbound)> {
             ))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_an_http_request_once_its_body_is_complete() {
+        let head = b"POST /events HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n";
+        let mut read = head.to_vec();
+        read.extend_from_slice(b"ab");
+        assert_eq!(http_request(&read, false), None);
+        read.extend_from_slice(b"cd");
+        assert_eq!(
+            http_request(&read, false),
+            Some(("POST".into(), "/events".into(), b"abcd".to_vec()))
+        );
+        let chunked =
+            b"PUT /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n";
+        assert_eq!(
+            http_request(chunked, false),
+            Some(("PUT".into(), "/x".into(), b"abc".to_vec()))
+        );
+        assert_eq!(
+            http_request(b"GET / HTTP/1.1\r\n\r\n", false),
+            Some(("GET".into(), "/".into(), Vec::new()))
+        );
+    }
+
+    #[test]
+    fn answers_a_lookup_with_an_address_per_name() {
+        let mut names = Names {
+            by_address: HashMap::new(),
+            by_name: HashMap::new(),
+            next: u32::from(FIRST_NAME_ADDRESS),
+        };
+        let query = |name: &str, qtype: u8| {
+            let mut q = vec![0x12, 0x34, 0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                q.push(label.len() as u8);
+                q.extend_from_slice(label.as_bytes());
+            }
+            q.extend_from_slice(&[0, 0, qtype, 0, 1]);
+            q
+        };
+        let a = answer_lookup(&query("hooks.test", 1), &mut names).unwrap();
+        assert_eq!(&a[..2], &[0x12, 0x34]);
+        assert_eq!(&a[a.len() - 4..], &[198, 18, 0, 1]);
+        let b = answer_lookup(&query("Other.TEST", 1), &mut names).unwrap();
+        assert_eq!(&b[b.len() - 4..], &[198, 18, 0, 2]);
+        assert_eq!(names.host(Ipv4Addr::new(198, 18, 0, 2)), "other.test");
+        let again = answer_lookup(&query("hooks.test", 1), &mut names).unwrap();
+        assert_eq!(&again[again.len() - 4..], &[198, 18, 0, 1]);
+        let aaaa = answer_lookup(&query("hooks.test", 28), &mut names).unwrap();
+        assert_eq!(&aaaa[6..8], &[0, 0], "no answer records");
     }
 }

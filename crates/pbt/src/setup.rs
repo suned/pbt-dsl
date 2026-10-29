@@ -58,6 +58,12 @@ pub fn sut_factory<'a>(
             service.name
         )));
     }
+    if options.no_isolation && spec.uses_effects() {
+        return Err(SetupError::Spec(format!(
+            "`{}` expects effects, which need a VM to observe; run it without --no-isolation",
+            service.name
+        )));
+    }
     if options.no_isolation {
         process(spec, service, dir, options)
     } else {
@@ -222,11 +228,24 @@ fn vm<'a>(
     let saved = Saved {
         files: vec![state, config.machine_id.clone()],
     };
+    let endpoints: Vec<pbt_vm::Endpoint> = spec
+        .destinations()
+        .iter()
+        .map(|d| pbt_vm::Endpoint {
+            host: d.host.clone(),
+            port: d.port,
+            http: d.http,
+        })
+        .collect();
     let factory = move || {
         let state = &saved.files[0];
-        let vm = pbt_vm::Vm::restore(&config, state, Vec::new()).unwrap_or_else(|e| {
+        let fail = |e: std::io::Error| -> ! {
             std::panic::panic_any(SetupFailure(format!("restore {}: {e}", state.display())))
-        });
+        };
+        let mut vm = pbt_vm::Vm::restore(&config, state, Vec::new(), endpoints.clone())
+            .unwrap_or_else(|e| fail(e));
+        // What the service did while it started is not an effect of the first request (ADR 0021).
+        pbt_runner::Sut::effects(&mut vm).unwrap_or_else(|e| fail(e));
         spec.ports(Box::new(vm))
     };
     Ok((

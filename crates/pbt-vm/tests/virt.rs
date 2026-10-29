@@ -106,16 +106,16 @@ fn file_effects_are_observed_exactly() {
         other => panic!("{other:?}"),
     };
     println!("[files] {effects:?}");
-    let effect = |path: &str, change| FileEffect {
-        path: path.into(),
-        change,
-    };
+    let effects: Vec<(&str, Change)> = effects
+        .iter()
+        .map(|e: &FileEffect| (e.path.as_str(), e.change))
+        .collect();
     assert_eq!(
         effects,
         vec![
-            effect("doomed.txt", Change::Deleted),
-            effect("existing.txt", Change::Modified),
-            effect("new.txt", Change::Created),
+            ("doomed.txt", Change::Deleted),
+            ("existing.txt", Change::Modified),
+            ("new.txt", Change::Created),
         ]
     );
 }
@@ -234,8 +234,8 @@ fn boot_and_restore_times() {
     let mut clock_after_restore = 0.0;
     for i in 0..runs {
         let t = Instant::now();
-        let mut vm =
-            Vm::restore(&config, &state, vec![]).unwrap_or_else(|e| panic!("restore {i}: {e}"));
+        let mut vm = Vm::restore(&config, &state, vec![], vec![])
+            .unwrap_or_else(|e| panic!("restore {i}: {e}"));
         assert_eq!(echo(&vm), "ping", "restore {i}: the SUT does not answer");
         restores.push(t.elapsed());
         if i == 0 {

@@ -4,10 +4,11 @@ This is the reference for `.pbt` specifications as they are today. The reasons b
 ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language of its own),
 [0012](adr/0012-syntax-of-the-dsl-version-1.md) (version 1), [0013](adr/0013-run-configuration.md) (the
 `service` block), [0015](adr/0015-syntax-of-the-dsl-version-2.md) (version 2),
-[0019](adr/0019-check-invariants-after-every-action.md) (invariants) and
-[0020](adr/0020-time-in-the-dsl.md) (time). The examples come from the corpus:
-[`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt) and
-[`sessions.pbt`](../corpus/sessions/sessions.pbt).
+[0019](adr/0019-check-invariants-after-every-action.md) (invariants),
+[0020](adr/0020-time-in-the-dsl.md) (time) and [0021](adr/0021-effects-in-the-dsl.md) (effects). The
+examples come from the corpus: [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt),
+[`accounts.pbt`](../corpus/accounts/accounts.pbt), [`sessions.pbt`](../corpus/sessions/sessions.pbt) and
+[`attachments.pbt`](../corpus/attachments/attachments.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
@@ -134,6 +135,9 @@ action size() {
 An action without a `request` changes the environment rather than the service. It has no expectations,
 and its `afterwards` lines may only set `now` (see [Time](#time)); a change to the model needs a request
 whose response shows it.
+
+Besides the response, `expect` lines can state what a request does to files and which requests it sends
+(see [Effects](#effects)).
 
 ## Expectations
 
@@ -277,6 +281,67 @@ action create(ttl from ttls) {
   `(now + ttl) as unix seconds`. A value that is not a whole number of seconds is a mistake in the
   specification.
 
+## Effects
+
+A request can do more than answer: write files and send requests of its own. `expect` lines state those
+effects too, one line each, after the line for the response. The service runs in a VM that observes them,
+so this needs isolation: `pbt run --no-isolation` refuses a specification with an effect line.
+
+```text
+action put(key from keys, value from values) {
+  request http PUT "/attachments/{key}" on api with body value
+  when key not in store   -> {
+    expect status 201, body ""
+    expect file created at "/data/{any name}", contents value
+    expect http POST "/events" on "hooks.test:80" with body {"event": "created", "key": key}
+    afterwards files[key] becomes name
+  }
+  when store[key] = value -> expect status 200, body ""
+  otherwise               -> {
+    expect status 200, body ""
+    expect file changed at "/data/{files[key]}", contents value
+    expect http POST "/events" on "hooks.test:80" with body {"event": "replaced", "key": key}
+  }
+  afterwards store[key] becomes value
+}
+```
+
+| Line | Matches one |
+|---|---|
+| `expect file created at <path>[, contents <value>]` | file that did not exist before the request and does after |
+| `expect file changed at <path>[, contents <value>]` | file that existed before and after, and changed |
+| `expect file deleted at <path>` | file that existed before the request and does not after |
+| `expect http <METHOD> <path> on "<host>:<port>" [with body <value>]` | HTTP request the service sent |
+| `expect connection on "<host>:<port>"[, contents <value>]` | TCP connection, for a protocol other than HTTP |
+
+- **Everything the request did.** A rule's `expect` lines are all the request may do. An effect that no
+  line accounts for is an `effect` violation, and so is a line that no effect matched. A rule, or an
+  action, with no effect lines writes no files and connects nowhere. This holds for every specification
+  run in a VM, with or without effect lines.
+- **Each line matches one effect**, so two notifications are two lines. A rule written on one line, after
+  `->`, expects only the response; effects go in a block, after its `expect` line for the response. In an
+  action with `when` rules, effect lines outside the rules apply whatever rule matched, and cannot bind
+  values.
+- **Paths** are absolute. `{…}` inserts a value as it is (in an HTTP path, URL-encoded, as in a request
+  line). `{any name}` matches one or more characters within one segment, never `/`, and binds them as text,
+  for `where` and `afterwards` lines, as `any` does in a response. A path ending in `/...` matches anything
+  below that directory, at any depth.
+- **Contents and bodies** are matched like a response's body: text, a JSON pattern, or text with
+  `{any name}`, which here matches any characters. Without `contents` or `with body`, they are not
+  checked.
+- **Destinations** are written out: a host name or an IPv4 address and a port. The framework answers every
+  name the service looks up, so connections are matched by the name the service used, however it learned
+  it. A connection to a destination that no line names is refused, and is still an effect. A destination
+  is HTTP or not in the whole specification.
+- **The framework's answers.** To an HTTP request it answers `204 No Content`; on any other connection it
+  reads until the service closes its side, and answers nothing.
+- **`where`** after an effect line adds conditions on what it and the response bound.
+- **What counts.** The net change of the request: a temporary file created and renamed while the request
+  was handled is not seen. Directories are not effects. What the service does while it starts is not an
+  effect of any request.
+
+`{any name}` in text also works in a response's `body`, such as `body "created {any id}"`.
+
 ## Expressions
 
 | Kind | Forms |
@@ -305,4 +370,4 @@ writes an integer in decimal, and `as` writes a time or a duration as an integer
 `pbt fmt` writes two-space indentation, one rule per line with the `->` of a run of rules aligned, a blank
 line between declarations (consecutive `state` and `random` lines stay together unless separated by a blank
 line), and the `service` entries in a fixed order. A line longer than 100 characters breaks: first `where`
-moves to a line of its own, then a body's JSON object puts one field on each line.
+moves to a line of its own, then a body's or contents' JSON object puts one field on each line.

@@ -54,6 +54,10 @@ pub enum Request {
     /// Lists the changes made since boot: under the prepared root if there is one, otherwise under the work
     /// directory.
     FileEffects,
+    /// Reads files, by the paths `FileEffects` reports, for their contents (ADR 0021).
+    ReadFiles {
+        paths: Vec<String>,
+    },
     /// Forwards connections on `FORWARD_PORT` to `port` on the guest's loopback interface.
     Forward {
         port: u16,
@@ -74,6 +78,11 @@ pub enum Reply {
     FileEffects {
         effects: Vec<FileEffect>,
     },
+    /// The contents of each file asked for, in the same order: `None` for a file that is gone, is not a
+    /// regular file, or is larger than `MAX_CONTENTS`.
+    Files {
+        contents: Vec<Option<Vec<u8>>>,
+    },
     Error {
         message: String,
     },
@@ -84,7 +93,23 @@ pub struct FileEffect {
     /// The path relative to the prepared root or the work directory.
     pub path: String,
     pub change: Change,
+    /// What tells one version of a file from the next, for a file that exists. A file changed twice since
+    /// boot is reported with the same `change` both times, so this is what shows the second change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Version>,
 }
+
+/// A file's identity and the times and size its changes update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Version {
+    pub inode: u64,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+/// The largest file whose contents `ReadFiles` returns.
+pub const MAX_CONTENTS: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

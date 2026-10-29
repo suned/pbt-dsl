@@ -193,6 +193,7 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
                 }
             }
             StmtKind::Expect(e) => out.push_str(&expectation("expect ", e, indent)),
+            StmtKind::Effect(e) => out.push_str(&effect(e, indent)),
             StmtKind::When(_, outcome) | StmtKind::Otherwise(outcome) => {
                 let h = head(stmt).expect("a rule");
                 let h = format!("{h:width$} -> ");
@@ -258,6 +259,79 @@ fn expectation(prefix: &str, e: &Expect, indent: usize) -> String {
         format!("{main}{next}")
     } else {
         format!("{prefix}{}{next}", fields_line(true))
+    }
+}
+
+/// An effect line (ADR 0021). When it is too long, `where` moves to a line of its own, then a JSON value
+/// breaks into one field per line.
+fn effect(e: &Effect, indent: usize) -> String {
+    let line = |broken_value: bool| {
+        let value = |v: &Expr| {
+            if broken_value && matches!(v.kind, ExprKind::Object { .. }) {
+                broken(v, indent)
+            } else {
+                expr(v)
+            }
+        };
+        match &e.kind {
+            EffectKind::File {
+                change,
+                path,
+                contents,
+            } => {
+                let mut s = format!("expect file {} at {}", change.as_str(), expr(path));
+                if let Some(c) = contents {
+                    s.push_str(&format!(", contents {}", value(c)));
+                }
+                s
+            }
+            EffectKind::Http {
+                method,
+                path,
+                destination,
+                body,
+            } => {
+                let mut s = format!(
+                    "expect http {} {} on {}",
+                    method.name,
+                    expr(path),
+                    expr(destination)
+                );
+                if let Some(b) = body {
+                    s.push_str(&format!(" with body {}", value(b)));
+                }
+                s
+            }
+            EffectKind::Connection {
+                destination,
+                contents,
+            } => {
+                let mut s = format!("expect connection on {}", expr(destination));
+                if let Some(c) = contents {
+                    s.push_str(&format!(", contents {}", value(c)));
+                }
+                s
+            }
+        }
+    };
+    let main = line(false);
+    let Some(w) = &e.where_ else {
+        return if fits(indent, &main) {
+            main
+        } else {
+            line(true)
+        };
+    };
+    let where_ = format!("where {}", expr(w));
+    let one = format!("{main} {where_}");
+    if fits(indent, &one) {
+        return one;
+    }
+    let next = format!("\n{}{where_}", " ".repeat(indent + 2));
+    if fits(indent, &main) {
+        format!("{main}{next}")
+    } else {
+        format!("{}{next}", line(true))
     }
 }
 
