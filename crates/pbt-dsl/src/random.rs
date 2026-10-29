@@ -43,26 +43,18 @@ pub enum Alt {
 }
 
 /// What the alternatives can draw from: the values drawn so far from each `random` definition (`earlier[i]`
-/// for definition `i`) in this test case, and the model's state.
+/// for definition `i`) in this test case, and the members of each set and map in the model's state (the
+/// keys of a map), in the order they entered it.
 pub struct Sources<'a> {
     pub earlier: &'a [Vec<Value>],
-    pub state: &'a BTreeMap<String, Value>,
+    pub members: &'a BTreeMap<String, Vec<Value>>,
 }
 
 impl Sources<'_> {
-    /// What `one of` the state `name` draws from, in sorted order.
-    fn members(&self, name: &str) -> Vec<&Value> {
-        match &self.state[name] {
-            Value::Map(m) => m.keys().collect(),
-            Value::Set(s) => s.iter().collect(),
-            other => unreachable!("checked: `one of` {other}"),
-        }
-    }
-
     fn ready(&self, alt: &Alt) -> bool {
         match alt {
             Alt::Earlier(i) => !self.earlier[*i].is_empty(),
-            Alt::OneOf(name) => !self.members(name).is_empty(),
+            Alt::OneOf(name) => !self.members[name].is_empty(),
             Alt::Text | Alt::Matching(_) | Alt::Integer(..) | Alt::Duration { .. } => true,
         }
     }
@@ -89,7 +81,7 @@ pub fn draw(alts: &[Alt], sources: &Sources, c: &mut Choices) -> Value {
         .expect("only actions whose arguments are ready are chosen");
     match alt {
         Alt::Earlier(i) => pick(c, &sources.earlier[*i]).clone(),
-        Alt::OneOf(name) => (*pick(c, &sources.members(name))).clone(),
+        Alt::OneOf(name) => pick(c, &sources.members[name]).clone(),
         Alt::Integer(lo, hi) => Value::Num(integer(c, *lo, *hi)),
         Alt::Duration { lo, hi, step } => Value::Duration(integer(c, lo / step, hi / step) * step),
         Alt::Text => Value::Text(string(c, TEXT_ALPHABET, 0, TEXT_MAX, 3)),
@@ -152,7 +144,7 @@ fn boundaries(lo: i64, hi: i64) -> Vec<i64> {
 mod tests {
     use super::*;
 
-    fn no_state() -> BTreeMap<String, Value> {
+    fn no_state() -> BTreeMap<String, Vec<Value>> {
         BTreeMap::new()
     }
 
@@ -163,7 +155,7 @@ mod tests {
         let none = [vec![]];
         let sources = Sources {
             earlier: &none,
-            state: &state,
+            members: &state,
         };
         // The choice of alternative is drawn, and the ready one is used.
         let mut c = Choices::replay(&[0]);
@@ -173,7 +165,7 @@ mod tests {
         let earlier = [vec![Value::Text("k".into())]];
         let sources = Sources {
             earlier: &earlier,
-            state: &state,
+            members: &state,
         };
         let mut c = Choices::replay(&[]);
         assert_eq!(draw(&alts, &sources, &mut c), Value::Text("k".into()));
@@ -216,7 +208,7 @@ mod tests {
         let state = no_state();
         let sources = Sources {
             earlier: &[],
-            state: &state,
+            members: &state,
         };
         let draw = |choices: &[u64]| draw(&alts, &sources, &mut Choices::replay(choices));
         assert_eq!(draw(&[0, 0]), Value::Duration(1_000));
@@ -225,27 +217,26 @@ mod tests {
     }
 
     #[test]
-    fn one_of_draws_from_the_state_in_sorted_order() {
-        let set = Value::Set([Value::Num(3), Value::Num(1)].into());
-        let state = BTreeMap::from([("s".to_string(), set)]);
+    fn one_of_draws_in_the_order_values_entered_the_state() {
+        let state = BTreeMap::from([("s".to_string(), vec![Value::Num(3), Value::Num(1)])]);
         let sources = Sources {
             earlier: &[],
-            state: &state,
+            members: &state,
         };
         let alts = [Alt::OneOf("s".into())];
         assert_eq!(
             draw(&alts, &sources, &mut Choices::replay(&[0])),
-            Value::Num(1)
+            Value::Num(3)
         );
         assert_eq!(
             draw(&alts, &sources, &mut Choices::replay(&[1])),
-            Value::Num(3)
+            Value::Num(1)
         );
 
-        let state = BTreeMap::from([("s".to_string(), Value::Set(Default::default()))]);
+        let state = BTreeMap::from([("s".to_string(), vec![])]);
         let sources = Sources {
             earlier: &[],
-            state: &state,
+            members: &state,
         };
         assert!(!ready(&alts, &sources));
     }

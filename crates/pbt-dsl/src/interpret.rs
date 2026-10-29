@@ -61,6 +61,10 @@ pub struct Model {
     /// The values drawn so far from each `random` definition, for `earlier`. Generation state, not part
     /// of the specification's model.
     drawn: Vec<Vec<Value>>,
+    /// The members of each set and the keys of each map in `state`, in the order they entered it, for
+    /// `one of`. Generation state too: the order does not depend on the values, which may be ones the
+    /// service chose at random, so a choice means the same member whatever the service returned.
+    members: BTreeMap<String, Vec<Value>>,
 }
 
 /// The running service, by port name. Version 1 has one port, so this is built from one SUT; keeping the
@@ -982,7 +986,7 @@ impl StateMachine for Spec {
             bindings: &[],
             state: &BTreeMap::new(),
         };
-        let state = self
+        let state: BTreeMap<String, Value> = self
             .program
             .states
             .iter()
@@ -992,16 +996,21 @@ impl StateMachine for Spec {
             })
             .chain([(NOW.to_string(), Value::Time(START))])
             .collect();
+        let mut members = BTreeMap::new();
+        for (name, v) in &state {
+            enter(&mut members, name, v);
+        }
         Model {
             state,
             drawn: vec![Vec::new(); self.program.randoms.len()],
+            members,
         }
     }
 
     fn gen_command(&self, model: &Model, c: &mut Choices) -> Option<Call> {
         let sources = random::Sources {
             earlier: &model.drawn,
-            state: &model.state,
+            members: &model.members,
         };
         let randoms = &self.program.randoms;
         // An action is chosen only when every argument can be drawn (ADR 0015). The choice is among all
@@ -1251,7 +1260,7 @@ impl StateMachine for Spec {
             None => self.changes(model, action, rule, &env).map_err(mistake)?,
         };
         for change in changes {
-            change.apply(&mut model.state);
+            change.apply(&mut model.state, &mut model.members);
         }
         for inv in &self.program.invariants {
             check_invariant(inv, &action.name, &model.state)?;
@@ -1329,6 +1338,26 @@ impl Spec {
     }
 }
 
+/// Records that the state `name` now holds `v`. The members of a set or the keys of a map that it held
+/// before keep their place; new ones follow in sorted order, as nothing else orders them.
+fn enter(members: &mut BTreeMap<String, Vec<Value>>, name: &str, v: &Value) {
+    let now: Vec<&Value> = match v {
+        Value::Set(s) => s.iter().collect(),
+        Value::Map(m) => m.keys().collect(),
+        _ => {
+            members.remove(name);
+            return;
+        }
+    };
+    let order = members.entry(name.to_string()).or_default();
+    order.retain(|m| now.contains(&m));
+    for m in now {
+        if !order.contains(m) {
+            order.push(m.clone());
+        }
+    }
+}
+
 /// One change to the state, with its values evaluated.
 #[derive(Debug, PartialEq)]
 enum Change {
@@ -1372,25 +1401,44 @@ impl Change {
         }
     }
 
-    fn apply(self, state: &mut BTreeMap<String, Value>) {
+    /// Applies the change to `state`, and to `members`, the order in which the members of its sets and
+    /// maps entered them.
+    fn apply(
+        self,
+        state: &mut BTreeMap<String, Value>,
+        members: &mut BTreeMap<String, Vec<Value>>,
+    ) {
         match self {
             Change::Set(x, v) => {
+                enter(members, &x, &v);
                 state.insert(x, v);
             }
             Change::Entry(x, k, v) => {
                 if let Some(Value::Map(m)) = state.get_mut(&x) {
+                    let order = members.get_mut(&x).expect("a map has members");
                     match v {
-                        Some(v) => m.insert(k, v),
-                        None => m.remove(&k),
-                    };
+                        Some(v) => {
+                            if m.insert(k.clone(), v).is_none() {
+                                order.push(k);
+                            }
+                        }
+                        None => {
+                            if m.remove(&k).is_some() {
+                                order.retain(|m| *m != k);
+                            }
+                        }
+                    }
                 }
             }
             Change::Member(x, k, present) => {
                 if let Some(Value::Set(s)) = state.get_mut(&x) {
+                    let order = members.get_mut(&x).expect("a set has members");
                     if present {
-                        s.insert(k);
-                    } else {
-                        s.remove(&k);
+                        if s.insert(k.clone()) {
+                            order.push(k);
+                        }
+                    } else if s.remove(&k) {
+                        order.retain(|m| *m != k);
                     }
                 }
             }

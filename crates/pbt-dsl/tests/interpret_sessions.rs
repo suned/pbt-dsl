@@ -42,6 +42,21 @@ struct State {
 struct Sessions {
     state: Arc<Mutex<State>>,
     bug: Bug,
+    /// Scrambles the tokens, as a service's random number generator would: with a salt other than 0, the
+    /// order of the tokens is not the order they were issued in, and differs from salt to salt.
+    salt: u64,
+}
+
+/// A token for the `n`th session: `n` itself with salt 0, otherwise `n` scrambled.
+fn token(n: u64, salt: u64) -> String {
+    if salt == 0 {
+        return format!("t{n:021}");
+    }
+    // splitmix64's finalizer.
+    let mut z = (n ^ salt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    format!("t{:021}", z ^ (z >> 31))
 }
 
 fn error(status: u16, code: &str) -> (u16, String) {
@@ -75,7 +90,7 @@ impl Handler for Sessions {
                 return error(400, "invalid_ttl");
             }
             st.issued += 1;
-            let token = format!("t{:021}", st.issued);
+            let token = token(st.issued, self.salt);
             st.sessions.insert(token.clone(), (ttl, now, now + ttl));
             return (
                 201,
@@ -124,6 +139,10 @@ impl Handler for Sessions {
 }
 
 fn run(src: &str, bug: Bug) -> stateful::Report<Call> {
+    run_salted(src, bug, 0)
+}
+
+fn run_salted(src: &str, bug: Bug, salt: u64) -> stateful::Report<Call> {
     let spec = Spec::parse("sessions.pbt", src).unwrap_or_else(|e| panic!("{e}"));
     let config = Config {
         seed: 0,
@@ -135,6 +154,7 @@ fn run(src: &str, bug: Bug) -> stateful::Report<Call> {
         || {
             spec.ports(Box::new(Fake(Sessions {
                 bug,
+                salt,
                 ..Sessions::default()
             })))
         },
@@ -265,4 +285,30 @@ fn now_stays_a_whole_number_of_seconds() {
         f.violation.observed,
         "`now` is a whole number of seconds, but would become 2030-01-01T00:00:01.500Z"
     );
+}
+
+#[test]
+fn a_run_does_not_depend_on_the_tokens_the_service_chooses() {
+    // `one of issued` draws in the order the tokens were issued, so the same seed finds and shrinks to
+    // the same case, with the same number of test cases, whatever tokens the service returns.
+    for bug in [
+        Bug::InclusiveExpiry,
+        Bug::ExpiredRefresh,
+        Bug::RefreshFromCreation,
+        Bug::SlidingGet,
+    ] {
+        let runs: Vec<_> = (0..4)
+            .map(|salt| {
+                let report = run_salted(SESSIONS, bug, salt);
+                let steps = steps(&report);
+                match report.result {
+                    RunResult::Failed(f) => {
+                        (f.choices, f.cases_to_detect, f.shrink_attempts, steps)
+                    }
+                    other => panic!("not caught: {other:?}"),
+                }
+            })
+            .collect();
+        assert!(runs.windows(2).all(|w| w[0] == w[1]), "{runs:?}");
+    }
 }

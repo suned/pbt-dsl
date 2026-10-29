@@ -82,7 +82,7 @@ The first alternative is the simplest, and shrinking moves towards it.
 | `integer between <a> and <b>` | an integer from `a` to `b`, both included, often a boundary value (the ends, the values next to them, and the value closest to 0); shrinking towards the value closest to 0 |
 | `duration between <a> and <b>` | a duration from `a` to `b`, such as `duration between 1s and 24h`, in whole steps of the smallest unit in `a` and `b` (here seconds); boundary values and shrinking as for integers |
 | `earlier <random>` | a value drawn from that definition earlier in the same test case |
-| `one of <state>` | an element of a set, or a key of a map, from the model's state; the smallest is the simplest |
+| `one of <state>` | an element of a set, or a key of a map, from the model's state; the one that entered it first is the simplest ([ADR 0023](adr/0023-draw-one-of-in-the-order-values-entered-the-state.md)) |
 
 ```text
 random keys = earlier keys or text matching /[A-Za-z0-9_-]{1,64}/
