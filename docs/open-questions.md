@@ -141,6 +141,20 @@ starting points, not recommendations.
   published interpreter image, and none is a binary built on the host and added with `layer`, or an image
   built for the service. Testing several toolchains and packaging styles side by side, as one effort, may
   serve better than spreading them over entries chosen for other reasons.
+- **Shrinking `sessions` within budget.** `sessions`' `refresh-from-creation` and `sliding-get` are caught
+  with the right kind, but are not always shrunk to their known minimal cases within the budget of 1,000
+  shrink attempts, and `devbox run test-vm` then fails. Seen on 2026-10-29: once with ADR 0021's
+  implementation under load, and once with the commit before it (`6cfb2db`) on an idle machine, where
+  `sliding-get` stopped at `create 2055s; timestep 2054s; get`. It is not caused by ADR 0021.
+
+  The same seed gives different runs: the two builds caught `sliding-get` after 38 and 18 test cases. The
+  likely cause is that `random tokens = one of issued or …` draws from the tokens the service issued, which
+  come from the guest's random number generator. Every restore of one saved VM starts from the same
+  generator state (ADR 0007), but each run saves a new VM, whose state depends on the guest image and on
+  timing at boot, so the tokens, and with them what each choice means, change from run to run. Open: making
+  a run reproducible from its seed alone (a fixed seed for the guest's generator, or `one of` that does not
+  depend on the values' order), and whether these two variants also need a larger budget or cheaper
+  shrinking of `timestep` steps.
 - **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
   contributors on macOS run the corpus locally. Depends on the host platform question above.
 
