@@ -24,8 +24,8 @@ Every response other than `GET`'s `200` has an empty body. Errors are checked in
 ## Files
 
 The service keeps each stored value in a file of its own, directly in its **data directory**, `/data`.
-The name of the file is the service's choice. The data directory exists before the service starts, and
-starts empty.
+The name of the file is the service's choice. The service creates the data directory when it starts, if
+it does not exist; what it does before it is ready is not an effect of any request.
 
 - The service creates, changes and deletes files **only directly in the data directory**: nowhere else
   in the filesystem, and not in a directory below it.
@@ -67,7 +67,6 @@ in memory. After any sequence of requests:
 ## Running
 
 ```sh
-mkdir -p "$TMPDIR/attachments"
 devbox run -- python3 corpus/attachments/server.py --port 0 --variant correct \
   --data "$TMPDIR/attachments"                    # from the repository root
 ```

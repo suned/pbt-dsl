@@ -66,7 +66,6 @@ starting points, not recommendations.
   requests. Open: a start instant chosen by the specification or drawn by the framework (to find date
   bugs); time that passes during a request, such as a request expected to time out; and behaviour that
   happens in the background, without a request, such as a job that deletes expired sessions.
-
 - **Effect expectations.** How a specification states the files a service may or must change and the
   connections it may or must make, which `corpus/attachments` needs. Undecided: whether effects are
   checked per action (what one request changed), as state (what the data directory holds, against the
@@ -76,6 +75,7 @@ starting points, not recommendations.
   [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md). The framework also needs a baseline
   taken once the service is ready, per-action diffs that see a second change to a file created earlier in
   the same test case, and the outbound connection log wired into the runner.
+  [ADR 0021](adr/0021-effects-in-the-dsl.md) proposes effects stated per action, as a closed world.
 
 ## Protocol adapters
 

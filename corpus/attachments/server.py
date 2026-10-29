@@ -198,10 +198,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=0, help="0 picks a free port")
     parser.add_argument("--variant", choices=VARIANTS, default="correct")
-    parser.add_argument("--data", default=DATA, help="the data directory, which must exist")
+    parser.add_argument("--data", default=DATA, help="the data directory, created if it does not exist")
     parser.add_argument("--webhook", type=address, help="<ip>:<port> to notify of every change")
     args = parser.parse_args()
     VARIANT, DATA, WEBHOOK = args.variant, args.data, args.webhook
+    os.makedirs(DATA, exist_ok=True)
 
     server = HTTPServer(("127.0.0.1", args.port), Handler)
     print(f"listening on {server.server_address[1]}", flush=True)
