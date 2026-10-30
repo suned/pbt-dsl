@@ -64,3 +64,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0025](0025-control-the-service-s-infrastructure-within-its-contract.md) | Control the service's infrastructure within its contract | Proposed |
 | [0026](0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) | Write protocol adapters in Rust as two-way codecs | Proposed |
 | [0027](0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md) | Specify eventual consistency as safety before settling and convergence after | Proposed |
+| [0028](0028-generate-structured-and-invalid-input.md) | Generate structured and invalid input | Accepted |
