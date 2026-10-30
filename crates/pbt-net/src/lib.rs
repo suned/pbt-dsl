@@ -79,6 +79,11 @@ pub struct Connection {
     /// `<host>:<port>`, with the name the guest looked up, or the address when it looked up none.
     pub destination: String,
     pub received: Received,
+    /// When the guest opened it: when its SYN arrived (ADR 0030).
+    pub opened: StdInstant,
+    /// When `received` became final: when the request was read in full, the guest closed its side, or, for
+    /// a refused connection, when it was opened. `None` while it is still being read.
+    pub complete: Option<StdInstant>,
 }
 
 /// The network of one VM. Dropping it stops the network thread.
@@ -299,11 +304,7 @@ fn run(
                 if outbound.protocol == Protocol::Tcp {
                     let dest = outbound.destination;
                     let host = names.host(*dest.ip());
-                    log.connections.push(Connection {
-                        destination: format!("{host}:{}", dest.port()),
-                        received: Received::Refused,
-                    });
-                    let entry = log.connections.len() - 1;
+                    let opened = StdInstant::now();
                     let serve = if let Some(reply) = mocks.get(&dest) {
                         Some(Serve::Mock(reply.clone()))
                     } else {
@@ -312,6 +313,13 @@ fn run(
                             .find(|e| e.host == host && e.port == dest.port())
                             .map(|e| if e.http { Serve::Http } else { Serve::Bytes })
                     };
+                    log.connections.push(Connection {
+                        destination: format!("{host}:{}", dest.port()),
+                        received: Received::Refused,
+                        opened,
+                        complete: serve.is_none().then_some(opened),
+                    });
+                    let entry = log.connections.len() - 1;
                     // Listen just before the SYN reaches the stack, so that the connection finds a
                     // listening socket. Without one, the stack refuses it.
                     if let Some(serve) = serve {
@@ -391,7 +399,9 @@ fn run(
                     _ => None,
                 };
                 if let Some(received) = received {
-                    log.lock().expect("network log").connections[conn.entry].received = received;
+                    let entry = &mut log.lock().expect("network log").connections[conn.entry];
+                    entry.received = received;
+                    entry.complete = Some(StdInstant::now());
                     socket.close();
                     conn.done = true;
                 }

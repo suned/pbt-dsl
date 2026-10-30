@@ -175,3 +175,30 @@ fn a_large_value_is_lowered_by_binary_search() {
         );
     }
 }
+
+/// A failure whose threshold is noisy, as a time bound's is: a number of 100 or more always fails, and one
+/// from 50 to 99 fails only every other time it is tried. Shrinking can then end below 100, where the
+/// confirmation replays do not all fail, and stepping back along the shrink path finds a case of 100 or
+/// more that does (ADR 0030).
+#[test]
+fn a_failure_at_a_noisy_threshold_steps_back_to_one_that_always_fails() {
+    let mut calls = 0;
+    let mut noisy = |c: &mut Choices| {
+        let n = int_in(c, 0, 1000);
+        calls += 1;
+        if n >= 100 || (n >= 50 && calls % 2 == 0) {
+            fail("slow")
+        } else {
+            Outcome::Pass
+        }
+    };
+    let found = (0..20).find_map(|seed| match search::run(&config(seed), &mut noisy) {
+        RunResult::Failed(f) if f.stepped_back > 0 => Some(f),
+        _ => None,
+    });
+    let f = found.expect("some seed shrinks below the threshold and steps back");
+    let (Outcome::Fail(_), _) = replay(&mut noisy, &f.choices) else {
+        panic!("the reported case fails");
+    };
+    assert!(f.choices[0] >= 100, "{:?}", f.choices);
+}

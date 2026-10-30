@@ -68,3 +68,9 @@ fn newline_on_disk() {
 fn wrong_event() {
     common::assert_caught(&ATTACHMENTS, Mode::Vm, "wrong-event", 300);
 }
+
+#[test]
+#[ignore]
+fn write_behind() {
+    common::assert_caught(&ATTACHMENTS, Mode::Vm, "write-behind", 300);
+}

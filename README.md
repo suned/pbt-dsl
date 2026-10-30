@@ -14,8 +14,9 @@ observed effect against the specification, and shrinks any failure to a minimal 
 > [ADR 0010](docs/adr/0010-package-suts-as-oci-images.md)). Specifications can make time pass, and the
 > framework sets the service's clock to match ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)). They can
 > also state the files a request changes and the requests it sends, which the framework observes in the
-> VM ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), and draw structured and invalid request bodies
-> ([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)). Read [`AGENTS.md`](AGENTS.md)
+> VM ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), draw structured and invalid request bodies
+> ([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), and bound the time a request or an
+> effect takes and the memory the service may hold ([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)). Read [`AGENTS.md`](AGENTS.md)
 > before contributing, and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
@@ -125,8 +126,9 @@ The DSL is an external language of the project's own, designed for humans to rea
 entry: version 1 for `corpus/kv-store` ([ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md)), and
 version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-version-2.md)), time for
 `corpus/sessions` ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)), effects for `corpus/attachments`
-([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), and structured and invalid input for `corpus/orders`
-([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
+([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), structured and invalid input for `corpus/orders`
+([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), and resources for `corpus/canvases`
+([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
 
 ### 4. Protocol adapters
 
@@ -154,7 +156,7 @@ crates/
   pbt-corpus/        the corpus acceptance tests
 guest/               the guest image: its own Cargo workspace, built for aarch64 Linux (musl)
   agent/             the guest agent, /init of every VM
-  build.sh           builds the kernel and initrd into guest/out/
+  build.sh           builds the kernel, the initrd and the empty disk for a service's files into guest/out/
 corpus/              reference services with planted bugs, the framework's acceptance suite
   README.md          the list of entries and how to check them
   kv-store/          in-memory key-value store over HTTP (Python), specified in kv-store.pbt
@@ -162,6 +164,7 @@ corpus/              reference services with planted bugs, the framework's accep
   sessions/          session tokens that expire (Python), specified in sessions.pbt; needs a VM for its clock
   attachments/       blobs on disk and a webhook (Python), specified in attachments.pbt; its bugs show only in effects
   orders/            orders as nested JSON documents (Python), specified in orders.pbt; its bugs need structured input
+  canvases/          canvases of pixels (Python), specified in canvases.pbt; its bugs show only in time and memory
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
@@ -193,7 +196,7 @@ devbox run test-pbt       # the PBT framework: Rust tests, corpus acceptance wit
 devbox run test-vm        # the corpus acceptance tests with every test case in a microVM (macOS only)
 devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
 devbox run lint           # rustfmt and clippy, including the guest crate, and the layout of every .pbt file
-devbox run build-guest    # build the guest kernel and initrd into guest/out/
+devbox run build-guest    # build the guest kernel, initrd and disk into guest/out/
 devbox run build-vmm      # build and sign the macOS VM driver
 devbox run test-virt     # the virtualization layer's probe tests in real VMs: clock, files, network, timings (macOS)
 ```

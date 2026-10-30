@@ -65,6 +65,14 @@ fn failure(
             "  It did not reproduce reliably: the shrunk case failed {n} of its confirmation replays."
         );
     }
+    if f.stepped_back > 0 {
+        let steps = if f.stepped_back == 1 { "step" } else { "steps" };
+        let _ = writeln!(
+            out,
+            "  The smallest case shrinking found did not fail every time; this one, {} {steps} back along the way, does.",
+            f.stepped_back
+        );
+    }
     let _ = writeln!(out, "  Shrunk to {} actions:", report.steps.len());
     let width = report.steps.len().to_string().len();
     for (i, call) in report.steps.iter().enumerate() {

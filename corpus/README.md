@@ -9,8 +9,9 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`kv-store`](kv-store/SPEC.md) | stateful model, actions | Python (stdlib) |
 | [`accounts`](accounts/SPEC.md) | JSON bodies, numbers, ids assigned by the service, actions on two accounts, invariants over the model | Python (stdlib) |
 | [`sessions`](sessions/SPEC.md) | time in the model, a clock the framework controls | Python (stdlib) |
-| [`attachments`](attachments/SPEC.md) | file effects, outbound connections, a webhook the framework imitates | Python (stdlib) |
+| [`attachments`](attachments/SPEC.md) | file effects, outbound connections, a webhook the framework imitates, a file written after the response | Python (stdlib) |
 | [`orders`](orders/SPEC.md) | structured and invalid input: nested objects, arrays, optional and conditional fields, fixed sets of values, text outside ASCII | Python (stdlib) |
+| [`canvases`](canvases/SPEC.md) | time per request, a fixed memory limit with a capacity in the model, an outbound call made in the background within a time | Python (stdlib) |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -18,6 +19,13 @@ every test case in a VM (`devbox run test-vm`); with plain processes, only its m
 `attachments` expects effects ([ADR 0021](../docs/adr/0021-effects-in-the-dsl.md)): every one of its bugs
 answers every request correctly and shows only in the files the service writes or the requests it sends.
 Like `sessions`, its bugs are caught only in a VM; with plain processes, only its manifest is checked.
+`write-behind` writes its files too late, and is caught by a time bound on its file lines
+([ADR 0030](../docs/adr/0030-resources-in-the-dsl.md)).
+
+`canvases` bounds resources (ADR 0030). Every one of its bugs answers every request correctly and shows
+only in the time a request takes, the memory the service needs or how soon it reports an event, so a
+specification that checks only responses passes them all. It sets a `memory_limit`, so, like `attachments`,
+its bugs are caught only in a VM.
 
 `orders` draws structured and invalid request bodies
 ([ADR 0028](../docs/adr/0028-generate-structured-and-invalid-input.md)). Each of its bugs is reached only by

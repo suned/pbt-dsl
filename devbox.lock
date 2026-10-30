@@ -66,6 +66,146 @@
         }
       }
     },
+    "e2fsprogs@latest": {
+      "last_modified": "2026-10-08T19:21:32Z",
+      "resolved": "github:NixOS/nixpkgs/8edc0c72e3a38faf5434e40d1f19431125fe4b30#e2fsprogs",
+      "source": "devbox-search",
+      "version": "1.47.4",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "bin",
+              "path": "/nix/store/gly23cvy7pbx4ngy3ac2x2n51sxg57i9-e2fsprogs-1.47.4-bin",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/855l28zjw0h6dbs72w41bipjcf89vvdl-e2fsprogs-1.47.4-man",
+              "default": true
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/pmzj0qbzgzfchrxn20lvgv3i1jgavpan-e2fsprogs-1.47.4-dev"
+            },
+            {
+              "name": "info",
+              "path": "/nix/store/6gfhk7v72884smbz72y0rdvvsdi67m60-e2fsprogs-1.47.4-info"
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/zxrv0mkwx053c379ihzai7nwk1ck36fa-e2fsprogs-1.47.4"
+            },
+            {
+              "name": "scripts",
+              "path": "/nix/store/csh861pq60s36s9y96caqm5nb1l6cqm5-e2fsprogs-1.47.4-scripts"
+            }
+          ],
+          "store_path": "/nix/store/gly23cvy7pbx4ngy3ac2x2n51sxg57i9-e2fsprogs-1.47.4-bin"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "bin",
+              "path": "/nix/store/n1ksx92h01al6h8dbppbns66i40n5bbw-e2fsprogs-1.47.4-bin",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/77m3x0pnrrn8fv9m8h94aar4rfs6cysy-e2fsprogs-1.47.4-man",
+              "default": true
+            },
+            {
+              "name": "fuse2fs",
+              "path": "/nix/store/f09m0lzgd8zb2yzqhc788yz4k0mpmihd-e2fsprogs-1.47.4-fuse2fs"
+            },
+            {
+              "name": "info",
+              "path": "/nix/store/7w0vpzw6q3rwrnm4ikmw4l7r83g8cxz3-e2fsprogs-1.47.4-info"
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/wjmkbbimczvlm5swcyasq63v21iq23zl-e2fsprogs-1.47.4"
+            },
+            {
+              "name": "scripts",
+              "path": "/nix/store/anbwfh57lv8dpn09g8qv1gpv6z9nyk5n-e2fsprogs-1.47.4-scripts"
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/lrzsanvxw6njnza5bv9lz650zkc567h7-e2fsprogs-1.47.4-dev"
+            }
+          ],
+          "store_path": "/nix/store/n1ksx92h01al6h8dbppbns66i40n5bbw-e2fsprogs-1.47.4-bin"
+        },
+        "x86_64-darwin": {
+          "outputs": [
+            {
+              "name": "bin",
+              "path": "/nix/store/mi2k9magkw6i73f38faf0y8vykz1ijbf-e2fsprogs-1.47.4-bin",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/a4ippiiild8vsl3wmr1ir4m7vlsr7ipv-e2fsprogs-1.47.4-man",
+              "default": true
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/1sj447pnbzpxbxsqsnmp0mgal9zf785y-e2fsprogs-1.47.4-dev"
+            },
+            {
+              "name": "info",
+              "path": "/nix/store/b9hykf4v78lwd1ln9jvqbqcb920wwn99-e2fsprogs-1.47.4-info"
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/xn82gpihjwq7zgsn6fj2hfn8yg0c5nhx-e2fsprogs-1.47.4"
+            },
+            {
+              "name": "scripts",
+              "path": "/nix/store/kqncqspyz1pf1whvywjgg6fn79a2p0hg-e2fsprogs-1.47.4-scripts"
+            }
+          ],
+          "store_path": "/nix/store/mi2k9magkw6i73f38faf0y8vykz1ijbf-e2fsprogs-1.47.4-bin"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "bin",
+              "path": "/nix/store/bnvcyvmv40lf07dz5xjrb4gcd069s5hz-e2fsprogs-1.47.4-bin",
+              "default": true
+            },
+            {
+              "name": "man",
+              "path": "/nix/store/cdl1c8kscmr8sx7i3w2pyvhk1cjaxcrn-e2fsprogs-1.47.4-man",
+              "default": true
+            },
+            {
+              "name": "fuse2fs",
+              "path": "/nix/store/vavqlsp7h9cx5rv1n94ql79k9jr7arw0-e2fsprogs-1.47.4-fuse2fs"
+            },
+            {
+              "name": "info",
+              "path": "/nix/store/4997gcpsaqkyvxqnzx7i0p9avpww4rwy-e2fsprogs-1.47.4-info"
+            },
+            {
+              "name": "out",
+              "path": "/nix/store/jd2n9afmm9jyxk57xql9lq3pwg69s4bi-e2fsprogs-1.47.4"
+            },
+            {
+              "name": "scripts",
+              "path": "/nix/store/vwp6bkapaxfk7mq6wiivw81nviicmy80-e2fsprogs-1.47.4-scripts"
+            },
+            {
+              "name": "dev",
+              "path": "/nix/store/fpp5hfxqqjgfh8ipkn3v8yxs2lffs5kd-e2fsprogs-1.47.4-dev"
+            }
+          ],
+          "store_path": "/nix/store/bnvcyvmv40lf07dz5xjrb4gcd069s5hz-e2fsprogs-1.47.4-bin"
+        }
+      }
+    },
     "erofs-utils@latest": {
       "last_modified": "2026-10-02T22:55:44Z",
       "resolved": "github:NixOS/nixpkgs/55ba7f49ef2962b42cbd126522b7df5f95037679#erofs-utils",

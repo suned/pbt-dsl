@@ -34,6 +34,7 @@ fn config(name: &str) -> VmConfig {
         memory_mib: 512,
         machine_id: ids.join(format!("{name}.machine-id")),
         disks: vec![],
+        writable: None,
     }
 }
 
@@ -196,6 +197,7 @@ fn boot_and_restore_times() {
                 env: vec![],
                 ports: vec![8080],
                 ready_timeout_ms: 5000,
+                memory_limit: None,
             })
             .unwrap();
         assert_eq!(spawned, Reply::Ready);
@@ -216,6 +218,7 @@ fn boot_and_restore_times() {
             env: vec![],
             ports: vec![8080],
             ready_timeout_ms: 5000,
+            memory_limit: None,
         })
         .unwrap();
     vm.agent()

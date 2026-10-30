@@ -13,10 +13,27 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// A byte stream to a SUT.
-pub trait Stream: Read + Write + Send {}
-impl<T: Read + Write + Send> Stream for T {}
+pub trait Stream: Read + Write + Send {
+    /// Sets how long a read or a write may wait for the SUT before it fails with `WouldBlock` or
+    /// `TimedOut`. `None` waits indefinitely.
+    fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+}
 
-/// How long a stream to a SUT may wait for the SUT before failing.
+impl Stream for TcpStream {
+    fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)?;
+        self.set_write_timeout(timeout)
+    }
+}
+
+impl Stream for std::os::unix::net::UnixStream {
+    fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)?;
+        self.set_write_timeout(timeout)
+    }
+}
+
+/// How long a request to a SUT may take when the specification states no bound (ADR 0030).
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How much of a SUT's output is kept for error messages.
@@ -41,6 +58,19 @@ pub trait Sut {
     fn effects(&mut self) -> io::Result<Option<Vec<Effect>>> {
         Ok(None)
     }
+
+    /// The effects `effects` would return now, without taking them: the next call to either sees them
+    /// again, with any that happened since. The framework calls it repeatedly while it waits for an effect
+    /// with a time bound (ADR 0030).
+    fn peek_effects(&mut self) -> io::Result<Option<Vec<Effect>>> {
+        Ok(None)
+    }
+
+    /// Whether the kernel has killed the SUT for needing more memory than its limit, since it started
+    /// (ADR 0030). A SUT without a limit is never killed for it.
+    fn out_of_memory(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Something a SUT did outside its responses (ADR 0021).
@@ -58,6 +88,10 @@ pub enum Effect {
     Connection {
         destination: String,
         received: Received,
+        /// When it happened, as a line about it counts it (ADR 0030): for an HTTP request, when it was
+        /// received in full; otherwise, when the connection was opened. `None` when the runner does not
+        /// know, and then the check that first saw it counts.
+        at: Option<Instant>,
     },
 }
 
@@ -244,8 +278,7 @@ fn keep_tail(mut stream: Box<dyn Read + Send>, tail: &Mutex<Vec<u8>>) {
 impl Sut for Process {
     fn connect(&self) -> io::Result<Box<dyn Stream>> {
         let stream = TcpStream::connect_timeout(&self.addr, IO_TIMEOUT)?;
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
-        stream.set_write_timeout(Some(IO_TIMEOUT))?;
+        stream.set_timeout(Some(IO_TIMEOUT))?;
         Ok(Box::new(stream))
     }
 }

@@ -284,6 +284,40 @@
           ]
         }
       }
+    },
+    "write-behind": {
+      "description": "PUT keeps the value in memory and writes its file 500 ms later, though SPEC.md allows 100 ms. Reads see the value meanwhile.",
+      "violation": "timeout",
+      "minimal_case": [{ "op": "put", "key": "a", "value": "" }],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201,
+          "body": "",
+          "files": [{ "path": "/data/*", "change": "created", "contents": "", "elapsed_ms": { "at_most": 100 } }],
+          "connections": [
+            {
+              "to": "webhook",
+              "method": "POST",
+              "path": "/events",
+              "body": { "event": "created", "key": "a" }
+            }
+          ]
+        },
+        "observed": {
+          "status": 201,
+          "body": "",
+          "files": [{ "path": "/data/*", "change": "created", "contents": "", "elapsed_ms": { "at_least": 400 } }],
+          "connections": [
+            {
+              "to": "webhook",
+              "method": "POST",
+              "path": "/events",
+              "body": { "event": "created", "key": "a" }
+            }
+          ]
+        }
+      }
     }
   }
 }

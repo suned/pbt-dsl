@@ -11,6 +11,10 @@ step. The webhook is a local listener that records each request's method, path a
 `204`; phone-home's destination is one too, reported under the name the service looked up. Notifications are
 sent before the response (SPEC.md), and the service waits for the webhook's answer, so every connection is
 recorded by the time the step's response arrives.
+
+A file may be written after the response, within 100 ms of the request (SPEC.md). After the response, the
+check looks at the files again until they have changed as the model expects, or a second has passed, and
+records when each change was first seen, from the moment the request started to be sent.
 """
 
 import http.client
@@ -21,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import HTTPServer
 from pathlib import Path
@@ -34,6 +39,8 @@ sys.path.insert(0, str(HERE))
 import server  # noqa: E402
 
 TELEMETRY = "{}:{}".format(*server.TELEMETRY)
+FILE_MS = 100  # a file change may come after the response, but within this of the request
+FILE_WAIT = 1.0  # seconds to wait for the expected file changes after the response
 
 
 class Model:
@@ -143,6 +150,7 @@ class Server:
         server.WEBHOOK = self.webhook.address
         server.WEBHOOK_PATH = "/events"
         server.phoned_home = False
+        server.pending.clear()
         self.http = HTTPServer(("127.0.0.1", 0), server.Handler)
         self.port = self.http.server_address[1]
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
@@ -159,26 +167,43 @@ class Server:
                 found[path] = (st.st_ino, st.st_mtime_ns, st.st_size, full.read_bytes().decode())
         return found
 
-    def step(self, s: dict) -> dict:
-        op = s["op"]
-        method = {"put": "PUT", "get": "GET", "delete": "DELETE"}[op]
-        body = s["value"].encode() if op == "put" else None
-        before, seen = self.files(), len(self.connections)
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        try:
-            conn.request(method, "/attachments/" + quote(s["key"], safe=""), body=body)
-            resp = conn.getresponse()
-            status, raw = resp.status, resp.read()
-        finally:
-            conn.close()
+    def changes(self, before: dict) -> list[dict]:
+        """The file effects since `before`, as expected.json writes them, sorted."""
         after = self.files()
         files = [change("created", after[p][3], p) for p in after.keys() - before.keys()]
         files += [change("deleted", None, p) for p in before.keys() - after.keys()]
         files += [
             change("modified", after[p][3], p) for p in after.keys() & before.keys() if after[p] != before[p]
         ]
-        files = sorted(({**f, "path": named(f["path"])} for f in files), key=sort_key)
-        return outcome(status, raw.decode(), files, self.connections[seen:])
+        return sorted(({**f, "path": named(f["path"])} for f in files), key=sort_key)
+
+    def step(self, s: dict, files: list[dict] | None = None) -> tuple[dict, list[float]]:
+        """The outcome, and when each file effect was first seen in milliseconds. Waits after the response
+        until the files have changed as `files` says, or FILE_WAIT has passed; without `files`, does not
+        wait."""
+        op = s["op"]
+        method = {"put": "PUT", "get": "GET", "delete": "DELETE"}[op]
+        body = s["value"].encode() if op == "put" else None
+        before, seen = self.files(), len(self.connections)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            start = time.perf_counter()
+            conn.request(method, "/attachments/" + quote(s["key"], safe=""), body=body)
+            resp = conn.getresponse()
+            status, raw = resp.status, resp.read()
+        finally:
+            conn.close()
+        first_seen: dict[str, float] = {}
+        deadline = time.perf_counter() + FILE_WAIT
+        while True:
+            now, observed = time.perf_counter(), self.changes(before)
+            for f in observed:
+                first_seen.setdefault(json.dumps(f, sort_keys=True), (now - start) * 1000)
+            if files is None or observed == files or now > deadline:
+                break
+            time.sleep(0.005)
+        times = [first_seen[json.dumps(f, sort_keys=True)] for f in observed]
+        return outcome(status, raw.decode(), observed, self.connections[seen:]), times
 
     def close(self) -> None:
         self.http.shutdown()
@@ -186,6 +211,8 @@ class Server:
         self.thread.join(timeout=5)
         self.webhook.close()
         self.telemetry.close()
+        with server.pending_lock:
+            server.pending.clear()
         server.DATA, server.LOG, server.TELEMETRY, server.WEBHOOK_PATH = self.saved
         self.tmp.cleanup()
 
@@ -202,17 +229,47 @@ def sort_key(f: dict) -> tuple[str, str]:
 
 
 def replay(variant: str, case: list[dict]) -> tuple[int, dict, dict] | None:
-    """Returns (step, expected, observed) for the first disagreement with the model, or None."""
+    """Returns (step, expected, observed) for the first disagreement with the model, or None.
+
+    When a file change came later than SPEC.md allows, `expected` gives the bound on it as
+    `{"at_most": <ms>}` and `observed` the time it was first seen as `{"measured": <ms>}`."""
     model, sut = Model(), Server(variant)
     try:
         for i, s in enumerate(case):
-            observed = sut.step(s)
             expected = model.expect(s)
+            observed, times = sut.step(s, expected["files"])
             if observed != expected:
                 return i, expected, observed
+            for k, ms in enumerate(times):
+                if ms > FILE_MS:
+                    return i, with_file_time(expected, k, {"at_most": FILE_MS}), with_file_time(
+                        observed, k, {"measured": ms}
+                    )
         return None
     finally:
         sut.close()
+
+
+def with_file_time(o: dict, k: int, elapsed: dict) -> dict:
+    files = [dict(f) for f in o["files"]]
+    files[k]["elapsed_ms"] = elapsed
+    return {**o, "files": files}
+
+
+def agrees(recorded: object, actual: object) -> bool:
+    """Whether an outcome agrees with expected.json: `{"at_least": n}` there is met by a measurement of at
+    least `n`, and everything else must be equal."""
+    if isinstance(recorded, dict) and "at_least" in recorded:
+        return isinstance(actual, dict) and actual.get("measured", -1) >= recorded["at_least"]
+    if isinstance(recorded, dict):
+        return isinstance(actual, dict) and recorded.keys() == actual.keys() and all(
+            agrees(recorded[k], actual[k]) for k in recorded
+        )
+    if isinstance(recorded, list):
+        return isinstance(actual, list) and len(recorded) == len(actual) and all(
+            agrees(r, a) for r, a in zip(recorded, actual)
+        )
+    return recorded == actual
 
 
 def responses_only(case: list[dict], variant: str) -> tuple[int, dict, dict] | None:
@@ -220,7 +277,7 @@ def responses_only(case: list[dict], variant: str) -> tuple[int, dict, dict] | N
     model, sut = Model(), Server(variant)
     try:
         for i, s in enumerate(case):
-            observed, expected = sut.step(s), model.expect(s)
+            (observed, _), expected = sut.step(s), model.expect(s)
             if (observed["status"], observed["body"]) != (expected["status"], expected["body"]):
                 return i, expected, observed
         return None
@@ -241,7 +298,12 @@ class AttachmentsCorpusTest(unittest.TestCase):
         for name, bug in BUGS.items():
             with self.subTest(variant=name):
                 f = bug["failure"]
-                self.assertEqual(replay(name, bug["minimal_case"]), (f["step"], f["expected"], f["observed"]))
+                result = replay(name, bug["minimal_case"])
+                self.assertIsNotNone(result)
+                step, expected, observed = result
+                self.assertEqual(step, f["step"])
+                self.assertTrue(agrees(f["expected"], expected), f"expected {expected}")
+                self.assertTrue(agrees(f["observed"], observed), f"observed {observed}")
 
     def test_minimal_case_ends_at_the_failing_step(self) -> None:
         for name, bug in BUGS.items():

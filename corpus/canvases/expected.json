@@ -1,0 +1,158 @@
+{
+  "service": "canvases",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": { "description": "Behaves as SPEC.md says.", "violation": null },
+    "slow-miss": {
+      "description": "GET of a pixel on a canvas that does not exist retries the lookup five times, 50 ms apart, before answering 404.",
+      "violation": "timeout",
+      "minimal_case": [{ "op": "get", "name": "a", "x": 0, "y": 0 }],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 404,
+          "body": { "error": "not_found" },
+          "connections": [],
+          "elapsed_ms": { "at_most": 50 }
+        },
+        "observed": {
+          "status": 404,
+          "body": { "error": "not_found" },
+          "connections": [],
+          "elapsed_ms": { "at_least": 250 }
+        }
+      }
+    },
+    "backtracking-name": {
+      "description": "PUT checks the name with a regular expression whose nested repetition backtracks exponentially on a long word followed by a character outside the rule.",
+      "violation": "timeout",
+      "minimal_case": [{ "op": "put_invalid", "name": "aaaaaaaaaaaaaaaaaaaaaaaa!" }],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 400,
+          "body": { "error": "invalid_name" },
+          "connections": [],
+          "elapsed_ms": { "at_most": 50 }
+        },
+        "observed": {
+          "status": 400,
+          "body": { "error": "invalid_name" },
+          "connections": [],
+          "elapsed_ms": { "at_least": 200 }
+        }
+      }
+    },
+    "slow-fill": {
+      "description": "Fill sets the pixels one at a time instead of all at once.",
+      "violation": "timeout",
+      "minimal_case": [
+        { "op": "put", "name": "a", "width": 2048, "height": 2048 },
+        { "op": "fill", "name": "a", "colour": "#000000" }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": { "status": 204, "body": "", "connections": [], "elapsed_ms": { "at_most": 100 } },
+        "observed": { "status": 204, "body": "", "connections": [], "elapsed_ms": { "at_least": 200 } }
+      }
+    },
+    "undo-history": {
+      "description": "Fill keeps a copy of the canvas's pixels from before the fill, for an undo that does not exist, until the canvas is deleted or replaced.",
+      "violation": "resource",
+      "minimal_case": [
+        { "op": "put", "name": "a", "width": 2048, "height": 2048 },
+        { "op": "fill", "name": "a", "colour": "#000000" }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": { "status": 204, "body": "", "connections": [], "memory": { "at_most": 14680064 } },
+        "observed": { "status": 204, "body": "", "connections": [], "memory": { "at_least": 25165824 } }
+      }
+    },
+    "delete-keeps-pixels": {
+      "description": "DELETE moves the canvas to a trash that is never emptied, so its pixels stay in memory and the next canvas does not fit.",
+      "violation": "resource",
+      "minimal_case": [
+        { "op": "put", "name": "a", "width": 2048, "height": 2048 },
+        { "op": "delete", "name": "a" },
+        { "op": "put", "name": "a", "width": 2048, "height": 2048 }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 201,
+          "body": { "width": 2048, "height": 2048 },
+          "connections": [
+            {
+              "to": "analytics",
+              "method": "POST",
+              "path": "/capture",
+              "body": { "event": "canvas_created", "name": "a" }
+            }
+          ],
+          "memory": { "at_most": 14680064 }
+        },
+        "observed": {
+          "status": 201,
+          "body": { "width": 2048, "height": 2048 },
+          "connections": [
+            {
+              "to": "analytics",
+              "method": "POST",
+              "path": "/capture",
+              "body": { "event": "canvas_created", "name": "a" }
+            }
+          ],
+          "memory": { "at_least": 25165824 }
+        }
+      }
+    },
+    "batched-capture": {
+      "description": "Events to the analytics service are queued and sent in a batch 250 ms after the first of them, not as they happen.",
+      "violation": "timeout",
+      "minimal_case": [{ "op": "put", "name": "a", "width": 1, "height": 1 }],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201,
+          "body": { "width": 1, "height": 1 },
+          "connections": [
+            {
+              "to": "analytics",
+              "method": "POST",
+              "path": "/capture",
+              "body": { "event": "canvas_created", "name": "a" },
+              "elapsed_ms": { "at_most": 50 }
+            }
+          ]
+        },
+        "observed": {
+          "status": 201,
+          "body": { "width": 1, "height": 1 },
+          "connections": [
+            {
+              "to": "analytics",
+              "method": "POST",
+              "path": "/capture",
+              "body": { "event": "canvas_created", "name": "a" },
+              "elapsed_ms": { "at_least": 200 }
+            }
+          ]
+        }
+      }
+    },
+    "fill-copies": {
+      "description": "Fill builds the colours of the whole canvas before copying them in, so for a moment it holds the canvas twice.",
+      "violation": "resource",
+      "minimal_case": [
+        { "op": "put", "name": "a", "width": 2048, "height": 2048 },
+        { "op": "fill", "name": "a", "colour": "#000000" }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": { "status": 204, "body": "", "connections": [], "memory": { "at_most": 14680064 } },
+        "observed": { "status": 204, "body": "", "connections": [], "memory": { "at_least": 25165824 } }
+      }
+    }
+  }
+}

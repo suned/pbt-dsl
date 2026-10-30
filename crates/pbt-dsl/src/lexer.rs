@@ -2,7 +2,7 @@
 //! the parser never needs them. Comments are tokens, because the formatter keeps them.
 
 use crate::diag::Diagnostic;
-use crate::syntax::{DurationUnit, Span};
+use crate::syntax::{DurationUnit, SizeUnit, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
@@ -10,6 +10,8 @@ pub enum Tok {
     Num(i64),
     /// A number with a unit, such as `10s`.
     Duration(u64, DurationUnit),
+    /// A number with a unit of memory, such as `40MiB` (ADR 0030).
+    Size(u64, SizeUnit),
     Str(Vec<StrTok>),
     /// A regular expression after `matching`, without its slashes.
     Regex(String),
@@ -146,11 +148,29 @@ impl Lexer<'_> {
                         "s" => Tok::Duration(n as u64, DurationUnit::S),
                         "m" => Tok::Duration(n as u64, DurationUnit::M),
                         "h" => Tok::Duration(n as u64, DurationUnit::H),
+                        "B" => Tok::Size(n as u64, SizeUnit::B),
+                        "KiB" => Tok::Size(n as u64, SizeUnit::KiB),
+                        "MiB" => Tok::Size(n as u64, SizeUnit::MiB),
+                        "GiB" => Tok::Size(n as u64, SizeUnit::GiB),
+                        unit @ ("KB" | "kB" | "MB" | "GB" | "kb" | "mb" | "gb" | "Kb" | "Mb"
+                        | "Gb") => {
+                            let binary = match unit.chars().next() {
+                                Some('K' | 'k') => "KiB",
+                                Some('M' | 'm') => "MiB",
+                                _ => "GiB",
+                            };
+                            return Err(Diagnostic::new(
+                                start..self.pos,
+                                format!(
+                                    "`{unit}` means 1000 or 1024 to different readers; sizes use binary units, such as `{n}{binary}`"
+                                ),
+                            ));
+                        }
                         unit => {
                             return Err(Diagnostic::new(
                                 start..self.pos,
                                 format!(
-                                    "unknown unit `{unit}`; durations use `ms`, `s`, `m` or `h`, such as `10s`"
+                                    "unknown unit `{unit}`; durations use `ms`, `s`, `m` or `h`, such as `10s`, and sizes `B`, `KiB`, `MiB` or `GiB`, such as `40MiB`"
                                 ),
                             ));
                         }
@@ -378,10 +398,27 @@ mod tests {
     }
 
     #[test]
+    fn sizes() {
+        assert_eq!(
+            toks("40MiB 512B 2GiB 4KiB"),
+            [
+                Tok::Size(40, SizeUnit::MiB),
+                Tok::Size(512, SizeUnit::B),
+                Tok::Size(2, SizeUnit::GiB),
+                Tok::Size(4, SizeUnit::KiB),
+                Tok::Eof
+            ]
+        );
+        let e = lex("40MB").unwrap_err();
+        assert!(e.message.contains("`40MiB`"), "{}", e.message);
+        assert!(lex("40mib").is_err());
+    }
+
+    #[test]
     fn operators() {
         assert_eq!(toks("= != ->"), [Tok::Eq, Tok::Ne, Tok::Arrow, Tok::Eof]);
         assert_eq!(
-            toks("< <= > >= + - -1 : ..."),
+            toks("< <= > >= + - -1 : ... *"),
             [
                 Tok::Lt,
                 Tok::Le,
@@ -393,6 +430,7 @@ mod tests {
                 Tok::Num(1),
                 Tok::Colon,
                 Tok::Ellipsis,
+                Tok::Star,
                 Tok::Eof
             ]
         );

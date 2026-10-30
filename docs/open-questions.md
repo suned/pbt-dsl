@@ -38,8 +38,13 @@ starting points, not recommendations.
   port 443 by its destination only. Reading the request inside it needs the service to trust a
   certificate authority the framework controls: added to the image's trust store, passed by environment
   (`SSL_CERT_FILE` and its equivalents per runtime), or not at all for runtimes that pin their roots.
-- **Resource measurement precision.** What "memory" means (RSS, peak, cgroup accounting), and how to keep
-  measurement noise from causing flaky resource-bound failures.
+- **How noisy time is in a VM.** [ADR 0030](adr/0030-resources-in-the-dsl.md) bounds the time of
+  requests and effects, measured on the host, and confirms a shrunk failure by replaying it. How far the
+  time of a request varies between VMs restored from one snapshot, on a loaded host and on the first
+  request after a restore, decides how far a bound must be from what the correct service takes. Memory is
+  limited, not measured, so it has no such question. Noise also costs shrinking: `canvases`'
+  `backtracking-name` takes 700 to 950 of its 1,000 shrink attempts when its VM runs alone, and once, with
+  three VMs at a time (`devbox run test-vm`), ran out of them at two steps instead of one.
 - **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
   as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   several processes in one VM first, one VM each later. Replicas restored from one saved state share its
@@ -62,6 +67,74 @@ starting points, not recommendations.
   while the model's state depends on an order not yet known, attributing effects to requests that
   overlap (ADR 0021), `now` within a parallel branch (ADR 0020), and reporting a request that never
   completes as a deadlock. Replicas (ADR 0025) make in-process locks ineffective and race windows wider.
+- **Finding small memory leaks.** A leak is memory that grows with the number of requests rather than with
+  the data the service holds. It is the memory bug that matters most in a long-running service and the
+  hardest to see in a short test case, because the noise of garbage collectors (heaps grown and collected
+  by policy), allocators (freed memory kept, fragmentation) and lazy initialisation (imports, compiled
+  code, pools) is larger than what one request leaks. A feature that finds small leaks would be among the
+  most useful the framework could offer.
+
+  What [ADR 0030](adr/0030-resources-in-the-dsl.md) found while settling memory bounds:
+
+  - A memory limit, with a capacity in the model, finds a leak once it reaches the limit within one test
+    case: the model says there is room and the service has none. A whole canvas leaked at once does; a few
+    bytes a request do not.
+  - A bound on the memory retained after each action, in terms of the model, needs slack for all of the
+    noise, and so finds only large leaks, with false alarms on runtimes that keep what they free.
+  - A bound on the change in memory since the previous action passes freed memory that the allocator keeps
+    (a change of 0), but the noise is per action, so each action needs the slack, and the slacks add up: a
+    leak smaller than the slack passes every action however long the test case runs. A bound on the level
+    allows its slack once, and is the stronger of the two.
+  - What can work is **repetition**. Replay a cycle of actions that returns the model to the same state,
+    such as a put and a delete, many times. A leak grows with the number of rounds; the noise does not,
+    once the first rounds have settled lazy initialisation and the allocator's high-water mark.
+
+  Two ways to tell a leak from noise over the rounds:
+
+  - **Repeat under the limit until it is reached.** No measurement at all: the cycle runs under the
+    service's `memory_limit` until the kernel kills the service, which is a `resource` violation as any
+    other, or until a number of rounds has passed. A collector that collects under pressure, and an
+    allocator that has reached its high-water mark, survive any number of rounds; a leak does not. The
+    rounds it takes are the limit's slack divided by the leak per round: a leak of 1 KiB a round against
+    2 MiB of slack needs about 2,000 rounds, seconds for requests of a millisecond.
+  - **Measure between rounds and look for a trend.** At the same point of each round, ask the kernel to
+    reclaim what it can (`memory.reclaim`), and for runtimes that collect only under pressure, apply some
+    (briefly lower `memory.high`), then read the anonymous memory. A steady rise from round to round, from a
+    later round than the first, is a leak; a collector growing its heap rises in steps and stops. It finds
+    a leak in fewer rounds, but needs a rule for a trend, and measurements again.
+
+  Undecided:
+
+  - **Who chooses the cycle.** The framework, by finding a sequence of actions in a generated test case that
+    returns the model to a state it was in (the model is a value, so states can be compared), and repeating
+    that sequence; or the specification, by naming the actions that form a cycle. Random test cases rarely
+    return to a state, so the framework would have to construct cycles, for instance from an action and one
+    that undoes it.
+  - **When it runs.** After a run that found nothing, as a phase of its own, or only when asked, given what
+    many rounds cost in a VM.
+  - **How many rounds**, and how many are discarded first.
+  - **What the report shows:** the cycle, the rounds run, and either the round at which the service was
+    killed or the growth per round. Shrinking would look for the shortest cycle that still leaks.
+- **Shrinking a threshold over a sum.** A failure that needs several values to add up past a threshold,
+  such as the memory of several canvases against a limit
+  ([ADR 0030](adr/0030-resources-in-the-dsl.md)), can stop shrinking at a local minimum. Shrinking lowers
+  each value while the case still fails, so it ends with every value just above what the others leave,
+  and then no single deletion or lowering still fails: removing one contribution would need another raised,
+  which no edit does. `canvases`' `delete-keeps-pixels` ends at four steps, with an extra canvas of 700 by
+  875 pixels, instead of its three: the same three steps with the shrunk sizes pass (replayed in a VM),
+  and the fake in `interpret_canvases.rs` stops at a case of the same form. Hypothesis has a pass for this: lower one
+  value while raising another by as much. Open: whether to add one, how it pairs values that belong to
+  different steps, and what it costs in a VM. Its acceptance test checks the violation but not the size
+  until then. A time bound over a sum of sizes would stall the same way.
+- **Deleting a step that a later value refers to.** An `earlier` value is drawn as an index into the values
+  drawn so far, so deleting the step that drew one shifts what later choices mean: deleting
+  `delete-keeps-pixels`' harmless first step, a `fill` of a canvas that does not exist, turned the steps
+  after it into different ones that pass, so it stayed in the shrunk case. Since
+  [ADR 0029](adr/0029-shrink-structured-values-by-zeroing-and-realigning-spans.md) that step is deleted,
+  but the realigning passes of [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md)'s
+  shrinker still cover only a few small spans after a deletion. Open: whether shrinking should rewrite later `earlier` choices to keep
+  pointing at the same values when it deletes a step, as `one of` keeps its order
+  ([ADR 0023](adr/0023-draw-one-of-in-the-order-values-entered-the-state.md)).
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that
   [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) requires, and how to replay a
@@ -137,6 +210,16 @@ starting points, not recommendations.
 - **Allowances for effects.** ADR 0021 is a closed world: every file a request writes must be expected by
   a line of the action. A service that writes logs or caches as a matter of course needs a line in every
   action, unless the specification can allow such effects once for the service (`/var/log/...`).
+- **CPU time.** [ADR 0030](adr/0030-resources-in-the-dsl.md) bounds the time a request takes and the
+  memory a service may hold, not the CPU time it uses, totals over a run, or the number of CPUs it is
+  given.
+- **Limits that follow the model.** ADR 0030's memory limit is fixed, so a service whose data has no limit
+  needs a capacity in its specification. Whether a service that has no capacity needs a limit that grows
+  with the model, and how it would be enforced, is open until one does.
+- **Bounds on growth.** How time or memory grows with the size of the input (a request that is linear in
+  the size of a canvas, not quadratic), rather than a bound at each step (ADR 0030).
+- **The size of a text.** Whether the model can say how long a text is, for bounds and capacities in terms
+  of bytes stored rather than counts.
 - **Contents that are not text.** ADR 0021 matches file contents and request bodies as UTF-8 text or JSON.
   Binary contents (images, archives, protocol buffers) match no pattern.
 - **Topology.** Where the services, their replicas and the infrastructure between them are declared

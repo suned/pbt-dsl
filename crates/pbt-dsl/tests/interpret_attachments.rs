@@ -6,6 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::{Fake, Handler};
 use pbt_dsl::{Call, Spec};
@@ -30,14 +31,31 @@ enum Bug {
     NotifyUnchanged,
     NewlineOnDisk,
     WrongEvent,
+    WriteBehind,
 }
+
+/// write-behind: from a write to its file being written.
+const FLUSH_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct State {
     /// The files the service holds, by absolute path.
     files: BTreeMap<String, String>,
     effects: Vec<Effect>,
+    /// write-behind: file changes that happen later, and when.
+    later: Vec<(Instant, Effect)>,
     phoned_home: bool,
+}
+
+impl State {
+    /// The effects that have happened by now.
+    fn happened(&mut self) -> &[Effect] {
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = self.later.drain(..).partition(|(at, _)| *at <= now);
+        self.later = later;
+        self.effects.extend(due.into_iter().map(|(_, e)| e));
+        &self.effects
+    }
 }
 
 #[derive(Clone, Default)]
@@ -110,6 +128,7 @@ impl Attachments {
                 path: "/events".into(),
                 body: body.into_bytes(),
             },
+            at: None,
         });
     }
 
@@ -160,6 +179,7 @@ impl Handler for Attachments {
                     st.effects.push(Effect::Connection {
                         destination: "telemetry.example:443".into(),
                         received: Received::Refused,
+                        at: None,
                     });
                 }
                 if self.bug == Bug::StrayLog {
@@ -186,6 +206,10 @@ impl Handler for Attachments {
                     (Some(_), _) => (FileChange::Changed, "replaced"),
                 };
                 Attachments::file(&mut st, &file, change);
+                if self.bug == Bug::WriteBehind {
+                    let effect = st.effects.pop().expect("the file's effect");
+                    st.later.push((Instant::now() + FLUSH_AFTER, effect));
+                }
                 self.notify(&mut st, event, &key);
                 (if old.is_none() { 201 } else { 200 }, String::new())
             }
@@ -218,7 +242,13 @@ impl Handler for Attachments {
     }
 
     fn effects(&self) -> Option<Vec<Effect>> {
-        Some(std::mem::take(&mut self.state.lock().unwrap().effects))
+        let mut st = self.state.lock().unwrap();
+        st.happened();
+        Some(std::mem::take(&mut st.effects))
+    }
+
+    fn peek_effects(&self) -> Option<Vec<Effect>> {
+        Some(self.state.lock().unwrap().happened().to_vec())
     }
 }
 
@@ -404,4 +434,17 @@ fn a_request_body_is_checked() {
         "{}",
         f.violation.observed
     );
+}
+
+#[test]
+fn a_file_written_too_late_times_out() {
+    let (f, steps) = failure(Bug::WriteBehind);
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(f.violation.kind, Kind::Timeout);
+    assert_eq!(f.violation.check, "put");
+    assert_eq!(
+        f.violation.expected,
+        r#"file created at "/data/{any name}", contents "" within 100ms"#
+    );
+    assert_eq!(f.violation.observed, "none within 100ms");
 }

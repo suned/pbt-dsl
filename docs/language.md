@@ -6,10 +6,11 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 `service` block), [0015](adr/0015-syntax-of-the-dsl-version-2.md) (version 2),
 [0019](adr/0019-check-invariants-after-every-action.md) (invariants),
 [0020](adr/0020-time-in-the-dsl.md) (time), [0021](adr/0021-effects-in-the-dsl.md) (effects) and
-[0028](adr/0028-generate-structured-and-invalid-input.md) (structured and invalid input). The examples come
-from the corpus: [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt),
-[`accounts.pbt`](../corpus/accounts/accounts.pbt), [`sessions.pbt`](../corpus/sessions/sessions.pbt),
-[`attachments.pbt`](../corpus/attachments/attachments.pbt) and [`orders.pbt`](../corpus/orders/orders.pbt).
+[0028](adr/0028-generate-structured-and-invalid-input.md) (structured and invalid input) and
+[0030](adr/0030-resources-in-the-dsl.md) (resources). The examples come from the corpus:
+[`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt),
+[`sessions.pbt`](../corpus/sessions/sessions.pbt), [`attachments.pbt`](../corpus/attachments/attachments.pbt),
+[`orders.pbt`](../corpus/orders/orders.pbt) and [`canvases.pbt`](../corpus/canvases/canvases.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
@@ -57,6 +58,7 @@ service kv_store {
 | `env NAME = "…"` | an environment variable; repeatable | the image's |
 | `port <name> = <number>` | the number the service listens on for a port name; one port for now | required |
 | `ready_timeout = <duration>` | how long to wait for every port to accept a connection (`500ms`, `10s`, `2m`, `1h`) | `30s` |
+| `memory_limit = <size>` | a hard limit on the service's memory, as a container's (see [Resources](#resources)) | the VM's memory |
 
 Strings in `command` and `env` may name a port, as in `"{api}"`, which stands for its number. With
 `pbt run --no-isolation`, the command runs on the host; a `workdir` inside a layer's path is that layer's
@@ -178,11 +180,12 @@ Besides the response, `expect` lines can state what a request does to files and 
 `expect <field> <value>, …` checks the response's fields; a field that is left out is not checked. For
 `http` the fields are `status` (an integer) and `body` (text, a JSON pattern, or an object or a list from
 the model, which the body must equal as JSON). `headers` cannot be checked yet. `any <name>` as a field's
-whole value, as in `expect status any code`, matches any value and gives it the name.
+whole value, as in `expect status any code`, matches any value and gives it the name. The last field may be
+`within <duration>`, the longest the request may take (see [Resources](#resources)).
 
 ```text
 expect status 200, body store[key]
-expect status 204
+expect status 204, within 100ms
 ```
 
 ### JSON bodies
@@ -421,13 +424,83 @@ action put(key from keys, value from values) {
 
 `{any name}` in text also works in a response's `body`, such as `body "created {any id}"`.
 
+## Resources
+
+A specification can bound the time a request takes, the time its effects take, and the memory the service
+may use.
+
+```text
+service canvases {
+  …
+  memory_limit = 32MiB
+}
+
+action put(name from names, w from sides, h from sides) {
+  request http PUT "/canvases/{name}" on api with body {"width": w, "height": h}
+  when sum of width[n] * height[n] for each n in width + w * h > 4194304 -> {
+    expect status 507, body {"error": "full"}, within 50ms
+  }
+  …
+  otherwise                                                              -> {
+    expect status 201, body {"width": w, "height": h}, within 100ms
+    expect http POST "/capture" on "analytics.test:80" with body {
+      "event": "canvas_created",
+      "name": name,
+    }, within 50ms
+    …
+  }
+}
+```
+
+- **`within <duration>`** on the response's `expect` line is the longest the request may take, from the
+  first byte of the request sent to the last byte of the response read, measured by the framework. Each
+  rule has its own, so a refusal can be bound more tightly than the work it refuses. The duration is an
+  expression over the arguments, the state and, like `where`, the values the line binds, such as
+  `within 10ms + 1ms * n`. One that is not longer than nothing is a mistake in the specification.
+- **It is the timeout.** The rule that applies is known before the request is sent, and so is its bound,
+  unless it reads a value from the response. The framework waits that long and no longer: a response that
+  does not come within it is a `timeout` violation, and the test case ends there. Without a bound, or with
+  one that reads the response, the framework waits up to 5 s, and a request that takes longer is a
+  `timeout` violation too.
+- **`within` on an effect line** is the longest from the start of the request to the effect: an
+  outbound HTTP request received in full, a connection opened, or a file in the state the line expects,
+  contents included. A line with a bound may be matched after the response: the action ends only when every
+  such line has matched or its bound has passed. Files are checked again, one check after another, until
+  then; a file's time is when the first check that saw it so was sent. A bound sees the arguments, the state
+  and the response's values, not its own line's.
+- **Late or missing.** A bounded line that matched too late, or that nothing matched while everything the
+  request did is accounted for, is a `timeout` violation naming the line. When something else happened
+  instead, such as a file at another path, it is an `effect` violation, as without a bound. A line without
+  a bound must have matched by the time the action ends, as before.
+- **`memory_limit = <size>`** is a hard limit, as a container's: everything the service's processes are
+  charged for, from the moment it starts, may never exceed it. The kernel first reclaims what it can, such
+  as the page cache, and kills the service if that is not enough. That is a `resource` violation of the
+  action that was running, and the test case ends there; a wrong response is reported first. A service
+  killed before it is ready cannot be tested, and `pbt run` exits with 3. A runtime that sizes itself from
+  its container's limit finds this one at `/sys/fs/cgroup`. The service's files are on a disk, so what it
+  writes is page cache, as in a container.
+- **Sizes** are a whole number and a binary unit: `B`, `KiB`, `MiB` or `GiB`, such as `40MiB`. For now they
+  appear only in the `service` block.
+- **A limit needs a capacity.** A service that stores whatever it is sent fails under any limit once enough
+  is sent. Its specification states the capacity the service enforces, as `canvases` refuses a `PUT` beyond
+  4,194,304 pixels with `507`; then a leak shows where the model says there is room and the service has
+  none.
+
+`pbt run --no-isolation` refuses a specification with a `memory_limit`, which needs a VM, and runs one with
+`within` on its responses.
+
+A failure that depends on time or memory is shrunk towards its threshold, where noise decides. The shrunk
+case is replayed three times; if any replay does not fail the same way, the cases shrinking accepted before
+it are replayed, from the smallest up, and the report gives the first that fails every time, and how many
+steps back it is.
+
 ## Expressions
 
 | Kind | Forms |
 |---|---|
-| Values | text `"…"` with `{…}` interpolation; integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}` |
+| Values | text `"…"` with `{…}` interpolation; integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
 | Names | arguments, bound values, states, and `now` |
-| Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; `a * b` on integers; a time plus or minus a duration is a time, and a time minus a time is a duration; leaving the 64-bit range is a mistake in the specification |
+| Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Conversion | `d as seconds`, `t as unix seconds` (see [Time](#time)) |
 | Collections | `x[k]` (a map's entry), `o["f"]` (an object's field), `xs[i]` (a list's element, from 0), `k in x`, `k not in x`, `count(x)` |
@@ -457,6 +530,6 @@ writes an integer in decimal, and `as` writes a time or a duration as an integer
 line between declarations (consecutive `state` and `random` lines stay together unless separated by a blank
 line), and the `service` entries in a fixed order. A line longer than 100 characters breaks: first `where`
 moves to a line of its own, and each condition it joins with `and` to one more line if it is still too long;
-then a body's or contents' JSON object puts one field on each line, and a `[… for each …]` list puts its
-body on a line of its own. A `random` definition that is too long puts each alternative after the first on
-a line of its own, starting with `or`, and an object one field on each line.
+then `within`; then a body's or contents' JSON object puts one field on each line, and a `[… for each …]`
+list puts its body on a line of its own. A `random` definition that is too long puts each alternative after
+the first on a line of its own, starting with `or`, and an object one field on each line.

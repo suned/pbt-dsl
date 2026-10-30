@@ -21,6 +21,7 @@ fn manifest_lists_exactly_the_tested_variants() {
             "read-writes",
             "stray-log",
             "unescaped-key",
+            "write-behind",
             "wrong-event"
         ]
     );

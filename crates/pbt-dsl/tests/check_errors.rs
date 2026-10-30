@@ -7,6 +7,7 @@ const KV_STORE: &str = include_str!("../../../corpus/kv-store/kv-store.pbt");
 const ACCOUNTS: &str = include_str!("../../../corpus/accounts/accounts.pbt");
 const ATTACHMENTS: &str = include_str!("../../../corpus/attachments/attachments.pbt");
 const ORDERS: &str = include_str!("../../../corpus/orders/orders.pbt");
+const CANVASES: &str = include_str!("../../../corpus/canvases/canvases.pbt");
 
 /// The rendered errors after replacing `from` with `to` in the specification `src`, named `name`.
 fn errors_in(name: &str, src: &str, from: &str, to: &str) -> String {
@@ -29,6 +30,7 @@ fn corpus_specifications_are_correct() {
     Spec::parse("accounts.pbt", ACCOUNTS).unwrap();
     Spec::parse("attachments.pbt", ATTACHMENTS).unwrap();
     Spec::parse("orders.pbt", ORDERS).unwrap();
+    Spec::parse("canvases.pbt", CANVASES).unwrap();
 }
 
 /// The first line of each error after replacing `from` with `to` in orders.pbt.
@@ -296,7 +298,7 @@ fn relative_layer_path() {
 fn unknown_duration_unit() {
     assert_eq!(
         errors("ready_timeout = 10s", "ready_timeout = 10d"),
-        "kv-store.pbt:8:19: error: unknown unit `d`; durations use `ms`, `s`, `m` or `h`, such as `10s`\n  |\n8 |   ready_timeout = 10d\n  |                   ^^^\n"
+        "kv-store.pbt:8:19: error: unknown unit `d`; durations use `ms`, `s`, `m` or `h`, such as `10s`, and sizes `B`, `KiB`, `MiB` or `GiB`, such as `40MiB`\n  |\n8 |   ready_timeout = 10d\n  |                   ^^^\n"
     );
 }
 
@@ -546,4 +548,77 @@ fn now_is_reserved() {
         ),
         "sessions.pbt:25:17: error: `now` is a keyword and cannot be used as an argument name\n   |\n25 | action timestep(now from delays) {\n   |                 ^^^\n"
     );
+}
+
+fn canvases_errors(from: &str, to: &str) -> String {
+    errors_in("canvases.pbt", CANVASES, from, to)
+}
+
+/// The first line of each error message, without the source excerpt.
+fn first_lines(errors: &str) -> Vec<&str> {
+    errors.lines().filter(|l| l.contains(": error: ")).collect()
+}
+
+#[test]
+fn resource_errors() {
+    for (from, to, first_line) in [
+        (
+            "expect status 204, within 50ms",
+            "expect status 204, within 50",
+            "canvases.pbt:81:31: error: `within` needs a duration, but this is an integer; write its unit, such as `50ms`",
+        ),
+        (
+            "expect status 204, within 50ms",
+            "expect status 204, within 50ms * 2ms",
+            "canvases.pbt:81:31: error: cannot multiply a duration by a duration; a duration multiplies an integer, such as `1ms * n`",
+        ),
+        (
+            "expect status 204, within 50ms",
+            "expect status 204, within 50ms, body \"\"",
+            "canvases.pbt:81:35: error: `within` is the last field of an `expect` line",
+        ),
+        (
+            "memory_limit = 32MiB",
+            "memory_limit = 40MB",
+            "canvases.pbt:11:18: error: `MB` means 1000 or 1024 to different readers; sizes use binary units, such as `40MiB`",
+        ),
+        (
+            "memory_limit = 32MiB",
+            "memory_limit = 40",
+            "canvases.pbt:11:18: error: `memory_limit` is a size, such as `40MiB`",
+        ),
+        (
+            "memory_limit = 32MiB",
+            "memory_limit = 0MiB",
+            "canvases.pbt:11:18: error: a `memory_limit` of nothing leaves no room for the service",
+        ),
+        (
+            "+ w * h > 4194304",
+            "+ w * h > 4MiB",
+            "canvases.pbt:31:66: error: a size can only be used in the `service` block, as in `memory_limit = 40MiB`",
+        ),
+    ] {
+        let errors = canvases_errors(from, to);
+        assert_eq!(first_lines(&errors), [first_line], "{to}:\n{errors}");
+    }
+}
+
+#[test]
+fn an_effect_bound_cannot_read_its_own_line() {
+    let errors = attachments_errors(
+        r#"expect file created at "/data/{any name}", contents value, within 100ms"#,
+        r#"expect file created at "/data/{any name}", contents value, within 1ms * count(name)"#,
+    );
+    assert!(errors.contains("error: `name` is not defined"), "{errors}");
+}
+
+#[test]
+fn a_bound_may_read_the_response() {
+    let src = CANVASES.replacen(
+        "expect status 200, body {\"colour\": colour[name]},\n    within 50ms",
+        "expect status 200, body {\"colour\": any c}, within 50ms where c = colour[name]",
+        1,
+    );
+    assert_ne!(src, CANVASES);
+    Spec::parse("canvases.pbt", &src).unwrap();
 }

@@ -4,10 +4,11 @@
 //!
 //! ```text
 //! pbt-vmm --kernel PATH --initrd PATH --cmdline TEXT --cpus N --memory-mib N
-//!         --machine-id PATH --console PATH --net PATH --vsock PATH [--disk PATH]...
+//!         --machine-id PATH --console PATH --net PATH --vsock PATH [--disk PATH]... [--rw-disk PATH]
 //! ```
 //!
 //! - `--disk`: a disk image attached read-only as a virtio block device, in order (`/dev/vda`, `/dev/vdb`, …).
+//! - `--rw-disk`: a disk image attached writable, after the read-only ones.
 //! - `--machine-id`: the VM's identity. Created when missing. A saved state can only be restored by a VM
 //!   with the same identity.
 //! - `--console`: a file that receives the guest's console output.
@@ -60,6 +61,7 @@ struct Args {
     net: PathBuf,
     vsock: PathBuf,
     disks: Vec<PathBuf>,
+    rw_disk: Option<PathBuf>,
 }
 
 fn number<T: std::str::FromStr>(value: String, name: &str) -> Result<T, String> {
@@ -83,6 +85,7 @@ fn parse_args() -> Result<Args, String> {
             map.insert(name.to_string(), value);
         }
     }
+    let rw_disk = map.remove("rw-disk").map(PathBuf::from);
     let mut get = |name: &str| map.remove(name).ok_or_else(|| format!("missing --{name}"));
     Ok(Args {
         kernel: get("kernel")?.into(),
@@ -95,6 +98,7 @@ fn parse_args() -> Result<Args, String> {
         net: get("net")?.into(),
         vsock: get("vsock")?.into(),
         disks,
+        rw_disk,
     })
 }
 
@@ -265,11 +269,12 @@ fn configure(args: &Args) -> Result<Retained<VZVirtualMachineConfiguration>, Str
         let vsock: &VZSocketDeviceConfiguration = &vsock;
         config.setSocketDevices(&NSArray::from_slice(&[vsock]));
         let mut disks = Vec::new();
-        for path in &args.disks {
+        let read_only = args.disks.iter().map(|d| (d, true));
+        for (path, read_only) in read_only.chain(args.rw_disk.iter().map(|d| (d, false))) {
             let attachment = VZDiskImageStorageDeviceAttachment::initWithURL_readOnly_error(
                 VZDiskImageStorageDeviceAttachment::alloc(),
                 &file_url(&path.to_string_lossy()),
-                true,
+                read_only,
             )
             .map_err(|e| format!("disk {}: {}", path.display(), describe(&e)))?;
             disks.push(VZVirtioBlockDeviceConfiguration::initWithAttachment(

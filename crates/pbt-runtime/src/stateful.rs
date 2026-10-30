@@ -17,7 +17,14 @@ pub trait StateMachine {
     /// The next command, or `None` when no command can be chosen in this model, which ends the test case.
     fn gen_command(&self, model: &Self::Model, c: &mut Choices) -> Option<Self::Command>;
 
-    fn run(&self, sut: &mut Self::Sut, command: &Self::Command) -> Self::Response;
+    /// Runs a command against the SUT. The model is the state before the command, which the machine may
+    /// read to decide how to run it, such as how long to wait for a response (ADR 0030).
+    fn run(
+        &self,
+        sut: &mut Self::Sut,
+        model: &Self::Model,
+        command: &Self::Command,
+    ) -> Self::Response;
 
     /// Checks a response against the model, and advances the model past the command.
     fn check(
@@ -83,7 +90,7 @@ fn run_case<M: StateMachine>(
         else {
             break;
         };
-        let response = machine.run(&mut sut, &command);
+        let response = machine.run(&mut sut, &model, &command);
         steps.push(command.clone());
         if let Err(v) = machine.check(&mut model, &command, &response) {
             return Outcome::Fail(v);

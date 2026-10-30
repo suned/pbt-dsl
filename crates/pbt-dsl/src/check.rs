@@ -65,6 +65,8 @@ pub struct ServiceConfig {
     pub env: Vec<(String, Template)>,
     pub ports: Vec<(String, u16)>,
     pub ready_timeout: std::time::Duration,
+    /// The hard limit on the service's memory, in bytes (ADR 0030).
+    pub memory_limit: Option<u64>,
 }
 
 /// A string in `command` or `env`, which may refer to ports by name.
@@ -166,6 +168,10 @@ pub struct HttpRequest {
 pub struct Rule {
     pub when: Option<Expr>,
     pub fields: Vec<(String, Expr)>,
+    /// The longest the request may take (ADR 0030).
+    pub within: Option<Expr>,
+    /// Whether `within` reads a value bound from the response, and so is known only once it is read.
+    pub within_reads_response: bool,
     pub where_: Option<Expr>,
     /// The names `any` binds in the fields' patterns, and the kind of value each must be.
     pub bindings: Vec<(String, Scalar)>,
@@ -181,6 +187,9 @@ pub struct Rule {
 #[derive(Debug, Clone)]
 pub struct EffectDef {
     pub kind: EffectDefKind,
+    /// How soon after the start of the request the effect happens (ADR 0030). It reads the arguments, the
+    /// state and the response's bindings, never its own line's.
+    pub within: Option<Expr>,
     pub where_: Option<Expr>,
 }
 
@@ -315,7 +324,8 @@ struct Checker {
 
 /// A check that waits until the types it needs are known.
 enum Deferred {
-    /// `l + r` or `l - r`, of type `res`. Integers, durations and times combine as `ARITHMETIC` says.
+    /// `l + r`, `l - r` or `l * r`, of type `res`. Integers, durations and times combine as `ARITHMETIC`
+    /// says.
     Arith {
         op: BinOp,
         l: Ty,
@@ -332,8 +342,8 @@ enum Deferred {
     Body { ty: Ty, span: Span },
 }
 
-/// How `+` and `-` combine integers (N), durations (D) and times (T): the left operand, the right operand
-/// and the result (ADR 0020).
+/// How `+`, `-` and `*` combine integers (N), durations (D) and times (T): the left operand, the right
+/// operand and the result (ADR 0020, 0030).
 const ARITHMETIC: &[(BinOp, [Arith; 3])] = &[
     (BinOp::Add, [Arith::N, Arith::N, Arith::N]),
     (BinOp::Add, [Arith::D, Arith::D, Arith::D]),
@@ -343,6 +353,9 @@ const ARITHMETIC: &[(BinOp, [Arith; 3])] = &[
     (BinOp::Sub, [Arith::D, Arith::D, Arith::D]),
     (BinOp::Sub, [Arith::T, Arith::D, Arith::T]),
     (BinOp::Sub, [Arith::T, Arith::T, Arith::D]),
+    (BinOp::Mul, [Arith::N, Arith::N, Arith::N]),
+    (BinOp::Mul, [Arith::D, Arith::N, Arith::D]),
+    (BinOp::Mul, [Arith::N, Arith::D, Arith::D]),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -416,6 +429,23 @@ fn is_json(e: &Expr) -> bool {
 /// Whether an expression is a string that binds a value with `{any name}`: a text pattern.
 pub(crate) fn binds_in_text(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Str(parts) if parts.iter().any(|p| matches!(p, StrPart::Interp(x) if matches!(x.kind, ExprKind::Any(_)))))
+}
+
+/// Whether `e` reads any of `names`.
+fn mentions(e: &Expr, names: &BTreeMap<String, Ty>) -> bool {
+    let sub = |x: &Expr| mentions(x, names);
+    match &e.kind {
+        ExprKind::Name(n) => names.contains_key(n),
+        ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::As(x, _) => sub(x),
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => sub(a) || sub(b),
+        ExprKind::ForEach(b) | ExprKind::Sum(b) => sub(&b.collection) || sub(&b.body),
+        ExprKind::Str(parts) => parts
+            .iter()
+            .any(|p| matches!(p, StrPart::Interp(x) if sub(x))),
+        ExprKind::List(items) => items.iter().any(sub),
+        ExprKind::Object { fields, .. } => fields.iter().any(|f| sub(&f.value)),
+        _ => false,
+    }
 }
 
 /// What names an expression may use.
@@ -727,6 +757,7 @@ impl Checker {
                 env: Vec::new(),
                 ports: Vec::new(),
                 ready_timeout: DEFAULT_READY_TIMEOUT,
+                memory_limit: None,
             };
             (empty, 0..0)
         });
@@ -860,13 +891,17 @@ impl Checker {
             [] => {
                 if !self.failed_as.contains(&operands.0) && !self.failed_as.contains(&operands.1) {
                     let (a, b) = (self.describe(&lt), self.describe(&rt));
-                    let mut msg = if *op == BinOp::Add {
-                        format!("cannot add {b} to {a}")
-                    } else {
-                        format!("cannot subtract {b} from {a}")
+                    let mut msg = match op {
+                        BinOp::Add => format!("cannot add {b} to {a}"),
+                        BinOp::Sub => format!("cannot subtract {b} from {a}"),
+                        _ => format!("cannot multiply {a} by {b}"),
                     };
                     let timely = |t: &Ty| matches!(t, Ty::Time | Ty::Duration);
-                    if (lt == Ty::Num && timely(&rt)) || (rt == Ty::Num && timely(&lt)) {
+                    if *op == BinOp::Mul {
+                        if lt == Ty::Duration && rt == Ty::Duration {
+                            msg.push_str("; a duration multiplies an integer, such as `1ms * n`");
+                        }
+                    } else if (lt == Ty::Num && timely(&rt)) || (rt == Ty::Num && timely(&lt)) {
                         msg.push_str("; an amount of time is a duration, such as `5s`");
                     }
                     self.error(span.clone(), msg);
@@ -1048,6 +1083,7 @@ impl Checker {
             env: Vec::new(),
             ports: Vec::new(),
             ready_timeout: DEFAULT_READY_TIMEOUT,
+            memory_limit: None,
         };
         // Ports first, so that `command` and `env` can refer to them wherever they are written.
         for e in entries {
@@ -1150,6 +1186,19 @@ impl Checker {
                         config.ready_timeout = std::time::Duration::from_millis(n * unit.millis());
                     }
                     _ => self.error(v.span.clone(), "`ready_timeout` is a duration, such as `10s`"),
+                },
+                EntryKind::MemoryLimit(v) => match v.kind {
+                    ExprKind::Size(n, unit) if n > 0 => match n.checked_mul(unit.bytes()) {
+                        Some(bytes) => config.memory_limit = Some(bytes),
+                        None => self.error(v.span.clone(), "this size is too large"),
+                    },
+                    ExprKind::Size(..) => {
+                        self.error(v.span.clone(), "a `memory_limit` of nothing leaves no room for the service")
+                    }
+                    _ => self.error(
+                        v.span.clone(),
+                        "`memory_limit` is a size, such as `40MiB`",
+                    ),
                 },
             }
         }
@@ -1950,6 +1999,9 @@ impl Checker {
                 if let Some(w) = &e.where_ {
                     self.condition(w, &scope, "`where`");
                 }
+                if let Some(d) = &e.within {
+                    self.duration(d, &scope);
+                }
             }
         }
 
@@ -2011,6 +2063,27 @@ impl Checker {
                 };
                 self.condition(w, &where_scope, "`where`");
             }
+            // A bound sees the response's bindings, like a `where`. An effect line's bound does not see its
+            // own line's: it says how long to wait for the line to match, so it is needed before it has.
+            let response_scope = Scope {
+                params: &param_types,
+                bindings: Some(&response_names),
+                states: true,
+                context: "",
+            };
+            if let Some(d) = &r.expect.within {
+                self.duration(d, &response_scope);
+            }
+            for e in &r.effects {
+                if let Some(d) = &e.within {
+                    self.duration(d, &response_scope);
+                }
+            }
+            let within_reads_response = r
+                .expect
+                .within
+                .as_ref()
+                .is_some_and(|d| mentions(d, &response_names));
             let bindings: BTreeMap<String, Ty> = bound
                 .iter()
                 .map(|(n, t, _)| (n.clone(), t.clone()))
@@ -2060,6 +2133,8 @@ impl Checker {
             checked_rules.push(Rule {
                 when: r.when.cloned(),
                 fields,
+                within: r.expect.within.clone(),
+                within_reads_response,
                 where_: r.expect.where_.clone(),
                 bindings: bound
                     .iter()
@@ -2121,6 +2196,8 @@ impl Checker {
             rules: vec![Rule {
                 when: None,
                 fields: Vec::new(),
+                within: None,
+                within_reads_response: false,
                 where_: None,
                 bindings: Vec::new(),
                 updates: Vec::new(),
@@ -2428,6 +2505,7 @@ impl Checker {
         }
         Some(EffectDef {
             kind,
+            within: e.within.clone(),
             where_: e.where_.clone(),
         })
     }
@@ -2863,6 +2941,13 @@ impl Checker {
                 ty
             }
             ExprKind::Duration(..) => Ty::Duration,
+            ExprKind::Size(..) => {
+                self.error(
+                    e.span.clone(),
+                    "a size can only be used in the `service` block, as in `memory_limit = 40MiB`",
+                );
+                self.fresh()
+            }
             ExprKind::As(inner, form) => {
                 let hint = self.as_hint.take();
                 let want = match form {
@@ -3103,12 +3188,7 @@ impl Checker {
                             });
                         }
                     }
-                    BinOp::Mul => {
-                        self.integer(l, scope, "`*`");
-                        self.integer(r, scope, "`*`");
-                        return Ty::Num;
-                    }
-                    BinOp::Add | BinOp::Sub => {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => {
                         let word = format!("`{}`", op.as_str());
                         let lt = self.infer(l, scope);
                         if let ExprKind::As(inner, form) = &r.kind {
@@ -3123,10 +3203,10 @@ impl Checker {
                             self.as_hint = Some(format!(
                                 "`as` binds more tightly than `{}`, so to convert the {}, write `{}`",
                                 op.as_str(),
-                                if *op == BinOp::Add {
-                                    "sum"
-                                } else {
-                                    "difference"
+                                match op {
+                                    BinOp::Add => "sum",
+                                    BinOp::Sub => "difference",
+                                    _ => "product",
                                 },
                                 format::expr(&converted)
                             ));
@@ -3213,14 +3293,19 @@ impl Checker {
         });
     }
 
-    fn integer(&mut self, e: &Expr, scope: &Scope, word: &str) {
+    /// Checks the duration after `within` (ADR 0030).
+    fn duration(&mut self, e: &Expr, scope: &Scope) {
         let ty = self.infer(e, scope);
-        if !self.unify(&ty, &Ty::Num) {
+        if !self.unify(&ty, &Ty::Duration) {
             let found = self.describe(&ty);
-            self.error(
-                e.span.clone(),
-                format!("{word} needs integers, but this is {found}"),
-            );
+            let msg = if self.resolve(&ty) == Ty::Num {
+                format!(
+                    "`within` needs a duration, but this is {found}; write its unit, such as `50ms`"
+                )
+            } else {
+                format!("`within` needs a duration, such as `50ms`, but this is {found}")
+            };
+            self.error(e.span.clone(), msg);
         }
     }
 
