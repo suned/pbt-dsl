@@ -2,7 +2,7 @@
 
 The behaviour is specified in SPEC.md. Each planted bug is a single `if VARIANT == ...` branch; with
 `--variant correct` none of them is taken. Every bug answers every request correctly: it shows only in the
-files the service writes or the connections it makes.
+files the service writes, the connections it makes, or how soon it writes them.
 """
 
 import argparse
@@ -10,6 +10,7 @@ import json
 import os
 import socket
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import unquote_to_bytes, urlsplit
 
@@ -24,6 +25,7 @@ VARIANTS = (
     "notify-unchanged",
     "newline-on-disk",
     "wrong-event",
+    "write-behind",
 )
 PREFIX = "/attachments/"
 MAX_KEY = 64
@@ -36,7 +38,11 @@ TELEMETRY = ("telemetry.example", 443)  # phone-home
 WEBHOOK: tuple[str, int] | None = None  # the webhook's host and port
 WEBHOOK_PATH = "/"
 
+FLUSH_AFTER = 0.5  # write-behind: seconds from a write to its file being written
+
 phoned_home = False
+pending: dict[str, bytes] = {}  # write-behind: values not yet in their files, by path
+pending_lock = threading.Lock()
 
 
 class Failure(Exception):
@@ -60,6 +66,9 @@ def file_for(key: str) -> str:
 
 
 def read(path: str) -> bytes | None:
+    with pending_lock:
+        if path in pending:
+            return pending[path]
     try:
         with open(path, "rb") as f:
             value = f.read()
@@ -71,6 +80,25 @@ def read(path: str) -> bytes | None:
 
 
 def write(path: str, value: bytes) -> None:
+    if VARIANT == "write-behind":
+        with pending_lock:
+            pending[path] = value
+        timer = threading.Timer(FLUSH_AFTER, flush, args=(path,))
+        timer.daemon = True
+        timer.start()
+        return
+    write_now(path, value)
+
+
+def flush(path: str) -> None:
+    """write-behind: writes a pending value to its file, unless it was deleted or written since."""
+    with pending_lock:
+        value = pending.pop(path, None)
+        if value is not None:
+            write_now(path, value)
+
+
+def write_now(path: str, value: bytes) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
@@ -139,12 +167,16 @@ def get(key: str) -> tuple[int, bytes]:
 
 def delete(key: str) -> tuple[int, bytes]:
     path = file_for(key)
-    if not os.path.exists(path):
+    with pending_lock:
+        was_pending = pending.pop(path, None) is not None  # write-behind
+    exists = os.path.exists(path)
+    if not was_pending and not exists:
         raise Failure(404)
-    if VARIANT == "delete-keeps-file":
-        os.replace(path, path + ".deleted")
-    else:
-        os.remove(path)
+    if exists:
+        if VARIANT == "delete-keeps-file":
+            os.replace(path, path + ".deleted")
+        else:
+            os.remove(path)
     if VARIANT != "missing-notify":
         notify("deleted", key)
     return 204, b""

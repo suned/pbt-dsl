@@ -2,8 +2,8 @@
 
 Named blobs stored on disk, with a webhook told about every change. It exercises what the other entries do
 not: effects outside the responses. Every planted bug answers every request correctly. It shows only in
-the files the service writes or the connections it makes, so the framework can catch it only by observing
-those effects and checking them against the specification.
+the files the service writes, the connections it makes, or how soon it writes a file, so the framework can
+catch it only by observing those effects and checking them against the specification.
 
 ## Interface
 
@@ -39,6 +39,11 @@ it does not exist; what it does before it is ready is not an effect of any reque
 A file written through a temporary file that is then renamed counts as one created or changed file, as
 long as the temporary file is gone when the response is sent.
 
+The service may finish a change to a file **after it answers**, as a write-behind cache does, but within
+**100 ms** of the request that caused it, counted from the moment the request starts to be sent to the
+moment the file is in its final state. Until then, every request still sees the new value. The correct
+version makes every change before it answers.
+
 ## Notifications
 
 The service is told a **webhook** URL (`--webhook http://<host>:<port><path>`), whose host is a name or an
@@ -58,8 +63,8 @@ address. It sends a notification for every change, and makes no other outbound c
 
 ## State
 
-The service starts with no stored keys. Its state is the files in its data directory; nothing is cached
-in memory. After any sequence of requests:
+The service starts with no stored keys. Its state is the files in its data directory, and the changes it
+has not finished yet (see [Files](#files)). After any sequence of requests:
 
 - `GET` returns the value of the last successful `PUT` of its key, unless a `DELETE` of the key came after
   it;
@@ -80,7 +85,10 @@ In `expected.json`, each step's outcome is its response and its effects:
 
 - `status` and `body`: the response, with the body as text.
 - `files`: the files the request created, changed or deleted, each a `path`, a `change` (`created`,
-  `modified` or `deleted`) and, unless it was deleted, its `contents` as text, sorted. A path in the data directory is written with `*` for the name the
+  `modified` or `deleted`) and, unless it was deleted, its `contents` as text, sorted. Where a change came
+  too late, it also has `elapsed_ms`, the time from the start of the request: the bound (`{"at_most": <n>}`)
+  in `expected`, and a time the bug is known to exceed (`{"at_least": <n>}`) in `observed`, since a
+  measured time differs from one run to the next. A path in the data directory is written with `*` for the name the
   service chose: `/data/*` is a file directly in the data directory, `/data/a/*` a file in a directory
   `a` below it.
 - `connections`: the outbound connections the request made, in order, each with the destination it went
