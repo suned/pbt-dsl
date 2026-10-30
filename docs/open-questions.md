@@ -148,7 +148,10 @@ starting points, not recommendations.
 - **Functions for providers' protocols.** A specification of a third-party API used as a fake
   ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)) needs computations the model
   language does not have, such as an HMAC signature over a webhook's body. Which functions, and whether
-  they are built in or come with an adapter.
+  they are built in or come with an adapter. ADR 0031 proposes `json` and `hmac_sha256`, built in.
+- **Bounding the number of calls.** A service that retries a failed call to a dependency without limit
+  passes ADR 0031's call lines, which match every call with the same arguments. Whether a line can bound
+  how many calls it matches.
 - **Checking a third-party specification against a sandbox.** A specification of a third-party API
   (ADR 0017) can drift from the provider. Running it against the provider's sandbox or paper-trading
   account would check what the sandbox does, with the cost of network access, credentials and a state
@@ -198,6 +201,9 @@ starting points, not recommendations.
   ([ADR 0021](adr/0021-effects-in-the-dsl.md) writes it in each), a path prefix, a limit. Undecided:
   where such a name is declared and what it may stand for (a literal only, or an expression over the
   model), and how it differs from a `state` that never changes.
+  [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)'s worked example is the strongest case so far:
+  the deposit an event is for is written out in full five times in one action, and the webhook secret
+  twice.
 
   The port names of [ADR 0013](adr/0013-run-configuration.md) (`port api = 8080` in the `service` block,
   `on api` in a request, `"{api}"` in `command`) are the same kind of name, and are considered a mistake
@@ -214,6 +220,9 @@ starting points, not recommendations.
   those requests, and several requests on one connection. ADR 0017 proposes faults (a timeout, a `5xx`, a
   refused connection, a request applied and its answer lost) as choices within what an imitated
   dependency allows, and webhooks and stream events as actions the dependency starts.
+  [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md) proposes the syntax: a `dependency` block that
+  imitates a specification of its own, the dependency's actions as effect lines with the status the
+  service got, `fault` lines, and a `headers` field.
 - **Invariants over the environment.** Conditions on the files the service holds, checked after every
   action, such as "the data directory holds one file for each stored key". ADR 0021 states effects per
   request instead; whether invariants over the environment are also needed is open until a service needs
