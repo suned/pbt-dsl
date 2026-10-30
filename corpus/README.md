@@ -10,6 +10,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`accounts`](accounts/SPEC.md) | JSON bodies, numbers, ids assigned by the service, actions on two accounts, invariants over the model | Python (stdlib) |
 | [`sessions`](sessions/SPEC.md) | time in the model, a clock the framework controls | Python (stdlib) |
 | [`attachments`](attachments/SPEC.md) | file effects, outbound connections, a webhook the framework imitates | Python (stdlib) |
+| [`canvases`](canvases/SPEC.md) | time per request, memory bounded by the model, an outbound call made in the background within a time | Python (stdlib) |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -17,6 +18,11 @@ every test case in a VM (`devbox run test-vm`); with plain processes, only its m
 `attachments` expects effects ([ADR 0021](../docs/adr/0021-effects-in-the-dsl.md)): every one of its bugs
 answers every request correctly and shows only in the files the service writes or the requests it sends.
 Like `sessions`, its bugs are caught only in a VM; with plain processes, only its manifest is checked.
+
+`canvases` has no specification and no acceptance test yet: the DSL cannot express resources. Every one of
+its bugs answers every request correctly and shows only in the time a request takes, the memory the
+service holds or how soon it reports an event, so a specification that checks only responses passes them
+all. Its self-check runs.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.
