@@ -166,12 +166,12 @@ starting points, not recommendations.
   [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) proposes Rust codecs that
   declare their fields and leave I/O to the framework. Protocols where the service speaks first, or that
   keep a connection open across actions (WebSocket, server push), are not covered by it.
-- **How a request is written for any protocol.** Today the parser holds HTTP's request grammar. If each
-  adapter brought its own grammar, every protocol would add syntax, and formatting and error messages would
-  differ between them. The direction discussed: one protocol-neutral request form over the fields an
-  adapter declares, as `expect` already is over its response fields
-  ([ADR 0012](adr/0012-syntax-of-the-dsl-version-1.md)), with HTTP's request line possibly kept as a form
-  of its own. Public syntax, so it needs an ADR the user accepts.
+- **The form of a request template.** [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)
+  proposes that an adapter declares its request syntax as a template the framework parses: fixed words,
+  expression slots, choices from a fixed set and optional clauses, each mapped to a declared field, with
+  HTTP's request line as HTTP's template. Undecided: exactly which parts a template may have, whether an
+  adapter without a template gets a protocol-neutral form over its fields, and how a reader of a
+  specification finds out a protocol's form. Public syntax, so it needs an ADR the user accepts.
 - **Loading adapters the framework does not ship.** Built into a custom `pbt` from a crate, a separate
   process speaking a message protocol (as language servers do), or a WebAssembly component. A process
   allows any language and survives an adapter crashing; WebAssembly is sandboxed and deterministic but
