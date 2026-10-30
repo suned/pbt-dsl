@@ -28,9 +28,9 @@ bounds both:
   including a `PUT` or fill the service refuses, within 50 ms.
 - When a `PUT` creates a canvas, the service reports it to an analytics service, as a service reports to
   PostHog: in the background, without making the response wait, and within 50 ms of the request.
-- The service works within a limit on its memory, at every moment: 2 MiB more than when it became ready,
-  plus 3 bytes for every pixel of every canvas, counting the canvases before or after the request it is
-  handling, whichever are more, and once the request is done, those after it.
+- Its canvases may hold 4,194,304 pixels in all, one canvas of 2048 by 2048; a `PUT` beyond that is
+  refused with `507`. It runs under a fixed memory limit, as in a container, and at no moment needs more
+  than 14 MiB beyond its footprint once ready: 12 MiB for its canvases at full capacity, and 2 MiB besides.
 
 Its seven planted bugs answer every request correctly, so a specification that checks only responses passes
 them all:
@@ -41,7 +41,8 @@ them all:
 - `slow-fill`: fill sets the pixels one at a time;
 - `batched-capture`: events are queued and sent in a batch 250 ms after the first of them;
 - `undo-history`: fill keeps a copy of the pixels from before the fill;
-- `delete-keeps-pixels`: `DELETE` moves the canvas to a trash that is never emptied;
+- `delete-keeps-pixels`: `DELETE` moves the canvas to a trash that is never emptied, so the next canvas
+  does not fit;
 - `fill-copies`: fill builds the colours of the whole canvas before copying them in, so for a moment it
   holds the canvas twice, and afterwards holds nothing extra.
 
@@ -73,13 +74,15 @@ of it mostly reflects how the service's runtime manages memory rather than what 
   first.
 
 A bound on what is measured needs slack for all of this, so much that it catches only large leaks. What
-matters in production is different: services run under a memory limit, and the question is whether they
-keep working within it. A limit counts the moment the service needs the most, and lets the kernel reclaim
-what can be reclaimed before it decides.
+matters in production is different. A service runs under a memory limit, a fixed number in its deployment,
+and the question is whether it keeps working within it. A limit counts the moment the service needs the
+most, and lets the kernel reclaim what can be reclaimed before it decides.
 
-And the memory bound cannot be a fixed number: the number of canvases has no limit, so neither has the
-memory a correct service needs. It has to be written in terms of the model, which the language cannot do
-yet. It has no multiplication and no unit for an amount of memory.
+A fixed limit only makes sense for a service whose data has a limit too. A service that stores whatever it
+is sent fails under any limit once enough is sent; in production that is an outage, and a real service
+avoids it with a **capacity**: it refuses what does not fit (a `507`, a `413`, a quota error), evicts
+entries, or moves them to disk. That is behaviour, and belongs in the model like any other. Without a
+capacity, the limit would have to follow the model instead (option 4e), so `canvases` has one.
 
 Several facts about the environment shape the meaning:
 
@@ -92,7 +95,8 @@ Several facts about the environment shape the meaning:
   processes' anonymous memory, the page cache of files they read and write, tmpfs files and some kernel
   memory. At the limit, the kernel first reclaims what it can (the page cache, and memory an allocator has
   marked free with `MADV_FREE`), and if that is not enough, kills the group's processes and counts it in
-  `memory.events`. Lowering `memory.max` below what the group holds does the same at once.
+  `memory.events`. Runtimes that size themselves from their container's limit (the JVM, .NET, and Go with
+  `GOMEMLIMIT` set from it) read `memory.max` when they start.
 - Every test case restores the same saved VM (ADR 0007), so the service starts each one with the same
   memory. Time cannot be expected to repeat: it depends on the host's load, the guest's scheduling and how
   fast restored memory is paged in.
@@ -163,7 +167,7 @@ worked example (ADR 0011).
    - (a) A bound on the memory the service holds after each action, measured (its anonymous memory, from
      what it held when ready). Repeatable, since every test case starts from the same VM, but it measures
      the runtime's management of memory: garbage not yet collected, memory the allocator kept, lazy
-     initialisation. A bound needs slack for all of it, and catches only leaks larger than that.
+     initialisation. A bound needs slack for all of it.
    - (b) The average over time. A request-response service has no natural period to average over: between
      actions, the average would depend on how soon the framework sends the next request, which is the
      framework's choice, not the service's.
@@ -172,77 +176,89 @@ worked example (ADR 0011).
      misses spikes shorter than the sampling interval.
    - (d) The change in held memory since the previous action, bounded per action. Freed memory the
      allocator keeps passes, as a change of 0. But the noise is per action, megabytes when a collector
-     grows its heap, so each action needs that much slack, and a leak smaller than the slack passes every
-     action however long the test case runs: the slack adds up. A bound on the level allows its slack
-     once, so a leak's growth adds up against it.
-   - (e) **A limit the service must work within, at every moment.** The framework sets the service's
-     cgroup's `memory.max` from the bound, and the service fails if the kernel kills it for needing more.
-     It covers the moment of most need, so a spike inside a request counts, without sampling and without a
-     period to choose. Before it kills, the kernel reclaims what can be reclaimed, so the page cache does
-     not count, nor memory that the allocator marked free, nor garbage of a collector that collects when
-     memory runs short. It is the question production asks of a service: does it keep working within its
-     limit? What a limit cannot tell apart is memory the service keeps but does not need, if its runtime
-     neither gives it back nor collects it under pressure; that counts.
-5. **Where the memory bound is stated.**
-   - (a) **A line of an `invariant`: `memory <= <size>`.** ADR 0019's expectation, using only what the
-     language has: an invariant is a list of conditions that hold throughout, and `now` is already a
-     built-in that invariants read (ADR 0020). The bound is an ordinary expression over the model:
-     `memory <= 2MiB + 3B * (sum of width[n] * height[n] for each n in width)`, read as "the service's
-     memory stays at most this". `memory` is not a value that is measured and compared, so it is allowed
-     only in this form: on the left of `<=`, alone on its line. Anything else (`memory >= …`, `memory` in
-     an `or`, in a `where` or in arithmetic) is an error before anything runs.
-   - (b) A limit in the `service` block (`max_memory = 64MiB`). The `service` block cannot read the model,
-     so `canvases`' bound cannot be written, and it mixes what the service must do into how it is set up
-     (ADR 0013).
-   - (c) A construct of its own, such as `limit memory to …`. A new keyword for what an invariant line
-     already says.
-6. **How the limit follows the model.**
-   - (a) Fixed for the run: the bound must not read the model. Simple, and it suits runtimes that read
-     their limit once, when they start. But `canvases` cannot be bounded, and nothing a service keeps
-     after a delete is found.
-   - (b) **Set before each action, and again when it ends.** During an action, the limit is the bound on
-     the state before the action or after it, whichever is larger: a correct `PUT` allocates its canvas
-     before the model has it, and a correct `DELETE` holds its canvas until it frees it. The state after
-     is computed from the rule's `afterwards` lines, which the framework knows before it sends; when they
-     read a value bound from the response, the state after is not known yet, and the limit during that
-     action is the VM's memory. When the action ends (its response read and its bounded effects matched),
-     the limit becomes the bound on the state after. If the service still holds more, the kernel reclaims
-     what it can and kills it if that is not enough, so memory kept after a delete is found at the delete.
-     What it costs: a runtime that reads its limit only when it starts (the JVM's heap ergonomics, Go's
-     `GOMEMLIMIT`) does not follow, and a runtime that keeps garbage or freed memory without giving it
-     back under pressure needs room for it in the bound, or a bound that does not read the model.
-7. **What the limit counts, and from where.**
-   - The limit counts everything charged to the cgroup; `memory.max` offers no choice. Measured from what
-     the service needed when it became ready: once it is ready, the agent asks the kernel to reclaim what
-     it can (`memory.reclaim`), and takes what remains as the baseline, before the VM is saved. The limit
-     is the baseline plus the bound. A bound then states what the service's behaviour costs, and the same
-     specification fits another runtime with a different constant.
+     grows its heap, so each action needs that much slack (see option 8).
+   - (e) A limit that follows the model: `memory.max` set before each action from a bound over the model's
+     state (`2MiB + 3B * pixels`), the larger of the bounds before and after the action, and lowered when
+     the action ends. It needs no capacity, but it is not how limits work: in production the limit is a
+     number in the deployment and does not move with the data. It mixes a claim about efficiency (three
+     bytes a pixel) with a limit, costs two writes of the limit per action, cannot know the state after an
+     action that depends on the response, and runtimes that read their limit when they start do not follow
+     it.
+   - (f) **A fixed limit the service must work within, at every moment, as in production.** The framework
+     sets the service's cgroup's `memory.max` once, and the service fails if the kernel kills it for
+     needing more. It covers the moment of most need, so a spike inside a request counts, without sampling
+     and without a period to choose. Before it kills, the kernel reclaims what can be reclaimed, so the page
+     cache does not count, nor memory that the allocator marked free, nor garbage of a collector that
+     collects when memory runs short; runtimes that size themselves from the limit see the one they would
+     see in production. A service whose data has no limit needs a capacity in its model (Context), or a
+     limit large enough for the most data a test case can make: test cases are bounded in length, so that
+     is finite. What a limit cannot tell apart is memory the service keeps but does not need, if its
+     runtime neither gives it back nor collects it under pressure; that counts.
+5. **Where the limit is stated.**
+   - (a) **In the `service` block: `memory_limit = 40MiB`.** A fixed number is configuration, the number a
+     deployment sets, and it is written as the block's other entries are (`ready_timeout = 10s`). It reads
+     no model.
+   - (b) As an invariant, `memory <= 40MiB`. Reads as a condition checked after each action, which it is
+     not: it is enforced, at every moment, and reads no model. A second meaning for `invariant`.
+   - (c) As (a), with the model's capacity derived from it by the framework. The framework cannot know what
+     a canvas costs; the capacity is the service's own rule, and the specification states it.
+6. **Absolute, or above the service's footprint.**
+   - (a) **Absolute: everything the service's cgroup is charged, from the moment it starts.** The number a
+     deployment uses, and the one a runtime that sizes itself from its limit reads. It depends on the image:
+     a Python service and a JVM service with the same behaviour need different limits, and updating the
+     image can change it. A service that cannot become ready within its limit is killed while it starts.
+   - (b) Above what the service needed when it became ready. The same specification would fit any runtime,
+     but it is not a number anyone deploys with, and a runtime that reads its limit would read a different
+     one.
+7. **Files.** The limit counts everything charged to the cgroup; `memory.max` offers no choice.
    - (a) Files on the tmpfs count, since the kernel cannot reclaim them. A service that writes files needs
-     them in its bound, written out in the model, and `attachments` would need its values' sizes in a
-     memory bound.
+     room for them in its limit, which no container gives it: there, files go to a disk.
    - (b) **The overlay's upper layer moves to a disk**, so files the service writes are page cache, which
-     the kernel writes back and reclaims under the limit. The disk is reset with the VM: the host keeps the
-     disk image saved with the VM's state, and gives each test case a copy-on-write clone of it (`clonefile`
-     on APFS, a reflink on Linux), which costs no copy. File effects are observed as before, by comparing
-     the upper layer (ADR 0021). It changes how ADR 0007's guest is set up.
-8. **How the time of a request is measured.**
+     the kernel writes back and reclaims under the limit, as in a container. The disk is reset with the VM:
+     the host keeps the disk image saved with the VM's state, and gives each test case a copy-on-write
+     clone of it (`clonefile` on APFS, a reflink on Linux), which costs no copy. File effects are observed
+     as before, by comparing the upper layer (ADR 0021). It changes how ADR 0007's guest is set up.
+8. **How memory leaks are found.** A leak is memory that grows with the number of requests rather than with
+   the data the service holds. It is the memory bug that matters most in long-running services, and the
+   hardest to see in a short test case, because the noise of collectors, allocators and lazy
+   initialisation is larger than what one request leaks.
+   - (a) A bound on retained memory in terms of the model (option 4a): finds a leak once its growth passes
+     the bound's slack, which must cover all of that noise. Large leaks only, and false alarms on runtimes
+     that keep what they free.
+   - (b) A bound on the change in memory per action (option 4d): the noise is per action, so the slack is
+     too, and the slacks add up over a test case. A leak smaller than the slack passes every action however
+     long the test case runs. A bound on the level allows its slack once, so it is the stronger of the two.
+   - (c) **The limit and the capacity.** A leak shows when the model says there is room and the service has
+     none: `delete-keeps-pixels` is caught at the next `PUT` after a delete. It finds leaks that reach the
+     limit within one test case, which shrinking then makes small. A small leak, a few bytes per request,
+     does not get there.
+   - (d) **Repetition.** Replay a cycle of actions that returns the model to the same state, such as a put
+     and a delete, many times, and measure memory between rounds. A leak grows with the number of rounds;
+     the noise does not, once the first rounds have settled lazy initialisation and the allocator's
+     high-water mark. A trend over many rounds finds leaks far smaller than any slack. It is a mechanism of
+     the framework, not a line in a specification: someone has to choose the cycle, the number of rounds,
+     the moment memory is measured and how a trend is told from a collector growing its heap. Each of
+     those is a decision of its own, so (d) is left for a later record, with what is known recorded in
+     the open questions.
+9. **How the time of a request is measured.**
    - (a) In the guest, by the agent, from the request reaching the service's socket to the end of the
      response. Excludes the vsock and the host's scheduling. But the agent forwards bytes and does not know
      where an HTTP response ends, and without isolation there is no agent.
    - (b) **On the host, by the protocol adapter**, from the first byte of the request sent to the last byte
      of the response read. It includes a vsock round trip, well under a millisecond, and means the same
      with and without isolation.
-9. **Amounts of memory and multiplication.**
-   - (a) Integers of bytes: `memory <= 2097152 + 3 * pixels`. The unit is a convention the reader has to
-     know, as ADR 0020 found for integers that stand for time.
-   - (b) **A type for amounts of memory, with units, as ADR 0020 made durations.** A size is written as a
-     whole number and a unit: `B`, `KiB`, `MiB` or `GiB`. Binary units only: `MB` means 1,000,000 bytes to
-     some readers and 1,048,576 to others. Sizes add, subtract and compare with sizes, and mixing them with
-     integers is an error before anything runs. And `*` joins the language: integers multiply, and a size
-     or a duration multiplied by an integer is a size or a duration. ADR 0020 left multiplying durations
-     out until something needed it. `canvases`' memory bound needs it, and so does a time bound that grows
-     with an argument (`within 10ms + 1ms * count`).
-10. **Noise.** A bound that fails once on a loaded host must not become a reported violation, and shrinking
+10. **Amounts of memory and multiplication.**
+    - (a) Integers of bytes: `memory_limit = 41943040`. The unit is a convention the reader has to know, as
+      ADR 0020 found for integers that stand for time.
+    - (b) **Sizes, with units, as durations have them.** A size is written as a whole number and a unit:
+      `B`, `KiB`, `MiB` or `GiB`. Binary units only: `MB` means 1,000,000 bytes to some readers and
+      1,048,576 to others. Sizes appear only in the `service` block for now, as durations did before ADR
+      0020; nothing in the model is a size.
+
+    Separately, the model needs `*` for a capacity: a canvas of `w` by `h` holds `w * h` pixels. Integers
+    multiply, and a duration multiplied by an integer is a duration, so a time bound can grow with an
+    argument (`within 10ms + 1ms * n`). ADR 0020 left multiplying durations out until something needed it.
+11. **Noise.** A bound that fails once on a loaded host must not become a reported violation, and shrinking
     must not end on a case that fails only sometimes. Shrinking keeps a smaller case when it fails the same
     way, with the same kind of violation and the same check (ADR 0008), so it pushes a time or memory
     failure towards its threshold: the smallest canvas whose fill still takes more than 100 ms. That is
@@ -269,16 +285,17 @@ worked example (ADR 0011).
 
     In every option, the bound is the one the specification states, and the author leaves the headroom the
     service needs.
-11. **Without isolation** (`pbt run --no-isolation`, ADR 0014).
+12. **Without isolation** (`pbt run --no-isolation`, ADR 0014).
     - (a) Refuse every specification with a resource bound, as ADR 0020 and ADR 0021 do for time and
       effects.
-    - (b) **Refuse one with a memory bound, and run one with `within` on its responses.** A plain process
-      has no cgroup to limit. The time of a request is measured on the host, the same way in both runners
-      (option 8). Effect lines, with or without `within`, are refused without isolation already (ADR 0021).
+    - (b) **Refuse one with a `memory_limit`, and run one with `within` on its responses.** A plain
+      process has no cgroup to limit. The time of a request is measured on the host, the same way in both
+      runners (option 9). Effect lines, with or without `within`, are refused without isolation already
+      (ADR 0021).
 
 ## Decision
 
-1a, 2d, 3c, 4e, 5a, 6b, 7b, 8b, 9b, 10b, 11b, if accepted.
+1a, 2d, 3c, 4f, 5a, 6a, 7b, 8c (with 8d left for a later record), 9b, 10b, 11b, 12b, if accepted.
 
 ### `canvases` in the proposed syntax
 
@@ -291,6 +308,8 @@ service canvases {
   command = ["python3", "server.py", "--port", "{api}", "--analytics", "http://analytics.test/capture"]
   port api = 8080
   ready_timeout = 10s
+  // Python's footprint once ready, and 14 MiB: 12 MiB for the canvases at full capacity, 2 MiB besides.
+  memory_limit = 40MiB
 }
 
 // The size and the colour of every canvas.
@@ -305,23 +324,27 @@ random sides = integer between 1 and 2048
 random coordinates = integer between 0 and 2047
 random colours = text matching /#[0-9a-f]{6}/
 
-// At every moment, the service needs 3 bytes for every pixel of every canvas, and at most 2 MiB more.
-invariant memory_follows_canvases {
-  memory <= 2MiB + 3B * (sum of width[n] * height[n] for each n in width)
-}
-
 // A PUT or fill that succeeds touches every pixel of a canvas. Everything else is quick.
 action put(name from names, w from sides, h from sides) {
   request http PUT "/canvases/{name}" on api with body {"width": w, "height": h}
-  when name in width -> expect status 200, body {"width": w, "height": h}, within 100ms
+  // The canvases hold 4,194,304 pixels in all. A canvas being replaced still counts.
+  when (sum of width[n] * height[n] for each n in width) + w * h > 4194304 -> {
+    expect status 507, body {"error": "full"}, within 50ms
+  }
+  when name in width -> {
+    expect status 200, body {"width": w, "height": h}, within 100ms
+    afterwards width[name] becomes w
+    afterwards height[name] becomes h
+    afterwards colour[name] becomes "#ffffff"
+  }
   // A new canvas is reported in the background, without making the response wait.
-  otherwise          -> {
+  otherwise -> {
     expect status 201, body {"width": w, "height": h}, within 100ms
     expect http POST "/capture" on "analytics.test:80" with body {"event": "canvas_created", "name": name}, within 50ms
+    afterwards width[name] becomes w
+    afterwards height[name] becomes h
+    afterwards colour[name] becomes "#ffffff"
   }
-  afterwards width[name] becomes w
-  afterwards height[name] becomes h
-  afterwards colour[name] becomes "#ffffff"
 }
 
 action put_invalid(name from invalid_names) {
@@ -365,13 +388,17 @@ How each bug is caught, at the last step of its minimal case:
 | `backtracking-name` | `put_invalid` with a word of about 21 characters and `!` | `timeout`: none within 50 ms; it grows fourfold with every two characters |
 | `slow-fill` | `put` of a large canvas, then `fill` | `timeout`: none within 100 ms; 0.4 s for 2048 by 2048 pixels |
 | `batched-capture` | `put` of a new canvas | `timeout`: no request to `analytics.test:80` within 50 ms; it arrives after 250 ms |
-| `undo-history` | `put` of a large canvas, then `fill` | `resource`: killed during the fill, needing the canvas twice against a limit of once plus 2 MiB |
-| `delete-keeps-pixels` | `put` of a large canvas, then `delete` | `resource`: killed at the end of the delete, when the limit falls to 2 MiB and the trash still holds the canvas |
-| `fill-copies` | `put` of a large canvas, then `fill` | `resource`: killed during the fill, at the moment it holds the canvas twice |
+| `undo-history` | `put` of a full-size canvas, then `fill` | `resource`: killed during the fill, needing the canvas twice within a limit that has room for it once |
+| `delete-keeps-pixels` | `put` of a full-size canvas, `delete` it, `put` it again | `resource`: killed during the second `put`, for which the model has room and the trash leaves none |
+| `fill-copies` | `put` of a full-size canvas, then `fill` | `resource`: killed during the fill, at the moment it holds the canvas twice |
 
-`fill-copies` holds nothing extra once the fill is done, so a bound on what the service holds after each
-action would not see it. `undo-history` keeps its copy, so it would; under the limit, both fail at the
-moment the copy is made.
+The memory bugs are caught where the model says there is room and the service has none. `fill-copies`
+holds nothing extra once the fill is done, so a bound on what the service holds after each action would
+not see it. `delete-keeps-pixels` leaks a whole canvas at once, so one test case reaches the limit; a leak
+of a few bytes a request would not (option 8).
+
+The limit, 40 MiB, assumes that Python's footprint once ready is at most 26 MiB in the guest. It is
+measured before the corpus' bounds are final.
 
 In `attachments`, the file lines gain the bound SPEC.md now gives, such as
 `expect file created at "/data/{any name}", contents value, within 100ms` in `put`. Its `write-behind` bug
@@ -416,59 +443,49 @@ fail on any.
 - **Without a bound**, or with one that reads a bound value, the framework waits up to 5 s, as now. That
   limit is the framework's, not a statement about the service, but a request that exceeds it is a
   `timeout` violation as well.
-- **`memory <= <size>`**, as a line of an `invariant`, is a limit the service must work within at every
-  moment: it never needs more memory than the size, beyond what it needed when it became ready. `memory`
-  is allowed nowhere else, and in no other form; it is a reserved name, as `now` is. The size is an
-  expression over the model. Several such lines make the smallest of them the limit.
-- **How it is enforced.** The agent runs the service in a cgroup of its own. Once the service is ready, it
-  asks the kernel to reclaim what it can, and takes what the cgroup still holds as the baseline, before the
-  VM is saved. Before each action that sends a request, the framework sets the cgroup's `memory.max` to the
-  baseline plus the bound on the state before the action or after it, whichever is larger; the state after
-  is computed from the rule's `afterwards` lines, and when they read a value bound from the response, the
-  limit for that action is the VM's memory. When the action ends, with its response read and its bounded
-  effects matched, the limit becomes the baseline plus the bound on the state after. An action without a
-  request sets the limit to the bound on its state after. The limit counts everything the cgroup is
-  charged; before it is reached, the kernel reclaims the page cache and memory marked free.
+- **`memory_limit = <size>`** in the `service` block is a hard limit on the service's memory, as a
+  container's: everything its processes are charged for, from the moment it starts, may never exceed it.
+  Left out, the service has the VM's memory, as now.
+- **How it is enforced.** The agent runs the service in a cgroup of its own, with `memory.max` set to the
+  limit before the service starts. It is never changed. Before the limit is reached, the kernel reclaims
+  the page cache and memory marked free; a runtime that collects under pressure collects. A runtime that
+  sizes itself from its container's limit reads this one.
 - **The service's files are reclaimable.** The overlay's upper layer is a disk, not a tmpfs, so the files
-  the service writes are page cache. Each test case gets a copy-on-write clone of the disk saved with the
-  VM's state.
+  the service writes are page cache, as in a container. Each test case gets a copy-on-write clone of the
+  disk saved with the VM's state.
 - **The `resource` violation.** If the kernel kills the service for needing more than its limit (counted in
-  the cgroup's `memory.events`), the action is a `resource` violation, and the test case ends there. The
-  report gives the invariant, the limit, when it was exceeded (during the action, or when its limit fell at
-  its end), and the values of the model the bound read, such as "`memory_follows_canvases`: killed during
-  `fill`, needing more than 14.0 MiB (`width["a"]` 2048, `height["a"]` 2048)". A response that is wrong is
-  reported as a `response` violation first, as now; a service that answers under memory pressure with an
-  error rather than being killed fails on its response.
-- **Sizes** are a type: an amount of memory, written as a whole number and a unit, `B`, `KiB`, `MiB` or
-  `GiB`, as in `2MiB`. Sizes add, subtract and compare with sizes. Mixing a size with an integer, a
-  duration or a time is an error before anything runs. There is no conversion with `as` yet: no service
-  sends a size.
-- **`*`** multiplies: integer by integer, and a size or a duration by an integer, in either order. It binds
-  more tightly than `+` and `-`, and less tightly than `as`. Leaving the 64-bit range is a mistake in the
-  specification, as for `+`.
+  the cgroup's `memory.events`), the action that was running is a `resource` violation, and the test case
+  ends there. The report gives the limit and the action, such as "killed during `fill`, needing more than
+  its `memory_limit` of 40 MiB". A response that is wrong is reported as a `response` violation first, as
+  now: a service that refuses with an error when its memory runs short, though the model says there is
+  room, fails on its response. A service killed while it starts, before it is ready, cannot be set up, and
+  `pbt run` exits with 3, saying it needed more than its `memory_limit`.
+- **Sizes** are written as a whole number and a unit, `B`, `KiB`, `MiB` or `GiB`, as in `40MiB`. For now
+  they appear only in the `service` block.
+- **`*`** multiplies integers, and a duration by an integer in either order. It binds more tightly than `+`
+  and `-`, and less tightly than `as`. Leaving the 64-bit range is a mistake in the specification, as for
+  `+`.
 - **Confirming a shrunk failure.** The runtime keeps the cases shrinking accepted, in the order it accepted
   them. The shrunk case is replayed three times, as now. If any replay does not fail the same way, the
   runtime replays the accepted cases before it, from the smallest up, three times each, and reports the
   first that fails in every replay, saying how many steps back it is from the smallest. Only if none does
   is the failure reported as nondeterministic, with the shrunk case. This holds for every kind of
   violation, not only `timeout` and `resource`; a failure that confirms at once is reported as now.
-- **Without isolation.** A specification with a memory bound is refused with exit code 2: "`canvases.pbt`
-  bounds memory, which needs a VM to limit; run it without `--no-isolation`". One with `within` on its
-  responses runs, and measures the time of a request the same way.
+- **Without isolation.** A specification with a `memory_limit` is refused with exit code 2:
+  "`canvases.pbt` sets a `memory_limit`, which needs a VM to enforce; run it without `--no-isolation`". One
+  with `within` on its responses runs, and measures the time of a request the same way.
 
 ### Out of scope
 
 - CPU time, totals over a run, and the number of CPUs the service is given.
-- An allowance for one operation larger than the limit for the rest, such as an export that may need
-  200 MiB while it runs. The invariant's limit applies to every action.
-- **Leaks smaller than the slack.** A leak shows under the limit only once it has grown past the bound's
-  slack within one test case. Finding small leaks needs repetition: replaying a cycle of actions that
-  returns the model to the same state, such as a put and a delete, many times, and looking for growth from
-  one round to the next. The noise of collectors and allocators does not grow with the rounds; a leak does.
-  That is a framework mechanism of its own, not a line in a specification, and is left for a later record.
+- **Finding small memory leaks** (option 8d). The limit finds a leak that reaches it within one test case.
+  Finding leaks of a few bytes a request needs repetition, which is a framework mechanism of its own, and
+  is left for a later record; what is known is in the open questions.
 - Memory a runtime keeps without needing it and without giving it back under pressure. It counts against
-  the limit, so such a service needs room for it in the bound, or a bound that does not read the model.
-- The size of a text, which a store of text values needs for its memory bound. `canvases` holds no text.
+  the limit, as it would in production, so such a service needs room for it.
+- Limits that follow the model (option 4e), and a limit above the service's footprint rather than absolute
+  (option 6b).
+- Sizes in the model, such as the memory a canvas costs. Nothing needs them yet.
 - Effects after the response without a bound, which keep ADR 0021's meaning.
 - Timing file effects in the guest (option 3d), until a bound needs more precision than polling gives.
 - A time bound written once for several rules or actions. Each rule that wants one states it, until the
@@ -478,7 +495,7 @@ fail on any.
 ## Consequences
 
 - `canvases` can be specified and all seven bugs caught, but only in a VM, as with `sessions` and
-  `attachments`: it bounds memory. A specification that bounds only the time of its responses runs with
+  `attachments`: it sets a memory limit. A specification that bounds only the time of its responses runs with
   plain processes too.
 - A reader finds how long a request may take on the line that says what it must answer, so a refusal and
   the work it refuses can have different bounds. An action whose rules share one bound repeats it in each.
@@ -492,18 +509,24 @@ fail on any.
 - An action waits after its response only while a bounded effect line is unmatched. A service that does
   everything before it answers pays one more check of its files, and only in actions with a bounded file
   line.
-- A memory bound says what the service needs, at its worst moment, in the terms production uses: a limit.
-  It is not a measurement compared after the fact, so there is no reading to time and no period to choose,
-  and a spike inside a request counts as much as memory kept between requests.
-- A memory bound is written in terms of the model, so it holds however many canvases a test case makes, and
-  states what each one may cost. A fixed limit is the same expression without the model.
-- Correct services must not hold more than the bound even briefly. `canvases`' correct version fills a
+- A memory limit is the number a deployment uses, and means what it means there: the service must keep
+  working within it, at every moment. It is not a measurement compared after the fact, so there is no
+  reading to time and no period to choose, and a spike inside a request counts as much as memory kept
+  between requests.
+- A service whose data has no limit must be given a capacity in its specification, or a limit large enough
+  for the most data a test case can make. `canvases` gains a capacity and a `507`; most real services that
+  store data have one of these already.
+- The limit depends on the image. Updating the image, or porting the service to another runtime, may need a
+  new limit, as it would in its deployment.
+- Correct services must not hold more than their limit even briefly. `canvases`' correct version fills a
   canvas a row at a time and frees a replaced canvas before allocating the new one; its first version did
   neither, and is now the bug `fill-copies`.
-- Runtimes that read their limit only when they start, and runtimes that keep memory without giving it back
-  under pressure, fit a fixed bound better than one that follows the model.
-- `invariant` keeps ADR 0019's meaning, a rule that holds throughout, and gains what ADR 0019 expected of it
-  for memory. Time is not an invariant, because it is a property of one request, not of the state.
+- Leaks are found when they reach the limit within a test case, which with a capacity in the model means
+  when the model says there is room and the service has none. Small leaks need the repetition the open
+  questions describe.
+- Neither resource is an invariant, though ADR 0019 expected both to be. The time of a request belongs to
+  that request and its outcome, and a memory limit belongs to the environment the service runs in.
+  `invariant` keeps ADR 0019's meaning, conditions on the model, unchanged.
 - A time or memory failure is reported at a size that fails reliably, slightly above its threshold, rather
   than at the edge where it fails only sometimes. A failure that is nondeterministic at every size it was
   shrunk through is still reported as such.
@@ -511,8 +534,8 @@ fail on any.
   (about 1 ms in `canvases`, against 50 and 100 ms) for `devbox run test-vm` to stay reliable on a loaded
   host.
 - The guest changes: a cgroup for the service, and the overlay's upper layer on a disk, cloned for each test
-  case, in place of a tmpfs (ADR 0007). Every action that sends a request costs two writes of `memory.max`,
-  in the agent messages it already sends.
+  case, in place of a tmpfs (ADR 0007). The limit is set once, before the service starts, and costs nothing
+  per action.
 - ADR 0004's "resource bound" violation kind is written `resource`, and its "timeout" `timeout`, in reports
   and in `expected.json`.
 - The open question on resource measurement precision is narrowed to how noisy time is in a VM: memory is
@@ -521,31 +544,32 @@ fail on any.
 Work, once accepted:
 
 1. Guest agent (`guest/agent`, `pbt-agent-proto`): mount cgroup v2 and run the service in a cgroup of its
-   own; once it is ready, reclaim and take the baseline; set `memory.max` when asked; report kills from
-   `memory.events`. Mount the overlay's upper layer from a disk.
+   own, with `memory.max` set from `memory_limit` before it starts; report kills from `memory.events`.
+   Mount the overlay's upper layer from a disk.
 2. `pbt-vm` and the VM drivers: a writable disk for the upper layer, saved with the VM's state and cloned
-   copy-on-write for each test case; the memory limit before and at the end of every action.
+   copy-on-write for each test case; a VM with more memory than the service's limit.
 3. `pbt-http` and the runners: a timeout per request, measured from the first byte sent to the last byte
    read, in place of the fixed `IO_TIMEOUT` where the rule that applies gives one. `pbt-net`: the time each
    outbound connection opens and each outbound request is received in full, on the same clock; the runner
    keeps an action open until its bounded effect lines are matched or their bounds have passed, asking
    the agent to compare the files again, one check after another, while a bounded file line is unmatched.
-4. `pbt-dsl`: the `within` field, on response and effect lines; sizes and their literals; `*`;
-   `memory <= <size>` in invariants, and the reserved name; the `timeout` and `resource` violations. In the
-   lexer, parser, checker, formatter (including where a long line breaks before `within`) and interpreter.
-5. `crates/pbt`: refuse a memory bound with `--no-isolation`; report timeouts and resource violations with
-   their bounds, and how far confirmation stepped back.
+4. `pbt-dsl`: the `within` field, on response and effect lines; `memory_limit` and size literals in the
+   `service` block; `*`; the `timeout` and `resource` violations. In the lexer, parser, checker, formatter
+   (including where a long line breaks before `within`) and interpreter.
+5. `crates/pbt`: refuse a `memory_limit` with `--no-isolation`; report timeouts and resource violations
+   with their bounds, and how far confirmation stepped back; exit with 3 when the service is killed while
+   it starts.
 6. `pbt-runtime` (`search.rs`): keep the cases shrinking accepted, and step back along them when the shrunk
    case does not confirm.
 7. `corpus/attachments/attachments.pbt`: `within 100ms` on its file lines, and a test of `write-behind` in
    `attachments_vm.rs`.
 8. `corpus/canvases/canvases.pbt` with its analytics destination, `crates/pbt-corpus/tests/canvases_vm.rs`,
    the acceptance comparison of a failure's resource with `expected.json`'s `at_most` and `at_least`, and
-   the `test-vm` script. Before the corpus' bounds are final, measure the time of each operation and the
-   memory of the correct variant in VMs, under `test-vm`'s parallelism, including the first request after a
-   restore.
+   the `test-vm` script. Before the corpus' bounds are final, measure the time of each operation for the
+   correct variant in VMs, under `test-vm`'s parallelism, including the first request after a restore, and
+   Python's footprint once ready, to set `memory_limit`.
 9. `docs/language.md`.
 
-New open questions if accepted: CPU time; an allowance for one operation above the limit; finding leaks by
-repeating cycles of actions; memory runtimes keep without needing it; the size of a text; bounds on growth.
-The open question on resource measurement precision is narrowed as above.
+New open questions if accepted: CPU time; limits that follow the model, if a service without a capacity
+needs one; the size of a text; bounds on growth. Finding small memory leaks is recorded in the open
+questions already. The open question on resource measurement precision is narrowed as above.

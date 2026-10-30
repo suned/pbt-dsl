@@ -42,16 +42,54 @@ starting points, not recommendations.
 
 - **Concurrency testing.** Whether to support parallel command execution with linearizability checking, and
   when.
-- **Finding small memory leaks.** A memory limit (ADR 0024, proposed) finds a leak only once it has
-  grown past the bound's slack within one test case, and the slack has to cover how collectors and
-  allocators hold memory. Bounding the change in memory per action does not help: the noise is per action,
-  so each action needs the slack, and a leak smaller than it passes every action however long the test
-  case runs. What can work is repetition: replay a cycle of actions that returns the model to the same
-  state (a put and a delete) many times, and look for memory that grows from one round to the next,
-  measured from a later round than the first, so that lazy initialisation and the allocator's high-water
-  mark have settled. The noise does not grow with the rounds; a leak does. Undecided: who chooses the
-  cycle (the framework, from the model's states, or the specification), how many rounds, how a trend is
-  told from a collector growing its heap, and what the report shows.
+- **Finding small memory leaks.** A leak is memory that grows with the number of requests rather than with
+  the data the service holds. It is the memory bug that matters most in a long-running service and the
+  hardest to see in a short test case, because the noise of garbage collectors (heaps grown and collected
+  by policy), allocators (freed memory kept, fragmentation) and lazy initialisation (imports, compiled
+  code, pools) is larger than what one request leaks. A feature that finds small leaks would be among the
+  most useful the framework could offer.
+
+  What ADR 0024 (proposed) found while settling memory bounds:
+
+  - A memory limit, with a capacity in the model, finds a leak once it reaches the limit within one test
+    case: the model says there is room and the service has none. A whole canvas leaked at once does; a few
+    bytes a request do not.
+  - A bound on the memory retained after each action, in terms of the model, needs slack for all of the
+    noise, and so finds only large leaks, with false alarms on runtimes that keep what they free.
+  - A bound on the change in memory since the previous action passes freed memory that the allocator keeps
+    (a change of 0), but the noise is per action, so each action needs the slack, and the slacks add up: a
+    leak smaller than the slack passes every action however long the test case runs. A bound on the level
+    allows its slack once, and is the stronger of the two.
+  - What can work is **repetition**. Replay a cycle of actions that returns the model to the same state,
+    such as a put and a delete, many times. A leak grows with the number of rounds; the noise does not,
+    once the first rounds have settled lazy initialisation and the allocator's high-water mark.
+
+  Two ways to tell a leak from noise over the rounds:
+
+  - **Repeat under the limit until it is reached.** No measurement at all: the cycle runs under the
+    service's `memory_limit` until the kernel kills the service, which is a `resource` violation as any
+    other, or until a number of rounds has passed. A collector that collects under pressure, and an
+    allocator that has reached its high-water mark, survive any number of rounds; a leak does not. The
+    rounds it takes are the limit's slack divided by the leak per round: a leak of 1 KiB a round against
+    2 MiB of slack needs about 2,000 rounds, seconds for requests of a millisecond.
+  - **Measure between rounds and look for a trend.** At the same point of each round, ask the kernel to
+    reclaim what it can (`memory.reclaim`), and for runtimes that collect only under pressure, apply some
+    (briefly lower `memory.high`), then read the anonymous memory. A steady rise from round to round, from a
+    later round than the first, is a leak; a collector growing its heap rises in steps and stops. It finds
+    a leak in fewer rounds, but needs a rule for a trend, and measurements again.
+
+  Undecided:
+
+  - **Who chooses the cycle.** The framework, by finding a sequence of actions in a generated test case that
+    returns the model to a state it was in (the model is a value, so states can be compared), and repeating
+    that sequence; or the specification, by naming the actions that form a cycle. Random test cases rarely
+    return to a state, so the framework would have to construct cycles, for instance from an action and one
+    that undoes it.
+  - **When it runs.** After a run that found nothing, as a phase of its own, or only when asked, given what
+    many rounds cost in a VM.
+  - **How many rounds**, and how many are discarded first.
+  - **What the report shows:** the cycle, the rounds run, and either the round at which the service was
+    killed or the growth per round. Shrinking would look for the shortest cycle that still leaks.
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that
   [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) requires, and how to replay a

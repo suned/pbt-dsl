@@ -30,6 +30,7 @@ FILL = re.compile(r"/canvases/([^/]*)/fill")
 PIXEL = re.compile(r"/canvases/([^/]*)/pixels/([0-9]+)/([0-9]+)")
 MAX_NAME = 64
 MAX_SIDE = 2048
+CAPACITY = 2048 * 2048  # pixels, of all canvases together
 WHITE = b"\xff\xff\xff"
 
 # Words of lowercase letters and digits separated by single dashes. backtracking-name checks the same
@@ -141,6 +142,8 @@ def put(raw: str, body: object) -> tuple[int, object]:
     if not isinstance(body, dict):
         raise Failure(400, "invalid_size")
     width, height = side(body, "width"), side(body, "height")
+    if sum(c.width * c.height for c in canvases.values()) + width * height > CAPACITY:
+        raise Failure(507, "full")
     status = 200 if name in canvases else 201
     canvases.pop(name, None)  # frees the old canvas before the new one is allocated
     canvases[name] = Canvas(width, height)

@@ -10,9 +10,9 @@ The server runs in this process. Time is measured from before the request is sen
 read, and to when the analytics listener has read an event in full. Events are sent in the background, so
 after the response the check waits for as many as the model expects. Memory is what `tracemalloc` traces:
 the bytes Python has allocated and not freed, less what it had allocated once the server was ready. Its peak
-during a step must stay within the larger of SPEC.md's bounds before and after the step, and what it holds
-at the end within the bound after. That counts what the service needs without depending on how the
-platform's allocator returns memory, which is the framework's concern, not the entry's.
+during each step must stay within SPEC.md's fixed allowance, which stands for the memory limit the service
+runs under. That counts what the service needs without depending on how the platform's allocator returns
+memory, which is the framework's concern, not the entry's.
 """
 
 import gc
@@ -38,8 +38,7 @@ import server  # noqa: E402
 
 SLOW_MS, FAST_MS = 100, 50  # a PUT or fill that succeeds touches every pixel; everything else is fast
 EVENT_MS = 50
-SLACK = 2 * 1024 * 1024
-BYTES_PER_PIXEL = 3
+MEMORY = 14 * 1024 * 1024  # above what the service needed when it became ready, at every moment
 EVENT_WAIT = 2.0  # seconds to wait for an expected event before giving up
 
 
@@ -64,13 +63,10 @@ def as_put(s: dict) -> dict:
 
 
 class Model:
-    """The state SPEC.md describes, the outcome it requires for each step, and its bounds."""
+    """The state SPEC.md describes, and the outcome it requires for each step."""
 
     def __init__(self) -> None:
         self.canvases: dict[str, tuple[int, int, str]] = {}
-
-    def memory_bound(self) -> int:
-        return SLACK + BYTES_PER_PIXEL * sum(w * h for w, h, _ in self.canvases.values())
 
     def expect(self, s: dict) -> tuple[dict, int]:
         """The outcome of the step, and the time its response may take in milliseconds."""
@@ -82,6 +78,8 @@ class Model:
             w, h = s["width"], s["height"]
             if not all(isinstance(n, int) and 1 <= n <= server.MAX_SIDE for n in (w, h)):
                 return error(400, "invalid_size"), FAST_MS
+            if sum(cw * ch for cw, ch, _ in self.canvases.values()) + w * h > server.CAPACITY:
+                return error(507, "full"), FAST_MS
             new = name not in self.canvases
             self.canvases[name] = (w, h, "#ffffff")
             body = {"width": w, "height": h}
@@ -220,10 +218,8 @@ def replay(variant: str, case: list[dict]) -> tuple[int, dict, dict] | None:
     model, sut = Model(), Server(variant)
     try:
         for i, s in enumerate(case):
-            before = model.memory_bound()
             expected, time_ms = model.expect(s)
-            after = model.memory_bound()
-            observed, elapsed, event_ms, peak, held = sut.step(s, len(expected["connections"]))
+            observed, elapsed, event_ms, peak, _ = sut.step(s, len(expected["connections"]))
             if observed != expected:
                 return i, expected, observed
             if elapsed > time_ms:
@@ -236,12 +232,8 @@ def replay(variant: str, case: list[dict]) -> tuple[int, dict, dict] | None:
                     return i, with_event(expected, k, {"at_most": EVENT_MS}), with_event(
                         observed, k, {"measured": ms}
                     )
-            for measured, bound in ((peak, max(before, after)), (held, after)):
-                if measured > bound:
-                    return i, {**expected, "memory": {"at_most": bound}}, {
-                        **observed,
-                        "memory": {"measured": measured},
-                    }
+            if peak > MEMORY:
+                return i, {**expected, "memory": {"at_most": MEMORY}}, {**observed, "memory": {"measured": peak}}
         return None
     finally:
         sut.close()
@@ -335,11 +327,16 @@ class CanvasesCorpusTest(unittest.TestCase):
             {"op": "fill", "name": "a", "colour": "#102030"},
             {"op": "get", "name": "a", "x": 5, "y": 7},
             {"op": "get", "name": "a", "x": server.MAX_SIDE, "y": 0},
-            {"op": "put", "name": "sky-2", **big},
-            {"op": "fill", "name": "sky-2", "colour": "#000000"},
+            {"op": "put", "name": "sky-2", "width": 1, "height": 1},
             {"op": "put", "name": "a", **big},
             {"op": "get", "name": "a", "x": 0, "y": 0},
             {"op": "delete", "name": "a"},
+            {"op": "put", "name": "sky-2", **big},
+            {"op": "put", "name": "sky-2", "width": 1024, "height": 1024},
+            {"op": "put", "name": "b", "width": 2048, "height": 1536},
+            {"op": "fill", "name": "b", "colour": "#000000"},
+            {"op": "delete", "name": "b"},
+            {"op": "put", "name": "sky-2", **big},
             {"op": "delete", "name": "sky-2"},
             {"op": "get", "name": "sky-2", "x": 0, "y": 0},
             {"op": "put", "name": "a", "width": 3, "height": 2},

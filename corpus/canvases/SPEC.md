@@ -13,7 +13,8 @@ checking them against the specification.
 Request and response bodies are JSON (`application/json`). A **name** is 1 to 64 characters: words of
 lowercase letters and digits, separated by single dashes (`a`, `sky-2`, but not `-a`, `a-` or `a--b`). A
 **side** (width or height) is an integer from 1 to 2048. A **colour** is `#` and six lowercase hexadecimal
-digits, such as `#ff8000`. A failed request answers with `{"error": <code>}`, where the code is one of those
+digits, such as `#ff8000`. The service's **capacity** is 4,194,304 pixels (one canvas of 2048 by 2048) in
+all its canvases together. A failed request answers with `{"error": <code>}`, where the code is one of those
 below.
 
 | Request | Response |
@@ -30,7 +31,9 @@ Errors are checked in this order, and the first that applies is the answer:
    the width or `y` not less than the height. Any other method or path is also `404 not_found`.
 3. `400 invalid_size`: for `PUT`, the body is not a JSON object with integer `width` and `height` from 1 to
    2048 (a string or boolean is not an integer).
-4. `400 invalid_colour`: for fill, the body is not a JSON object with a `colour` that is a colour.
+4. `507 full`: for `PUT`, the pixels of the canvases already stored, plus those of the new canvas, exceed
+   the capacity. A canvas the `PUT` would replace still counts: the check is made before it is replaced.
+5. `400 invalid_colour`: for fill, the body is not a JSON object with a `colour` that is a colour.
 
 ## Analytics
 
@@ -53,15 +56,15 @@ outbound connection.
   within **100 ms**, and every other request, including a `PUT` or fill it refuses, within **50 ms**,
   whatever its canvases hold. Time is counted from the moment the request starts to be sent to the moment
   the response has been received in full.
-- **Memory.** The service works within a limit on its memory, at every moment. While it handles a request,
-  it needs at most **2 MiB** more memory than it did when it became ready, plus **3 bytes for every pixel**
-  of every canvas it stores before the request or after it, whichever is more. Once the request is done
-  (its response sent and its event, if any, received), it needs at most 2 MiB plus 3 bytes for every pixel
-  of every canvas it stores then. It keeps nothing for a canvas that was deleted or replaced, nothing for
-  the colours a canvas had before a fill, and never holds a canvas twice, even briefly.
+- **Memory.** The service runs under a fixed memory limit, as it would in a container, and keeps working
+  within it. At no moment does it need more than **14 MiB** more than it did when it became ready: the
+  12 MiB its canvases need at full capacity, three bytes for every pixel, and 2 MiB besides. It keeps
+  nothing for a canvas that was deleted or replaced, nothing for the colours a canvas had before a fill,
+  and never holds a canvas twice, even briefly. Run under a limit, that is its footprint once ready plus
+  14 MiB.
 
-The memory bound is stated in terms of the canvases, not as a fixed limit: the number of canvases has no
-limit, so neither has the memory a correct service needs.
+The capacity is what makes a fixed limit possible: without it, the canvases a correct service stores, and
+so the memory it needs, would have no limit.
 
 ## State
 
@@ -86,8 +89,8 @@ bound was exceeded:
 
 - `elapsed_ms` beside the response: the time the request took, in milliseconds;
 - `elapsed_ms` in an event: the time from the start of the request to the event received in full;
-- `memory`: how many bytes more than when it became ready the service needed: at some moment during the
-  step, or at its end, whichever the bound it exceeded is for.
+- `memory`: the most memory the service needed at any moment during the step, in bytes more than when it
+  became ready.
 
 In `expected`, each is the bound SPEC.md sets for that step (`{"at_most": <n>}`). In `observed`, it is a
 value the bug is known to exceed (`{"at_least": <n>}`), not an exact measurement: a measured time or amount
