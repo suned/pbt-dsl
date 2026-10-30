@@ -35,8 +35,11 @@ starting points, not recommendations.
   port 443 by its destination only. Reading the request inside it needs the service to trust a
   certificate authority the framework controls: added to the image's trust store, passed by environment
   (`SSL_CERT_FILE` and its equivalents per runtime), or not at all for runtimes that pin their roots.
-- **Resource measurement precision.** What "memory" means (RSS, peak, cgroup accounting), and how to keep
-  measurement noise from causing flaky resource-bound failures.
+- **How noisy time is in a VM.** [ADR 0024](adr/0024-resources-in-the-dsl.md) bounds the time of
+  requests and effects, measured on the host, and confirms a shrunk failure by replaying it. How far the
+  time of a request varies between VMs restored from one snapshot, on a loaded host and on the first
+  request after a restore, decides how far a bound must be from what the correct service takes. Memory is
+  limited, not measured, so it has no such question.
 
 ## PBT runtime
 
@@ -49,7 +52,7 @@ starting points, not recommendations.
   code, pools) is larger than what one request leaks. A feature that finds small leaks would be among the
   most useful the framework could offer.
 
-  What ADR 0024 (proposed) found while settling memory bounds:
+  What [ADR 0024](adr/0024-resources-in-the-dsl.md) found while settling memory bounds:
 
   - A memory limit, with a capacity in the model, finds a leak once it reaches the limit within one test
     case: the model says there is room and the service has none. A whole canvas leaked at once does; a few
@@ -166,6 +169,16 @@ starting points, not recommendations.
 - **Allowances for effects.** ADR 0021 is a closed world: every file a request writes must be expected by
   a line of the action. A service that writes logs or caches as a matter of course needs a line in every
   action, unless the specification can allow such effects once for the service (`/var/log/...`).
+- **CPU time.** [ADR 0024](adr/0024-resources-in-the-dsl.md) bounds the time a request takes and the
+  memory a service may hold, not the CPU time it uses, totals over a run, or the number of CPUs it is
+  given.
+- **Limits that follow the model.** ADR 0024's memory limit is fixed, so a service whose data has no limit
+  needs a capacity in its specification. Whether a service that has no capacity needs a limit that grows
+  with the model, and how it would be enforced, is open until one does.
+- **Bounds on growth.** How time or memory grows with the size of the input (a request that is linear in
+  the size of a canvas, not quadratic), rather than a bound at each step (ADR 0024).
+- **The size of a text.** Whether the model can say how long a text is, for bounds and capacities in terms
+  of bytes stored rather than counts.
 - **Contents that are not text.** ADR 0021 matches file contents and request bodies as UTF-8 text or JSON.
   Binary contents (images, archives, protocol buffers) match no pattern.
 
