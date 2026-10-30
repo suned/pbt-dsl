@@ -186,28 +186,80 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
     mut violation: Violation,
     budget: usize,
 ) -> (Record, Violation) {
+    // After an improvement, the passes go on from where it was found rather than from the start, and
+    // shrinking ends once a whole round of them finds nothing: a value that has been simplified is not
+    // tried again before every other value has had its turn.
+    let mut from = 0;
     'improve: loop {
-        for candidate in candidates(&best) {
+        let all = candidates(&best);
+        let n = all.len();
+        for k in 0..n {
+            let at = (from + k) % n;
+            let candidate = &all[at];
             if exec.runs >= budget {
                 break 'improve;
             }
-            let (outcome, record) = exec.run(&candidate);
+            let (outcome, record) = exec.run(candidate);
+            let lowered = lowered_choice(&best.drawn, candidate);
             if let Outcome::Fail(v) = outcome
                 && v.same_failure(&violation)
                 && shortlex_lt(&record.drawn, &best.drawn)
             {
-                let lowered = lowered_choice(&best.drawn, &candidate);
                 best = record;
                 violation = v;
                 if let Some(i) = lowered {
                     (best, violation) = bisect(exec, best, violation, i, budget);
                 }
+                from = at;
                 continue 'improve;
+            }
+            // A lowered or zeroed value that now draws a different number of choices shifts every choice after
+            // it. Keep the rest of the test case as it was instead.
+            if let Some(realigned) = realigned(&best, &record, candidate)
+                && exec.runs < budget
+            {
+                let (outcome, record) = exec.run(&realigned);
+                if let Outcome::Fail(v) = outcome
+                    && v.same_failure(&violation)
+                    && shortlex_lt(&record.drawn, &best.drawn)
+                {
+                    best = record;
+                    violation = v;
+                    from = at;
+                    continue 'improve;
+                }
             }
         }
         break;
     }
     (best, violation)
+}
+
+/// When `candidate` changed choices of `best` only inside one span, and running it gave `after`, in which
+/// that span drew a different number of choices: the choices of `after` up to the end of the span, then
+/// those of `best` after its old end. The value that was simplified keeps its new shape, and everything
+/// after it keeps its old choices.
+fn realigned(best: &Record, after: &Record, candidate: &[u64]) -> Option<Vec<u64>> {
+    if candidate.len() != best.drawn.len() {
+        return None;
+    }
+    let differs = |&i: &usize| candidate[i] != best.drawn[i];
+    let first = (0..candidate.len()).find(differs)?;
+    let last = (0..candidate.len()).rev().find(differs)?;
+    let old = best
+        .spans
+        .iter()
+        .filter(|s| s.start <= first && last < s.end)
+        .min_by_key(|s| s.len())?;
+    let new = after
+        .spans
+        .iter()
+        .filter(|s| s.start == old.start && first < s.end)
+        .min_by_key(|s| s.len())?;
+    if new.end == old.end {
+        return None;
+    }
+    Some([&after.drawn[..new.end], &best.drawn[old.end..]].concat())
 }
 
 /// The position of the one choice `candidate` lowers in `drawn`, if that is all it changes.
@@ -271,6 +323,18 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
     spans.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for s in spans {
         out.push([&drawn[..s.start], &drawn[s.end..]].concat());
+    }
+
+    // 1a. Zero each span, largest first: every choice in it becomes 0, so a structured value (an object, a
+    // list, a text) becomes its simplest form in one run, rather than one choice at a time.
+    let mut zeroed = record.spans.clone();
+    zeroed.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for s in zeroed {
+        if drawn[s.start..s.end].iter().any(|&v| v != 0) {
+            let mut c = drawn.clone();
+            c[s.start..s.end].iter_mut().for_each(|v| *v = 0);
+            out.push(c);
+        }
     }
 
     // 1b. Delete each span, and re-align what follows it. A later value may have been drawn differently
