@@ -23,9 +23,13 @@ pub enum Request {
         unix_ns: i64,
     },
     /// Builds the SUT's root filesystem from read-only image layers on `disks` (such as `/dev/vda`),
-    /// bottom layer first (ADR 0010). From then on, programs run `chroot`ed into it.
+    /// bottom layer first (ADR 0010). From then on, programs run `chroot`ed into it. With `upper`, an
+    /// ext4 disk keeps the root's changes, so that the files the SUT writes are page cache the kernel can
+    /// reclaim, as in a container (ADR 0024); without it, a tmpfs does.
     PrepareRoot {
         disks: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upper: Option<String>,
     },
     /// Runs a program to completion.
     ///
@@ -42,6 +46,9 @@ pub enum Request {
     /// Starts a SUT like `Run`, and waits until every one of `ports` accepts a TCP connection on the
     /// guest's loopback interface (ADR 0013). Fails if the SUT exits first or `ready_timeout_ms` passes,
     /// with the SUT's output so far in the message.
+    ///
+    /// The SUT runs in a cgroup of its own. With `memory_limit`, its `memory.max` is that many bytes
+    /// from before the SUT starts, and the kernel kills the SUT if it needs more (ADR 0024).
     Spawn {
         argv: Vec<String>,
         #[serde(default)]
@@ -50,6 +57,8 @@ pub enum Request {
         env: Vec<String>,
         ports: Vec<u16>,
         ready_timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_limit: Option<u64>,
     },
     /// Lists the changes made since boot: under the prepared root if there is one, otherwise under the work
     /// directory.
@@ -62,6 +71,10 @@ pub enum Request {
     Forward {
         port: u16,
     },
+    /// Writes every file system's changes to its disk, so that a saved VM and its disks agree.
+    Sync,
+    /// How many times the kernel has killed the SUT's cgroup for needing more than its memory limit.
+    MemoryEvents,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +95,10 @@ pub enum Reply {
     /// regular file, or is larger than `MAX_CONTENTS`.
     Files {
         contents: Vec<Option<Vec<u8>>>,
+    },
+    /// The `oom_kill` count of the SUT's cgroup's `memory.events`: 0 when it has none.
+    MemoryEvents {
+        oom_kills: u64,
     },
     Error {
         message: String,

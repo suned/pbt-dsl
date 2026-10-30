@@ -30,6 +30,10 @@ pub struct VmConfig {
     pub machine_id: PathBuf,
     /// Read-only disk images, attached as `/dev/vda`, `/dev/vdb`, …: the SUT's image layers (ADR 0010).
     pub disks: Vec<PathBuf>,
+    /// An ext4 disk image, attached writable after `disks`, that keeps the changes to the SUT's files
+    /// (ADR 0024). `snapshot` writes to it, and `restore` gives each VM a copy-on-write clone of it, so
+    /// that every VM starts from the disk as it was saved.
+    pub writable: Option<PathBuf>,
 }
 
 /// How to start a SUT inside a VM.
@@ -41,6 +45,8 @@ pub struct Start {
     /// The port the SUT listens on. It is ready once the port accepts connections (ADR 0013).
     pub port: u16,
     pub ready_timeout: Duration,
+    /// A hard limit on the memory of the SUT's processes, in bytes (ADR 0024).
+    pub memory_limit: Option<u64>,
 }
 
 /// The kernel command line: the console, and the guest's static address on the VM network.
@@ -63,21 +69,34 @@ pub struct Vm {
 impl Vm {
     /// Boots a fresh VM and waits until its agent answers.
     pub fn boot(config: &VmConfig, mocks: Vec<Mock>) -> io::Result<Vm> {
-        let mut vm = Vm::launch(config, mocks, Vec::new())?;
+        let mut vm = Vm::launch(config, mocks, Vec::new(), false)?;
         vm.control("start")?;
         vm.wait_for_agent(Duration::from_secs(10))?;
         Ok(vm)
     }
 
     /// Boots a VM, prepares the root from the image layers on its disks (if any), starts the SUT, waits
-    /// until its port accepts connections, forwards the port, and saves the VM to `state`. Restoring `state` then gives a VM whose SUT is ready.
+    /// until its port accepts connections, forwards the port, and saves the VM to `state`. Restoring
+    /// `state` then gives a VM whose SUT is ready. The writable disk, if any, is left as the saved VM
+    /// knows it.
     pub fn snapshot(config: &VmConfig, start: &Start, state: &Path) -> io::Result<()> {
         let mut vm = Vm::boot(config, Vec::new())?;
+        let saved = vm.start_and_save(config, start, state);
+        drop(vm);
+        // The VM is gone, but what it wrote may still be in the host's cache. A clone must see it.
+        if let Some(disk) = &config.writable {
+            std::fs::File::open(disk)?.sync_all()?;
+        }
+        saved
+    }
+
+    fn start_and_save(&mut self, config: &VmConfig, start: &Start, state: &Path) -> io::Result<()> {
+        let vm = self;
+        let device = |i: usize| format!("/dev/vd{}", (b'a' + i as u8) as char);
         if !config.disks.is_empty() {
-            let disks = (0..config.disks.len())
-                .map(|i| format!("/dev/vd{}", (b'a' + i as u8) as char))
-                .collect();
-            expect_done(vm.agent().request(&Request::PrepareRoot { disks })?)?;
+            let disks = (0..config.disks.len()).map(device).collect();
+            let upper = config.writable.as_ref().map(|_| device(config.disks.len()));
+            expect_done(vm.agent().request(&Request::PrepareRoot { disks, upper })?)?;
         }
         match vm.agent().request(&Request::Spawn {
             argv: start.argv.clone(),
@@ -85,6 +104,7 @@ impl Vm {
             env: start.env.clone(),
             ports: vec![start.port],
             ready_timeout_ms: start.ready_timeout.as_millis() as u64,
+            memory_limit: start.memory_limit,
         })? {
             Reply::Ready => {}
             Reply::Error { message } => {
@@ -93,6 +113,9 @@ impl Vm {
             other => return Err(io::Error::other(format!("{:?}: {other:?}", start.argv))),
         }
         expect_done(vm.agent().request(&Request::Forward { port: start.port })?)?;
+        // The disk and the guest's memory are saved separately, so they must agree: nothing the guest
+        // has written may be on its way to the disk.
+        expect_done(vm.agent().request(&Request::Sync)?)?;
         // Close the agent connection first, so that no host connection is open in the saved state: a
         // restored guest would otherwise start with a vsock connection whose host side no longer exists.
         vm.agent = None;
@@ -109,14 +132,21 @@ impl Vm {
         mocks: Vec<Mock>,
         endpoints: Vec<Endpoint>,
     ) -> io::Result<Vm> {
-        let mut vm = Vm::launch(config, mocks, endpoints)?;
+        let mut vm = Vm::launch(config, mocks, endpoints, true)?;
         vm.control(&format!("restore {}", state.display()))?;
         vm.control("resume")?;
         vm.wait_for_agent(Duration::from_secs(10))?;
         Ok(vm)
     }
 
-    fn launch(config: &VmConfig, mocks: Vec<Mock>, endpoints: Vec<Endpoint>) -> io::Result<Vm> {
+    /// Starts the VM driver. With `clone`, the writable disk is a copy-on-write clone of the configured
+    /// one, in the VM's own directory; otherwise it is the configured one.
+    fn launch(
+        config: &VmConfig,
+        mocks: Vec<Mock>,
+        endpoints: Vec<Endpoint>,
+        clone: bool,
+    ) -> io::Result<Vm> {
         // Unix socket paths are limited to 104 bytes on macOS, so keep the directory short.
         let dir = PathBuf::from(format!(
             "/tmp/pbt-vm-{}-{}",
@@ -126,6 +156,15 @@ impl Vm {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         let network = Network::start(&dir.join("net"), mocks, endpoints)?;
+        let writable = match &config.writable {
+            Some(disk) if clone => {
+                // On APFS, `copy` clones the file, which copies nothing.
+                let copy = dir.join("disk");
+                std::fs::copy(disk, &copy)?;
+                Some(copy)
+            }
+            other => other.clone(),
+        };
         let mut child = Command::new(&config.vmm)
             .arg("--kernel")
             .arg(&config.kernel)
@@ -148,6 +187,11 @@ impl Vm {
                     .disks
                     .iter()
                     .flat_map(|d| [std::ffi::OsStr::new("--disk"), d.as_os_str()]),
+            )
+            .args(
+                writable
+                    .iter()
+                    .flat_map(|d| [std::ffi::OsStr::new("--rw-disk"), d.as_os_str()]),
             )
             .arg("--vsock")
             .arg(dir.join("vsock"))
@@ -291,10 +335,38 @@ impl pbt_runner::Sut for Vm {
     /// The files changed since the previous call, by comparing the agent's lists, with the contents of
     /// those that exist; then the connections made since. The first call only takes the baseline.
     fn effects(&mut self) -> io::Result<Option<Vec<Effect>>> {
+        let (effects, files, connections) = self.observe()?;
+        if self.seen.replace((files, connections)).is_none() {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(Some(effects))
+    }
+
+    fn peek_effects(&mut self) -> io::Result<Option<Vec<Effect>>> {
+        if self.seen.is_none() {
+            return Ok(Some(Vec::new()));
+        }
+        Ok(Some(self.observe()?.0))
+    }
+
+    fn out_of_memory(&mut self) -> io::Result<bool> {
+        match self.agent().request(&Request::MemoryEvents)? {
+            Reply::MemoryEvents { oom_kills } => Ok(oom_kills > 0),
+            other => Err(io::Error::other(format!("memory events: {other:?}"))),
+        }
+    }
+}
+
+impl Vm {
+    /// The effects since `seen`, and the agent's file list and the number of connections they reach to.
+    /// A connection still being read, and every one after it, is left for a later call, so that a request
+    /// that arrives during one action is not reported half-read.
+    fn observe(&mut self) -> io::Result<(Vec<Effect>, Vec<FileEffect>, usize)> {
         let files = self.file_list()?;
         let connections = self.network.connections();
-        let Some((before, seen)) = self.seen.replace((files.clone(), connections.len())) else {
-            return Ok(Some(Vec::new()));
+        let (before, seen) = match &self.seen {
+            Some((before, seen)) => (before.clone(), *seen),
+            None => (files.clone(), 0),
         };
         let changed = file_changes(&before, &files);
         let readable: Vec<String> = changed
@@ -326,16 +398,24 @@ impl pbt_runner::Sut for Vm {
                 }
             })
             .collect();
-        effects.extend(
-            connections
-                .into_iter()
-                .skip(seen)
-                .map(|c| Effect::Connection {
-                    destination: c.destination,
-                    received: c.received,
-                }),
-        );
-        Ok(Some(effects))
+        let complete: Vec<_> = connections
+            .into_iter()
+            .skip(seen)
+            .take_while(|c| c.complete.is_some())
+            .collect();
+        let reached = seen + complete.len();
+        effects.extend(complete.into_iter().map(|c| {
+            let at = match c.received {
+                pbt_runner::Received::Http { .. } => c.complete,
+                _ => Some(c.opened),
+            };
+            Effect::Connection {
+                destination: c.destination,
+                received: c.received,
+                at,
+            }
+        }));
+        Ok((effects, files, reached))
     }
 }
 

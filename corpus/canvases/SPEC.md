@@ -60,8 +60,12 @@ outbound connection.
   within it. At no moment does it need more than **14 MiB** more than it did when it became ready: the
   12 MiB its canvases need at full capacity, three bytes for every pixel, and 2 MiB besides. It keeps
   nothing for a canvas that was deleted or replaced, nothing for the colours a canvas had before a fill,
-  and never holds a canvas twice, even briefly. Run under a limit, that is its footprint once ready plus
-  14 MiB.
+  and never holds a canvas twice, even briefly.
+
+  The page cache of the files it reads, Python's own among them, is not memory it needs: under a limit,
+  the kernel reclaims it before it runs short. In the framework's VM, Python 3.12 holds 12 MiB once ready,
+  beside 20 MiB of page cache. A limit of **32 MiB** leaves room for the canvases at full capacity and
+  enough page cache besides, while each memory bug needs 36 MiB or more.
 
 The capacity is what makes a fixed limit possible: without it, the canvases a correct service stores, and
 so the memory it needs, would have no limit.

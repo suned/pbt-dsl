@@ -61,7 +61,8 @@ fn item(out: &mut String, kind: &ItemKind) {
                     EntryKind::Image(v)
                     | EntryKind::Workdir(v)
                     | EntryKind::Command(v)
-                    | EntryKind::ReadyTimeout(v) => format!("{} = {}", e.kind.word(), expr(v)),
+                    | EntryKind::ReadyTimeout(v)
+                    | EntryKind::MemoryLimit(v) => format!("{} = {}", e.kind.word(), expr(v)),
                     EntryKind::Layer { dir, at } => format!("layer {} at {}", expr(dir), expr(at)),
                     EntryKind::Env { name, value } => {
                         format!("env {} = {}", name.name, expr(value))
@@ -114,6 +115,7 @@ const ENTRY_ORDER: &[&str] = &[
     "env",
     "port",
     "ready_timeout",
+    "memory_limit",
 ];
 
 fn source(s: &Source) -> String {
@@ -224,11 +226,12 @@ fn fits(indent: usize, line: &str) -> bool {
     indent + line.chars().count() <= WIDTH
 }
 
-/// An `expect` line after `prefix`. When it is too long, `where` moves to a line of its own, then the body's
-/// object breaks into one field per line.
+/// An `expect` line after `prefix`. When it is too long, `where` moves to a line of its own, then `within`,
+/// then the body's object breaks into one field per line.
 fn expectation(prefix: &str, e: &Expect, indent: usize) -> String {
     let fields_line = |broken_body: bool| {
-        e.fields
+        let fields = e
+            .fields
             .iter()
             .map(|(name, value)| {
                 let v = if broken_body && matches!(value.kind, ExprKind::Object { .. }) {
@@ -239,31 +242,62 @@ fn expectation(prefix: &str, e: &Expect, indent: usize) -> String {
                 format!("{} {v}", name.name)
             })
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", ");
+        format!("{prefix}{fields}")
     };
-    let main = format!("{prefix}{}", fields_line(false));
-    let Some(w) = &e.where_ else {
-        return if fits(indent, &main) {
-            main
-        } else {
-            format!("{prefix}{}", fields_line(true))
-        };
+    // `expect within 50ms`, with no other field, has no comma before `within`.
+    let sep = if e.fields.is_empty() { "" } else { ", " };
+    lay_out(
+        &|broken| fields_line(broken).trim_end().to_string(),
+        sep,
+        e.within.as_ref(),
+        e.where_.as_ref(),
+        indent,
+    )
+}
+
+/// A line made of `main` (laid out with its JSON values on one line, or broken over several), then
+/// `within <duration>` after `sep` and ` where <condition>`, each optional. When it is too long, `where`
+/// moves to a line of its own, then `within`, and only then does `main` break.
+fn lay_out(
+    main: &dyn Fn(bool) -> String,
+    sep: &str,
+    within: Option<&Expr>,
+    where_: Option<&Expr>,
+    indent: usize,
+) -> String {
+    let next = |s: &str| format!("\n{}{s}", " ".repeat(indent + 2));
+    let within = within.map(|d| format!("within {}", expr(d)));
+    let where_ = where_.map(|w| format!("where {}", expr(w)));
+    let with_within = |m: String| match &within {
+        Some(w) if sep.is_empty() => format!("{m} {w}"),
+        Some(w) => format!("{m}{sep}{w}"),
+        None => m,
     };
-    let where_ = format!("where {}", expr(w));
-    let one = format!("{main} {where_}");
+    let with_where = |m: String, apart: bool| match &where_ {
+        Some(w) if apart => format!("{m}{}", next(w)),
+        Some(w) => format!("{m} {w}"),
+        None => m,
+    };
+    let one = with_where(with_within(main(false)), false);
     if fits(indent, &one) {
         return one;
     }
-    let next = format!("\n{}{where_}", " ".repeat(indent + 2));
-    if fits(indent, &main) {
-        format!("{main}{next}")
-    } else {
-        format!("{prefix}{}{next}", fields_line(true))
+    let line = with_within(main(false));
+    if fits(indent, &line) {
+        return with_where(line, true);
     }
+    if let Some(w) = &within
+        && !sep.is_empty()
+        && fits(indent, &format!("{},", main(false)))
+    {
+        return with_where(format!("{},{}", main(false), next(w)), true);
+    }
+    with_where(with_within(main(true)), true)
 }
 
-/// An effect line (ADR 0021). When it is too long, `where` moves to a line of its own, then a JSON value
-/// breaks into one field per line.
+/// An effect line (ADR 0021). When it is too long, `where` moves to a line of its own, then `within`, then a
+/// JSON value breaks into one field per line.
 fn effect(e: &Effect, indent: usize) -> String {
     let line = |broken_value: bool| {
         let value = |v: &Expr| {
@@ -314,25 +348,7 @@ fn effect(e: &Effect, indent: usize) -> String {
             }
         }
     };
-    let main = line(false);
-    let Some(w) = &e.where_ else {
-        return if fits(indent, &main) {
-            main
-        } else {
-            line(true)
-        };
-    };
-    let where_ = format!("where {}", expr(w));
-    let one = format!("{main} {where_}");
-    if fits(indent, &one) {
-        return one;
-    }
-    let next = format!("\n{}{where_}", " ".repeat(indent + 2));
-    if fits(indent, &main) {
-        format!("{main}{next}")
-    } else {
-        format!("{}{next}", line(true))
-    }
+    lay_out(&line, ", ", e.within.as_ref(), e.where_.as_ref(), indent)
 }
 
 /// A JSON object with one field per line, the closing brace at `indent`.
@@ -417,12 +433,13 @@ fn prec_expr(e: &Expr, min: u8) -> String {
             format!("[{}]", items.join(", "))
         }
         ExprKind::Duration(n, unit) => format!("{n}{}", unit.as_str()),
+        ExprKind::Size(n, unit) => format!("{n}{}", unit.as_str()),
         ExprKind::Index(m, k) => format!("{}[{}]", prec_expr(m, POSTFIX), expr(k)),
         ExprKind::As(inner, form) => format!("{} as {}", prec_expr(inner, POSTFIX), form.as_str()),
         ExprKind::Not(inner) => format!("not {}", prec_expr(inner, NOT)),
         ExprKind::Binary(op, l, r) => {
             let p = op.precedence();
-            // `and`, `or`, `+` and `-` group to the left; comparisons do not chain.
+            // `and`, `or`, `+`, `-` and `*` group to the left; comparisons do not chain.
             let (lmin, rmin) = if p == 4 { (p + 1, p + 1) } else { (p, p + 1) };
             format!(
                 "{} {} {}",
@@ -517,6 +534,34 @@ mod tests {
             fmt(src),
             "state x = (now + ttl) as unix seconds = a as seconds + 1\n"
         );
+    }
+
+    #[test]
+    fn within_comes_last_and_breaks_first() {
+        let src = "action a() {\nrequest http GET \"/\" on api\nwhen x->expect status 200,within 10ms+1ms*n where n>0\notherwise->{\nexpect within 50ms\nexpect http POST \"/capture\" on \"analytics.test:80\" with body {\"event\": \"created\", \"name\": name}, within 50ms\nexpect http POST \"/capture\" on \"analytics.test:80\" with body {\"event\": \"canvas_created\", \"name\": name, \"size\": 1}, within 50ms\n}\n}\n";
+        let want = r#"action a() {
+  request http GET "/" on api
+  when x    -> expect status 200, within 10ms + 1ms * n where n > 0
+  otherwise -> {
+    expect within 50ms
+    expect http POST "/capture" on "analytics.test:80" with body {"event": "created", "name": name},
+      within 50ms
+    expect http POST "/capture" on "analytics.test:80" with body {
+      "event": "canvas_created",
+      "name": name,
+      "size": 1,
+    }, within 50ms
+  }
+}
+"#;
+        assert_eq!(fmt(src), want);
+        assert_eq!(fmt(want), want);
+    }
+
+    #[test]
+    fn multiplication_and_sizes() {
+        let src = "service s {\n  image = \"i\"\n  memory_limit = 40MiB\n}\n\nstate x = (a + b) * 2 + a * (b - 1) * 3\n";
+        assert_eq!(fmt(src), src);
     }
 
     #[test]

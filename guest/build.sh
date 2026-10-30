@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the guest image for the VM runner (ADR 0007) into guest/out/: the kernel `Image` and
-# `initrd.cpio.gz`, holding the agent as /init and the virtualization probes (corpus/probe).
+# Builds the guest image for the VM runner (ADR 0007) into guest/out/: the kernel `Image`,
+# `initrd.cpio.gz`, holding the agent as /init and the virtualization probes (corpus/probe), and
+# `upper.ext4`, the empty disk that keeps the changes to a service's files (ADR 0024).
 # Run it through devbox: `devbox run build-guest`.
 set -euo pipefail
 
@@ -51,4 +52,9 @@ echo "base" > "$staging/work-base/existing.txt"
 echo "base" > "$staging/work-base/doomed.txt"
 
 python3 "$guest/mkinitrd.py" "$staging" "$out/initrd.cpio.gz"
-echo "built $out/Image and $out/initrd.cpio.gz ($(du -h "$out/initrd.cpio.gz" | cut -f1))"
+
+# The disk for a service's file changes: sparse, without a journal (it lives for one test case), and with
+# its inode tables written now, so that the kernel does not write them in the background during a test.
+rm -f "$out/upper.ext4"
+mke2fs -q -F -t ext4 -O ^has_journal -N 16384 -E lazy_itable_init=0 -L pbt-upper "$out/upper.ext4" 1G
+echo "built $out/Image, $out/initrd.cpio.gz ($(du -h "$out/initrd.cpio.gz" | cut -f1)) and $out/upper.ext4 ($(du -h "$out/upper.ext4" | cut -f1) of 1G)"

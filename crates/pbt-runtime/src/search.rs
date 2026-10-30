@@ -12,7 +12,9 @@ pub enum Kind {
     Invariant,
     /// Something the SUT did outside its responses, such as a file it wrote (ADR 0021).
     Effect,
-    ResourceBound,
+    /// The SUT needed more memory than its limit (ADR 0024).
+    Resource,
+    /// A request or an effect took longer than its bound, or than the framework waits (ADR 0024).
     Timeout,
     /// Not a violation by the SUT: the specification contradicts itself or cannot be evaluated in this
     /// test case. It is shrunk like a violation, so that the case that shows it is small.
@@ -25,7 +27,7 @@ impl Kind {
             Kind::Response => "response",
             Kind::Invariant => "invariant",
             Kind::Effect => "effect",
-            Kind::ResourceBound => "resource_bound",
+            Kind::Resource => "resource",
             Kind::Timeout => "timeout",
             Kind::Specification => "specification",
         }
@@ -83,6 +85,9 @@ pub struct Failure {
     pub cases_to_detect: usize,
     /// The number of test cases shrinking ran.
     pub shrink_attempts: usize,
+    /// How many of the cases shrinking accepted had to be stepped back over to find one that fails in
+    /// every confirmation replay: 0 when the shrunk case itself does (ADR 0024).
+    pub stepped_back: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,36 +111,60 @@ pub fn run(config: &Config, test: impl FnMut(&mut Choices) -> Outcome) -> RunRes
         let Outcome::Fail(violation) = (exec.test)(&mut choices) else {
             continue;
         };
-        let (record, violation) = shrink(
+        let accepted = shrink(
             &mut exec,
             choices.into_record(),
             violation,
             config.max_shrinks,
         );
+        let shrink_attempts = exec.runs;
+        let (record, violation) = accepted.last().expect("the failing case").clone();
         let failure = Failure {
             choices: record.drawn,
             violation,
             cases_to_detect: case + 1,
-            shrink_attempts: exec.runs,
+            shrink_attempts,
+            stepped_back: 0,
         };
-        let reproduced = (0..config.confirmations)
-            .filter(|_| match replay(&mut exec.test, &failure.choices).0 {
-                Outcome::Fail(v) => v.same_failure(&failure.violation),
-                Outcome::Pass => false,
-            })
-            .count();
-        return if reproduced == config.confirmations {
-            RunResult::Failed(failure)
-        } else {
-            RunResult::Nondeterministic {
-                failure,
-                reproduced,
+        let reproduced = confirm(&mut exec.test, &failure, config.confirmations);
+        if reproduced == config.confirmations {
+            return RunResult::Failed(failure);
+        }
+        // Shrinking pushes a failure that depends on time or memory towards its threshold, where noise
+        // decides. A case it accepted earlier, a little larger, may fail every time (ADR 0024).
+        for (back, (record, violation)) in accepted.iter().rev().enumerate().skip(1) {
+            let candidate = Failure {
+                choices: record.drawn.clone(),
+                violation: violation.clone(),
+                stepped_back: back,
+                ..failure.clone()
+            };
+            if confirm(&mut exec.test, &candidate, config.confirmations) == config.confirmations {
+                return RunResult::Failed(candidate);
             }
+        }
+        return RunResult::Nondeterministic {
+            failure,
+            reproduced,
         };
     }
     RunResult::Passed {
         cases: config.max_cases,
     }
+}
+
+/// How many of `times` replays of `failure`'s case fail the same way.
+fn confirm(
+    test: &mut impl FnMut(&mut Choices) -> Outcome,
+    failure: &Failure,
+    times: usize,
+) -> usize {
+    (0..times)
+        .filter(|_| match replay(test, &failure.choices).0 {
+            Outcome::Fail(v) => v.same_failure(&failure.violation),
+            Outcome::Pass => false,
+        })
+        .count()
 }
 
 /// Runs a test case from a recorded choice sequence.
@@ -180,30 +209,33 @@ pub fn shortlex_lt(a: &[u64], b: &[u64]) -> bool {
     a.len() < b.len() || (a.len() == b.len() && a < b)
 }
 
+/// Shrinks a failing case. Returns every case it accepted, in the order it accepted them: the failing case
+/// first, the shrunk case last.
 fn shrink<F: FnMut(&mut Choices) -> Outcome>(
     exec: &mut Executor<F>,
-    mut best: Record,
-    mut violation: Violation,
+    best: Record,
+    violation: Violation,
     budget: usize,
-) -> (Record, Violation) {
+) -> Vec<(Record, Violation)> {
+    let mut accepted = vec![(best, violation)];
     'improve: loop {
-        for candidate in candidates(&best) {
+        let (best, violation) = accepted.last().expect("the failing case");
+        for candidate in candidates(best) {
             if exec.runs >= budget {
                 break 'improve;
             }
             let (outcome, record) = exec.run(&candidate);
             if let Outcome::Fail(v) = outcome
-                && v.same_failure(&violation)
+                && v.same_failure(violation)
                 && shortlex_lt(&record.drawn, &best.drawn)
             {
-                best = record;
-                violation = v;
+                accepted.push((record, v));
                 continue 'improve;
             }
         }
         break;
     }
-    (best, violation)
+    accepted
 }
 
 /// Every edit the shrinker tries on `record`, in the order it tries them. A record for which none of these

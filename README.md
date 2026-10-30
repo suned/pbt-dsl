@@ -152,14 +152,14 @@ crates/
   pbt-corpus/        the corpus acceptance tests
 guest/               the guest image: its own Cargo workspace, built for aarch64 Linux (musl)
   agent/             the guest agent, /init of every VM
-  build.sh           builds the kernel and initrd into guest/out/
+  build.sh           builds the kernel, the initrd and the empty disk for a service's files into guest/out/
 corpus/              reference services with planted bugs, the framework's acceptance suite
   README.md          the list of entries and how to check them
   kv-store/          in-memory key-value store over HTTP (Python), specified in kv-store.pbt
   accounts/          bank accounts over HTTP with JSON bodies (Python), specified in accounts.pbt
   sessions/          session tokens that expire (Python), specified in sessions.pbt; needs a VM for its clock
   attachments/       blobs on disk and a webhook (Python), specified in attachments.pbt; its bugs show only in effects
-  canvases/          canvases of pixels (Python); its bugs show only in time and memory, not yet specified
+  canvases/          canvases of pixels (Python), specified in canvases.pbt; its bugs show only in time and memory
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
@@ -191,7 +191,7 @@ devbox run test-pbt       # the PBT framework: Rust tests, corpus acceptance wit
 devbox run test-vm        # the corpus acceptance tests with every test case in a microVM (macOS only)
 devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
 devbox run lint           # rustfmt and clippy, including the guest crate, and the layout of every .pbt file
-devbox run build-guest    # build the guest kernel and initrd into guest/out/
+devbox run build-guest    # build the guest kernel, initrd and disk into guest/out/
 devbox run build-vmm      # build and sign the macOS VM driver
 devbox run test-virt     # the virtualization layer's probe tests in real VMs: clock, files, network, timings (macOS)
 ```

@@ -18,13 +18,13 @@ every test case in a VM (`devbox run test-vm`); with plain processes, only its m
 `attachments` expects effects ([ADR 0021](../docs/adr/0021-effects-in-the-dsl.md)): every one of its bugs
 answers every request correctly and shows only in the files the service writes or the requests it sends.
 Like `sessions`, its bugs are caught only in a VM; with plain processes, only its manifest is checked.
-`write-behind` is not tested yet: it writes its files too late, which a specification cannot bound until
-time bounds on effects exist.
+`write-behind` writes its files too late, and is caught by a time bound on its file lines
+([ADR 0024](../docs/adr/0024-resources-in-the-dsl.md)).
 
-`canvases` has no specification and no acceptance test yet: the DSL cannot express resources. Every one of
-its bugs answers every request correctly and shows only in the time a request takes, the memory the
-service holds or how soon it reports an event, so a specification that checks only responses passes them
-all. Its self-check runs.
+`canvases` bounds resources (ADR 0024). Every one of its bugs answers every request correctly and shows
+only in the time a request takes, the memory the service needs or how soon it reports an event, so a
+specification that checks only responses passes them all. It sets a `memory_limit`, so, like `attachments`,
+its bugs are caught only in a VM.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

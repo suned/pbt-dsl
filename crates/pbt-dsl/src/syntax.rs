@@ -73,12 +73,23 @@ pub struct ServiceEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum EntryKind {
     Image(Expr),
-    Layer { dir: Expr, at: Expr },
+    Layer {
+        dir: Expr,
+        at: Expr,
+    },
     Workdir(Expr),
     Command(Expr),
-    Env { name: Ident, value: Expr },
-    Port { name: Ident, number: Expr },
+    Env {
+        name: Ident,
+        value: Expr,
+    },
+    Port {
+        name: Ident,
+        number: Expr,
+    },
     ReadyTimeout(Expr),
+    /// A hard limit on the service's memory (ADR 0024).
+    MemoryLimit(Expr),
 }
 
 impl EntryKind {
@@ -92,6 +103,7 @@ impl EntryKind {
             EntryKind::Env { .. } => "env",
             EntryKind::Port { .. } => "port",
             EntryKind::ReadyTimeout(_) => "ready_timeout",
+            EntryKind::MemoryLimit(_) => "memory_limit",
         }
     }
 }
@@ -162,18 +174,21 @@ pub enum RequestForm {
     },
 }
 
-/// `expect <field> <expr>, … [where <condition>]`
+/// `expect <field> <expr>, …[, within <duration>] [where <condition>]`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expect {
     pub fields: Vec<(Ident, Expr)>,
+    /// The longest the request may take (ADR 0024).
+    pub within: Option<Expr>,
     pub where_: Option<Expr>,
 }
 
 /// An `expect` line for something the service does outside its response (ADR 0021), with an optional
-/// `where` on what its patterns bind.
+/// bound on when it happens (ADR 0024) and an optional `where` on what its patterns bind.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
     pub kind: EffectKind,
+    pub within: Option<Expr>,
     pub where_: Option<Expr>,
 }
 
@@ -249,6 +264,8 @@ pub enum ExprKind {
     Binary(BinOp, Box<Expr>, Box<Expr>),
     List(Vec<Expr>),
     Duration(u64, DurationUnit),
+    /// An amount of memory, such as `40MiB` (ADR 0024).
+    Size(u64, SizeUnit),
     /// `<expr> as <form>`: a time or a duration in the form a service uses (ADR 0020).
     As(Box<Expr>, Form),
     /// `<body> for each <name> in <collection>`: the condition holds for every key of a map or element of a
@@ -290,6 +307,35 @@ impl DurationUnit {
             DurationUnit::S => 1_000,
             DurationUnit::M => 60_000,
             DurationUnit::H => 3_600_000,
+        }
+    }
+}
+
+/// The unit of a size (ADR 0024). Binary units only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SizeUnit {
+    B,
+    KiB,
+    MiB,
+    GiB,
+}
+
+impl SizeUnit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SizeUnit::B => "B",
+            SizeUnit::KiB => "KiB",
+            SizeUnit::MiB => "MiB",
+            SizeUnit::GiB => "GiB",
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        match self {
+            SizeUnit::B => 1,
+            SizeUnit::KiB => 1 << 10,
+            SizeUnit::MiB => 1 << 20,
+            SizeUnit::GiB => 1 << 30,
         }
     }
 }
@@ -343,6 +389,7 @@ pub enum BinOp {
     Ge,
     Add,
     Sub,
+    Mul,
 }
 
 impl BinOp {
@@ -360,6 +407,7 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::Add => "+",
             BinOp::Sub => "-",
+            BinOp::Mul => "*",
         }
     }
 
@@ -377,6 +425,7 @@ impl BinOp {
             | BinOp::Gt
             | BinOp::Ge => 4,
             BinOp::Add | BinOp::Sub => 5,
+            BinOp::Mul => 6,
         }
     }
 }
@@ -412,6 +461,7 @@ pub const KEYWORDS: &[&str] = &[
     "becomes",
     "any",
     "where",
+    "within",
     "true",
     "false",
     "null",

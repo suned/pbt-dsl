@@ -5,8 +5,6 @@ use pbt::{RunOptions, SetupError};
 use pbt_corpus::expected::{Manifest, entry_dir};
 use pbt_dsl::Spec;
 
-/// `write-behind` is listed but not yet tested: it needs a time bound on a file effect (ADR 0024, proposed).
-/// Until then the framework reports it as an `effect`, not the `timeout` its manifest records.
 #[test]
 fn manifest_lists_exactly_the_tested_variants() {
     let manifest = Manifest::load(&entry_dir("attachments"));

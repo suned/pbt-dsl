@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use pbt_runner::{Effect, FileChange, Received, Sut};
+use pbt_runner::{Effect, FileChange, IO_TIMEOUT, Received, Sut};
 use pbt_runtime::stateful::StateMachine;
 use pbt_runtime::{Choices, Kind, Violation};
 
@@ -73,12 +74,41 @@ pub struct Ports {
     by_name: BTreeMap<String, Box<dyn Sut>>,
 }
 
-/// What a request did: the response's fields, or why there is no response; and the effects it had, when
-/// they are observed (ADR 0021), or why they could not be.
+/// What a request did: the response's fields, or why there is no response; how long it took; the effects
+/// it had, when they are observed (ADR 0021), or why they could not be; and whether the service ran out of
+/// memory (ADR 0024).
 #[derive(Debug, Clone)]
 pub struct Response {
-    pub fields: Result<Vec<(&'static str, Value)>, String>,
+    pub fields: Result<Vec<(&'static str, Value)>, NoResponse>,
+    /// From the first byte of the request sent to the last byte of the response read.
+    pub elapsed: Duration,
     pub effects: Option<Result<Vec<Effect>, String>>,
+    /// When each effect line with a bound first matched an effect, from the start of the request: one entry
+    /// for each line of the rule that applied, then for each of the action's, `None` for a line without a
+    /// bound or that nothing matched (ADR 0024).
+    pub matched: Vec<Option<Duration>>,
+    /// Whether the kernel killed the service for needing more memory than its limit.
+    pub out_of_memory: bool,
+}
+
+/// Why a request has no response.
+#[derive(Debug, Clone)]
+pub enum NoResponse {
+    /// None came within the time the framework waited: the rule's bound, or `IO_TIMEOUT` (ADR 0024).
+    TimedOut(Duration),
+    Failed(String),
+}
+
+impl Response {
+    fn without_request() -> Response {
+        Response {
+            fields: Ok(Vec::new()),
+            elapsed: Duration::ZERO,
+            effects: None,
+            matched: Vec::new(),
+            out_of_memory: false,
+        }
+    }
 }
 
 impl Spec {
@@ -255,6 +285,7 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
                 .and_then(|n| n.checked_mul(unit.millis() as i64))
                 .ok_or_else(|| overflow(e))?,
         ),
+        ExprKind::Size(..) => unreachable!("checked: sizes appear only in the service block"),
         ExprKind::As(inner, form) => {
             let ms = match (form, eval(inner, env)?) {
                 (Form::Seconds, Value::Duration(ms)) | (Form::UnixSeconds, Value::Time(ms)) => ms,
@@ -316,6 +347,16 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
         }
         ExprKind::Binary(op, l, r) => match op {
             BinOp::Add | BinOp::Sub => arithmetic(*op, eval(l, env)?, eval(r, env)?, e)?,
+            BinOp::Mul => {
+                let product = |x: i64, y: i64| x.checked_mul(y).ok_or_else(|| overflow(e));
+                match (eval(l, env)?, eval(r, env)?) {
+                    (Value::Num(x), Value::Num(y)) => Value::Num(product(x, y)?),
+                    (Value::Duration(x), Value::Num(y)) | (Value::Num(y), Value::Duration(x)) => {
+                        Value::Duration(product(x, y)?)
+                    }
+                    (a, b) => unreachable!("checked: {a} * {b}"),
+                }
+            }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let (a, b) = (magnitude(&eval(l, env)?), magnitude(&eval(r, env)?));
                 Value::Bool(match op {
@@ -689,6 +730,7 @@ fn effect_matches(
                         path: p,
                         body: b,
                     },
+                ..
             },
         ) => {
             destination == d
@@ -707,6 +749,7 @@ fn effect_matches(
             Effect::Connection {
                 destination: d,
                 received,
+                ..
             },
         ) => {
             destination == d
@@ -745,16 +788,26 @@ fn match_path(
     match_text(&path.parts, actual, env, encode, true, path.rest)
 }
 
+/// Effect lines and effects that could not be paired, from the pairing that matches the most lines.
+struct Unpaired {
+    /// The lines nothing matched, by index.
+    lines: Vec<usize>,
+    /// Whether some effect is accounted for by no line.
+    unaccounted: bool,
+    /// Both as a report shows them.
+    expected: String,
+    observed: String,
+}
+
 /// Pairs the effect lines with the observed effects, each line with one effect it matches (ADR 0021). On
-/// success, what the lines bound; otherwise what to report: the lines nothing matched and the effects no line
-/// accounts for, from the pairing that matches the most lines.
+/// success, what the lines bound; otherwise what to report.
 #[allow(clippy::type_complexity)]
 fn match_effects(
     lines: &[&EffectDef],
     effects: &[Effect],
     env: &Env,
     kinds: &[(String, Scalar)],
-) -> Result<Result<Vec<(String, Value)>, (String, String)>, EvalError> {
+) -> Result<Result<Vec<(String, Value)>, Unpaired>, EvalError> {
     let mut candidates = Vec::new();
     for line in lines {
         let mut row = Vec::new();
@@ -803,12 +856,8 @@ fn match_effects(
         &mut best,
     );
     let used: Vec<usize> = best.iter().flatten().copied().collect();
-    let unmatched: Vec<&EffectDef> = lines
-        .iter()
-        .zip(&best)
-        .filter(|(_, m)| m.is_none())
-        .map(|(l, _)| *l)
-        .collect();
+    let unmatched_lines: Vec<usize> = (0..lines.len()).filter(|&i| best[i].is_none()).collect();
+    let unmatched: Vec<&EffectDef> = unmatched_lines.iter().map(|&i| lines[i]).collect();
     let unaccounted: Vec<&Effect> = effects
         .iter()
         .enumerate()
@@ -840,7 +889,12 @@ fn match_effects(
             .collect::<Vec<_>>()
             .join("; ")
     };
-    Ok(Err((expected, observed)))
+    Ok(Err(Unpaired {
+        lines: unmatched_lines,
+        unaccounted: !unaccounted.is_empty(),
+        expected,
+        observed,
+    }))
 }
 
 /// An effect line as a report shows it: its values evaluated, and `{any name}` where a value is bound.
@@ -947,6 +1001,7 @@ fn show_effect(effect: &Effect) -> String {
         Effect::Connection {
             destination,
             received,
+            ..
         } => {
             let to = Json::String(destination.clone());
             match received {
@@ -1048,14 +1103,11 @@ impl StateMachine for Spec {
         })
     }
 
-    fn run(&self, ports: &mut Ports, call: &Call) -> Response {
+    fn run(&self, ports: &mut Ports, model: &Model, call: &Call) -> Response {
         let action = self.action(call);
         // An action without a request changes only the model's `now`.
         let Some(req) = &action.request else {
-            return Response {
-                fields: Ok(Vec::new()),
-                effects: None,
-            };
+            return Response::without_request();
         };
         // Requests are built from the arguments only; the checker rejects state in a request.
         let state = BTreeMap::new();
@@ -1078,22 +1130,137 @@ impl StateMachine for Spec {
                 (text.to_text(), None)
             }
         });
+
+        // The rule that applies is known before the request is sent, and so is its bound, unless the bound
+        // reads the response. The framework waits that long and no longer (ADR 0024). A mistake in the
+        // specification found here is reported by `check`, which finds it again.
+        let env = Env {
+            args: &call.args,
+            bindings: &[],
+            state: &model.state,
+        };
+        let rule = rule(action, &env).ok();
+        let limit = rule
+            .filter(|r| !r.within_reads_response)
+            .and_then(|r| r.within.as_ref())
+            .and_then(|d| positive(d, &env).ok())
+            .unwrap_or(IO_TIMEOUT);
+
         let sut = ports.by_name.get_mut(&req.port).expect("checked: a port");
-        let fields = sut
-            .set_clock(call.now)
-            .map_err(|e| format!("the service's clock could not be set: {e}"))
-            .and_then(|()| {
-                let mut stream = sut.connect().map_err(|e| e.to_string())?;
-                http::perform(
-                    &mut stream,
-                    &req.method,
-                    &path,
-                    body.as_ref().map(|(b, _)| b.as_str()),
-                    body.as_ref().and_then(|(_, t)| *t),
-                )
-            });
-        let effects = sut.effects().map_err(|e| e.to_string()).transpose();
-        Response { fields, effects }
+        let mut start = Instant::now();
+        let fields = match sut.set_clock(call.now) {
+            Err(e) => Err(NoResponse::Failed(format!(
+                "the service's clock could not be set: {e}"
+            ))),
+            Ok(()) => match sut.connect() {
+                Err(e) => Err(NoResponse::Failed(e.to_string())),
+                Ok(mut stream) => {
+                    start = Instant::now();
+                    http::perform(
+                        &mut *stream,
+                        &req.method,
+                        &path,
+                        body.as_ref().map(|(b, _)| b.as_str()),
+                        body.as_ref().and_then(|(_, t)| *t),
+                        start + limit,
+                    )
+                    .map_err(|e| {
+                        if start.elapsed() >= limit {
+                            NoResponse::TimedOut(limit)
+                        } else {
+                            NoResponse::Failed(e)
+                        }
+                    })
+                }
+            },
+        };
+        let elapsed = start.elapsed();
+
+        let lines: Vec<&EffectDef> = rule
+            .map(|r| r.effects.iter().chain(&action.effects).collect())
+            .unwrap_or_default();
+        let mut matched = vec![None; lines.len()];
+        let effects = (|| {
+            // The effect lines with a bound may be matched after the response, until their bound has passed.
+            // Their bounds, and what they match, may read the response's bindings.
+            let (rule, response) = match (rule, &fields) {
+                (Some(r), Ok(f)) if lines.iter().any(|l| l.within.is_some()) => (r, f),
+                _ => return sut.effects(),
+            };
+            // A wrong response is reported before any effect, so there is nothing to wait for.
+            let bound = match judge(rule, response, &env) {
+                Ok(j) if j.agrees => j.bound,
+                _ => return sut.effects(),
+            };
+            let env = Env {
+                args: &call.args,
+                bindings: &bound,
+                state: &model.state,
+            };
+            let deadlines: Vec<Option<Instant>> = lines
+                .iter()
+                .map(|l| {
+                    let d = positive(l.within.as_ref()?, &env).ok()?;
+                    Some(start + d)
+                })
+                .collect();
+            // When each line first matched: an outbound request's own time, or the time of the check
+            // that saw a file so.
+            let note = |seen: &[Effect], checked: Instant, matched: &mut [Option<Duration>]| {
+                for (i, line) in lines.iter().enumerate() {
+                    if deadlines[i].is_none() || matched[i].is_some() {
+                        continue;
+                    }
+                    for effect in seen {
+                        if effect_matches(line, effect, &env, &rule.bindings)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            let at = match effect {
+                                Effect::Connection { at: Some(at), .. } => *at,
+                                _ => checked,
+                            };
+                            let t = at.saturating_duration_since(start);
+                            matched[i] = Some(matched[i].map_or(t, |m: Duration| m.min(t)));
+                        }
+                    }
+                }
+            };
+            loop {
+                let checked = Instant::now();
+                // A runner that cannot look without taking is checked once, below.
+                let Some(seen) = sut.peek_effects()? else {
+                    break;
+                };
+                note(&seen, checked, &mut matched);
+                let now = Instant::now();
+                let waiting = deadlines
+                    .iter()
+                    .zip(&matched)
+                    .any(|(d, m)| m.is_none() && d.is_some_and(|d| now < d));
+                if !waiting {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let checked = Instant::now();
+            let effects = sut.effects()?;
+            if let Some(seen) = &effects {
+                note(seen, checked, &mut matched);
+            }
+            Ok(effects)
+        })()
+        .map_err(|e| e.to_string())
+        .transpose();
+        let out_of_memory = sut.out_of_memory().unwrap_or(false);
+        Response {
+            fields,
+            elapsed,
+            effects,
+            matched,
+            out_of_memory,
+        }
     }
 
     fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
@@ -1109,11 +1276,26 @@ impl StateMachine for Spec {
             expected: String::new(),
             observed: e.0,
         };
-        let violation = |expected: String, observed: String| Violation {
-            kind: Kind::Response,
+        let violation = |kind: Kind, expected: String, observed: String| Violation {
+            kind,
             check: action.name.clone(),
             expected,
             observed,
+        };
+        let out_of_memory = || {
+            let limit = self
+                .program
+                .service
+                .memory_limit
+                .map_or_else(String::new, |b| format!(" of {}", size(b)));
+            violation(
+                Kind::Resource,
+                format!("the service works within its `memory_limit`{limit}"),
+                format!(
+                    "it was killed during `{}`, needing more than its `memory_limit`{limit}",
+                    action.name
+                ),
+            )
         };
 
         let env = Env {
@@ -1121,81 +1303,32 @@ impl StateMachine for Spec {
             bindings: &[],
             state: &model.state,
         };
-        let mut rule = None;
-        for r in &action.rules {
-            match &r.when {
-                None => {}
-                Some(cond) if truth(cond, &env).map_err(mistake)? => {}
-                Some(_) => continue,
-            }
-            rule = Some(r);
-            break;
-        }
-        let rule = rule.expect("checked: the rules end with `otherwise`");
+        let rule = rule(action, &env).map_err(mistake)?;
 
-        let mut expected = Vec::new();
-        for (f, e) in &rule.fields {
-            let shown = if is_json(e) {
-                show_pattern(e, &env).map_err(mistake)?
-            } else {
-                eval(e, &env).map_err(mistake)?.to_string()
-            };
-            expected.push(format!("{f} {shown}"));
-        }
-        let expected = expected.join(", ");
         let fields = match &response.fields {
-            Err(e) => return Err(violation(expected, format!("no response: {e}"))),
             Ok(fields) => fields,
-        };
-
-        let mut observed = Vec::new();
-        let mut bound = Vec::new();
-        let mut agrees = true;
-        for (f, e) in &rule.fields {
-            let actual = fields
-                .iter()
-                .find(|(n, _)| n == f)
-                .map(|(_, v)| v)
-                .expect("the protocol returns every field it defines");
-            if is_json(e) {
-                let Value::Text(body) = actual else {
-                    unreachable!("checked: a JSON pattern is for a body")
-                };
-                match serde_json::from_str::<Json>(body) {
-                    Ok(json) => {
-                        agrees &=
-                            matches(e, &json, &env, &rule.bindings, &mut bound).map_err(mistake)?;
-                        observed.push(format!("{f} {json}"));
-                    }
-                    Err(_) => {
-                        agrees = false;
-                        observed.push(format!("{f} {actual}"));
-                    }
-                }
-            } else if check::binds_in_text(e) {
-                let ExprKind::Str(parts) = &e.kind else {
-                    unreachable!("a text pattern")
-                };
-                match match_text(
-                    parts,
-                    &actual.to_text(),
-                    &env,
-                    &|s| s.to_string(),
-                    false,
-                    false,
-                )
-                .map_err(mistake)?
-                {
-                    Some(b) => bound.extend(b),
-                    None => agrees = false,
-                }
-                observed.push(format!("{f} {actual}"));
-            } else {
-                agrees &= eval(e, &env).map_err(mistake)? == *actual;
-                observed.push(format!("{f} {actual}"));
+            Err(_) if response.out_of_memory => return Err(out_of_memory()),
+            Err(NoResponse::TimedOut(waited)) => {
+                return Err(violation(
+                    Kind::Timeout,
+                    format!(
+                        "a response within {}",
+                        value::duration(waited.as_millis() as i64)
+                    ),
+                    format!("none within {}", value::duration(waited.as_millis() as i64)),
+                ));
             }
-        }
-        let observed = observed.join(", ");
+            Err(NoResponse::Failed(e)) => {
+                let j = expected_fields(rule, &env).map_err(mistake)?;
+                return Err(violation(Kind::Response, j, format!("no response: {e}")));
+            }
+        };
+        let Judged {
+            agrees,
+            mut bound,
+            expected,
+            observed,
+        } = judge(rule, fields, &env).map_err(mistake)?;
         let env = Env {
             args: &call.args,
             bindings: &bound,
@@ -1212,7 +1345,24 @@ impl StateMachine for Spec {
             None
         };
         if !agrees {
-            return Err(violation(expected, observed));
+            return Err(violation(Kind::Response, expected, observed));
+        }
+        if response.out_of_memory {
+            return Err(out_of_memory());
+        }
+
+        if let Some(d) = &rule.within
+            && let bound = positive(d, &env).map_err(mistake)?
+            && response.elapsed > bound
+        {
+            return Err(violation(
+                Kind::Timeout,
+                format!(
+                    "a response within {}",
+                    value::duration(bound.as_millis() as i64)
+                ),
+                format!("it took {}", elapsed(response.elapsed)),
+            ));
         }
 
         if let Some(w) = &rule.where_
@@ -1224,6 +1374,7 @@ impl StateMachine for Spec {
                 .collect::<Vec<_>>()
                 .join(", ");
             return Err(violation(
+                Kind::Response,
                 format!("{expected} where {}", crate::format::expr(w)),
                 format!("{observed}, where {values}"),
             ));
@@ -1237,15 +1388,49 @@ impl StateMachine for Spec {
                 observed: format!("they could not be observed: {e}"),
             })?;
             let lines: Vec<&EffectDef> = rule.effects.iter().chain(&action.effects).collect();
+            // A line with a bound that nothing matched did not happen in time, when everything that did
+            // happen is accounted for. When something else happened instead, that is what is wrong.
+            let late = |i: usize| -> Result<Option<Violation>, Violation> {
+                let Some(d) = &lines[i].within else {
+                    return Ok(None);
+                };
+                let bound = positive(d, &env).map_err(mistake)?;
+                let shown = value::duration(bound.as_millis() as i64);
+                let observed = match response.matched.get(i).copied().flatten() {
+                    Some(t) if t <= bound => return Ok(None),
+                    Some(t) => format!("it happened after {}", elapsed(t)),
+                    None => format!("none within {shown}"),
+                };
+                Ok(Some(violation(
+                    Kind::Timeout,
+                    format!(
+                        "{} within {shown}",
+                        show_line(lines[i], &env).map_err(mistake)?
+                    ),
+                    observed,
+                )))
+            };
             match match_effects(&lines, effects, &env, &rule.bindings).map_err(mistake)? {
-                Ok(more) => bound.extend(more),
-                Err((expected, observed)) => {
-                    return Err(Violation {
-                        kind: Kind::Effect,
-                        check: action.name.clone(),
-                        expected,
-                        observed,
-                    });
+                Ok(more) => {
+                    for i in 0..lines.len() {
+                        if let Some(v) = late(i)? {
+                            return Err(v);
+                        }
+                    }
+                    bound.extend(more);
+                }
+                Err(unpaired) => {
+                    if !unpaired.unaccounted
+                        && unpaired.lines.iter().all(|&i| lines[i].within.is_some())
+                        && let Some(v) = late(unpaired.lines[0])?
+                    {
+                        return Err(v);
+                    }
+                    return Err(violation(
+                        Kind::Effect,
+                        unpaired.expected,
+                        unpaired.observed,
+                    ));
                 }
             }
         }
@@ -1267,6 +1452,132 @@ impl StateMachine for Spec {
         }
         Ok(())
     }
+}
+
+/// The rule of `action` that applies: the first whose `when` holds, or the last.
+fn rule<'a>(action: &'a ActionDef, env: &Env) -> Result<&'a check::Rule, EvalError> {
+    for r in &action.rules {
+        match &r.when {
+            Some(cond) if !truth(cond, env)? => continue,
+            _ => return Ok(r),
+        }
+    }
+    unreachable!("checked: the rules end with `otherwise`")
+}
+
+/// The duration of a bound. One that is not positive is a mistake in the specification.
+fn positive(e: &Expr, env: &Env) -> Result<Duration, EvalError> {
+    match eval(e, env)? {
+        Value::Duration(ms) if ms > 0 => Ok(Duration::from_millis(ms as u64)),
+        Value::Duration(ms) => Err(EvalError(format!(
+            "`within {}` is {}, but a bound must be longer than nothing",
+            crate::format::expr(e),
+            value::duration(ms)
+        ))),
+        other => unreachable!("checked: `within` {other}"),
+    }
+}
+
+/// A time a request or an effect took, to a tenth of a millisecond.
+fn elapsed(d: Duration) -> String {
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms >= 1000.0 {
+        format!("{:.2}s", ms / 1000.0)
+    } else {
+        format!("{ms:.1}ms")
+    }
+}
+
+/// An amount of memory as a specification writes it, in the largest unit that divides it.
+fn size(bytes: u64) -> String {
+    use crate::syntax::SizeUnit;
+    for unit in [SizeUnit::GiB, SizeUnit::MiB, SizeUnit::KiB] {
+        if bytes.is_multiple_of(unit.bytes()) {
+            return format!("{}{}", bytes / unit.bytes(), unit.as_str());
+        }
+    }
+    format!("{bytes}B")
+}
+
+/// A response judged against a rule's fields: whether it agrees, what its patterns bound, and both as a
+/// report shows them.
+struct Judged {
+    agrees: bool,
+    bound: Vec<(String, Value)>,
+    expected: String,
+    observed: String,
+}
+
+/// The fields a rule expects, as a report shows them.
+fn expected_fields(rule: &check::Rule, env: &Env) -> Result<String, EvalError> {
+    let mut expected = Vec::new();
+    for (f, e) in &rule.fields {
+        let shown = if is_json(e) {
+            show_pattern(e, env)?
+        } else {
+            eval(e, env)?.to_string()
+        };
+        expected.push(format!("{f} {shown}"));
+    }
+    Ok(expected.join(", "))
+}
+
+fn judge(
+    rule: &check::Rule,
+    fields: &[(&'static str, Value)],
+    env: &Env,
+) -> Result<Judged, EvalError> {
+    let expected = expected_fields(rule, env)?;
+    let mut observed = Vec::new();
+    let mut bound = Vec::new();
+    let mut agrees = true;
+    for (f, e) in &rule.fields {
+        let actual = fields
+            .iter()
+            .find(|(n, _)| n == f)
+            .map(|(_, v)| v)
+            .expect("the protocol returns every field it defines");
+        if is_json(e) {
+            let Value::Text(body) = actual else {
+                unreachable!("checked: a JSON pattern is for a body")
+            };
+            match serde_json::from_str::<Json>(body) {
+                Ok(json) => {
+                    agrees &= matches(e, &json, env, &rule.bindings, &mut bound)?;
+                    observed.push(format!("{f} {json}"));
+                }
+                Err(_) => {
+                    agrees = false;
+                    observed.push(format!("{f} {actual}"));
+                }
+            }
+        } else if check::binds_in_text(e) {
+            let ExprKind::Str(parts) = &e.kind else {
+                unreachable!("a text pattern")
+            };
+            match match_text(
+                parts,
+                &actual.to_text(),
+                env,
+                &|s| s.to_string(),
+                false,
+                false,
+            )? {
+                Some(b) => bound.extend(b),
+                None => agrees = false,
+            }
+            observed.push(format!("{f} {actual}"));
+        } else {
+            agrees &= eval(e, env)? == *actual;
+            observed.push(format!("{f} {actual}"));
+        }
+    }
+    Ok(Judged {
+        agrees,
+        bound,
+        expected,
+        observed: observed.join(", "),
+    })
 }
 
 /// Checks an invariant in the state after `action` (ADR 0019).

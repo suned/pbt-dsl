@@ -58,6 +58,12 @@ pub fn sut_factory<'a>(
             service.name
         )));
     }
+    if options.no_isolation && service.memory_limit.is_some() {
+        return Err(SetupError::Spec(format!(
+            "`{}` sets a `memory_limit`, which needs a VM to enforce; run it without --no-isolation",
+            service.name
+        )));
+    }
     if options.no_isolation && spec.uses_effects() {
         return Err(SetupError::Spec(format!(
             "`{}` expects effects, which need a VM to observe; run it without --no-isolation",
@@ -209,16 +215,22 @@ fn vm<'a>(
         kernel: guest.join("Image"),
         initrd: guest.join("initrd.cpio.gz"),
         cpus: 1,
-        memory_mib: 256,
+        memory_mib: vm_memory_mib(service.memory_limit),
         machine_id: vms.join(format!("{id}.machine-id")),
         disks: image.layers.clone(),
+        writable: Some(vms.join(format!("{id}.disk"))),
     };
+    // A fresh disk for the files the service writes, from the empty one built with the guest (ADR 0024).
+    let disk = config.writable.as_ref().expect("a writable disk");
+    std::fs::copy(guest.join("upper.ext4"), disk)
+        .map_err(|e| setup(format!("{}: {e}", disk.display())))?;
     let start = pbt_vm::Start {
         argv,
         cwd: Some(cwd),
         env,
         port,
         ready_timeout: service.ready_timeout,
+        memory_limit: service.memory_limit,
     };
     let state = vms.join(format!("{id}.vzstate"));
     eprintln!("{}: starting the service and saving the VM", service.name);
@@ -226,7 +238,7 @@ fn vm<'a>(
         .map_err(|e| setup(format!("the service did not start: {e}")))?;
 
     let saved = Saved {
-        files: vec![state, config.machine_id.clone()],
+        files: vec![state, config.machine_id.clone(), disk.clone()],
     };
     let endpoints: Vec<pbt_vm::Endpoint> = spec
         .destinations()
@@ -254,6 +266,13 @@ fn vm<'a>(
             description: format!("image {pinned}"),
         },
     ))
+}
+
+/// The memory a VM is given: 256 MiB, or the service's limit and 128 MiB for the guest besides, so that the
+/// limit, not the VM, is what the service runs out of (ADR 0024).
+fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
+    let limit_mib = memory_limit.map_or(0, |b| b.div_ceil(1 << 20));
+    256.max(limit_mib + 128)
 }
 
 /// A saved VM's files, removed when the run that made them is over.
@@ -285,9 +304,12 @@ fn vm_files() -> Result<(PathBuf, PathBuf), String> {
             vmm.display()
         ));
     }
-    if !guest.join("Image").exists() || !guest.join("initrd.cpio.gz").exists() {
+    if ["Image", "initrd.cpio.gz", "upper.ext4"]
+        .iter()
+        .any(|f| !guest.join(f).exists())
+    {
         return Err(format!(
-            "the guest kernel and initrd are not in {}; build them with `devbox run build-guest`, or set PBT_GUEST",
+            "the guest kernel, initrd and disk are not in {}; build them with `devbox run build-guest`, or set PBT_GUEST",
             guest.display()
         ));
     }
@@ -319,6 +341,7 @@ mod tests {
             env: Vec::new(),
             ports: vec![("api".into(), 1)],
             ready_timeout: std::time::Duration::from_secs(1),
+            memory_limit: None,
         }
     }
 

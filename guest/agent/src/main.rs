@@ -26,8 +26,13 @@ const WORK_LOWER: &str = "/work-base";
 const WORK_UPPER: &str = "/run/upper";
 /// The SUT's root filesystem, once prepared from image layers (ADR 0010).
 const ROOT: &str = "/sut-root";
-/// Where the root's changes are kept.
+/// Where the root's changes are kept, without a disk for them.
 const ROOT_UPPER: &str = "/run/root-upper";
+/// Where the disk that keeps the root's changes is mounted, when there is one (ADR 0024).
+const ROOT_DISK: &str = "/run/root-disk";
+/// The cgroup v2 hierarchy, and the SUT's cgroup in it (ADR 0024).
+const CGROUPS: &str = "/sys/fs/cgroup";
+const SUT_CGROUP: &str = "/sys/fs/cgroup/sut";
 /// Where image layer `n` is mounted, read-only.
 const LAYERS: &str = "/layers";
 /// The framework's name server: the gateway of the VM network (`pbt-net`).
@@ -35,12 +40,16 @@ const NAME_SERVER: &str = "10.0.2.2";
 
 static FORWARD_TO: AtomicU16 = AtomicU16::new(0);
 static SUTS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
-/// The number of image layers in the prepared root, or `None` before `PrepareRoot`.
-static ROOT_LAYERS: Mutex<Option<usize>> = Mutex::new(None);
+/// The prepared root: the number of image layers and the directory that keeps its changes, or `None`
+/// before `PrepareRoot`.
+static ROOT_LAYERS: Mutex<Option<(usize, String)>> = Mutex::new(None);
 
 fn main() {
     if let Err(e) = setup() {
         println!("agent: setup failed: {e}");
+    }
+    if let Err(e) = cgroups() {
+        println!("agent: cgroups unavailable: {e}");
     }
     thread::spawn(|| serve(FORWARD_PORT, forward));
     println!("agent: ready on vsock port {CONTROL_PORT}");
@@ -63,6 +72,62 @@ fn setup() -> io::Result<()> {
         0,
         &format!("lowerdir={WORK_LOWER},upperdir={WORK_UPPER},workdir=/run/overlay-work"),
     )
+}
+
+/// Mounts the cgroup v2 hierarchy and lets the cgroups below the root limit memory (ADR 0024).
+fn cgroups() -> io::Result<()> {
+    mount("cgroup2", CGROUPS, "cgroup2", 0, "")?;
+    fs::write(format!("{CGROUPS}/cgroup.subtree_control"), "+memory")
+}
+
+/// The SUT's cgroup, created if need be, with `memory.max` set to `limit` (or no limit). When the kernel
+/// kills for the limit, it kills every process in the group.
+fn sut_cgroup(limit: Option<u64>) -> io::Result<()> {
+    fs::create_dir_all(SUT_CGROUP)?;
+    let max = limit.map_or("max".to_string(), |b| b.to_string());
+    fs::write(format!("{SUT_CGROUP}/memory.max"), max)?;
+    fs::write(format!("{SUT_CGROUP}/memory.oom.group"), "1")?;
+    // There is no swap, but a kernel that has some must not use it to stretch the limit.
+    let _ = fs::write(format!("{SUT_CGROUP}/memory.swap.max"), "0");
+    Ok(())
+}
+
+/// Shows the SUT's cgroup at `/sys/fs/cgroup` in the root, read-only, as a container sees its own, so that
+/// a runtime that sizes itself from its limit finds it there (ADR 0024).
+fn show_cgroup() -> io::Result<()> {
+    let target = format!("{ROOT}{CGROUPS}");
+    fs::create_dir_all(&target)?;
+    mount(SUT_CGROUP, &target, "", libc::MS_BIND, "")?;
+    mount(
+        "",
+        &target,
+        "",
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+        "",
+    )
+}
+
+/// How many times the kernel has killed the SUT's cgroup for its memory limit.
+fn oom_kills() -> u64 {
+    fs::read_to_string(format!("{SUT_CGROUP}/memory.events"))
+        .ok()
+        .and_then(|events| {
+            events.lines().find_map(|l| {
+                l.strip_prefix("oom_kill ")
+                    .and_then(|n| n.trim().parse().ok())
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// An amount of memory as a specification writes it.
+fn size(bytes: u64) -> String {
+    for (unit, n) in [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
+        if bytes.is_multiple_of(n) {
+            return format!("{}{unit}", bytes / n);
+        }
+    }
+    format!("{bytes}B")
 }
 
 fn mount(
@@ -167,12 +232,12 @@ fn handle(request: Request) -> io::Result<Reply> {
             }
             Reply::Done
         }
-        Request::PrepareRoot { disks } => {
-            prepare_root(&disks)?;
+        Request::PrepareRoot { disks, upper } => {
+            prepare_root(&disks, upper.as_deref())?;
             Reply::Done
         }
         Request::Run { argv, cwd, env } => {
-            let output = command(&argv, cwd, &env)?
+            let output = command(&argv, cwd, &env, false)?
                 .stderr(Stdio::inherit())
                 .output()?;
             Reply::Ran {
@@ -186,8 +251,13 @@ fn handle(request: Request) -> io::Result<Reply> {
             env,
             ports,
             ready_timeout_ms,
+            memory_limit,
         } => {
-            let mut child = command(&argv, cwd, &env)?
+            sut_cgroup(memory_limit)?;
+            if ROOT_LAYERS.lock().expect("root layers").is_some() {
+                show_cgroup()?;
+            }
+            let mut child = command(&argv, cwd, &env, true)?
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
@@ -202,6 +272,14 @@ fn handle(request: Request) -> io::Result<Reply> {
             let ready =
                 wait_until_ready(&mut child, &ports, Duration::from_millis(ready_timeout_ms));
             SUTS.lock().expect("SUT list").push(child);
+            if let (Err(_), Some(limit)) = (&ready, memory_limit)
+                && oom_kills() > 0
+            {
+                return Err(io::Error::other(format!(
+                    "it was killed while it started, for needing more than its `memory_limit` of {}",
+                    size(limit)
+                )));
+            }
             if let Err(why) = ready {
                 let output = String::from_utf8_lossy(&output.lock().expect("output")).into_owned();
                 return Err(io::Error::other(format!("{why}. Its output:\n{output}")));
@@ -209,15 +287,15 @@ fn handle(request: Request) -> io::Result<Reply> {
             Reply::Ready
         }
         Request::FileEffects => {
-            let (upper, lowers) = match *ROOT_LAYERS.lock().expect("root layers") {
-                Some(n) => (
-                    ROOT_UPPER,
-                    (0..n).map(|i| format!("{LAYERS}/{i}")).collect(),
+            let (upper, lowers) = match &*ROOT_LAYERS.lock().expect("root layers") {
+                Some((n, upper)) => (
+                    upper.clone(),
+                    (0..*n).map(|i| format!("{LAYERS}/{i}")).collect(),
                 ),
-                None => (WORK_UPPER, vec![WORK_LOWER.to_string()]),
+                None => (WORK_UPPER.to_string(), vec![WORK_LOWER.to_string()]),
             };
             let mut effects = Vec::new();
-            collect_effects(Path::new(upper), "", &lowers, &mut effects)?;
+            collect_effects(Path::new(&upper), "", &lowers, &mut effects)?;
             effects.sort();
             Reply::FileEffects { effects }
         }
@@ -244,6 +322,14 @@ fn handle(request: Request) -> io::Result<Reply> {
             FORWARD_TO.store(port, Ordering::SeqCst);
             Reply::Done
         }
+        Request::Sync => {
+            // SAFETY: sync takes no arguments and cannot fail.
+            unsafe { libc::sync() };
+            Reply::Done
+        }
+        Request::MemoryEvents => Reply::MemoryEvents {
+            oom_kills: oom_kills(),
+        },
     })
 }
 
@@ -294,9 +380,9 @@ fn wait_until_ready(child: &mut Child, ports: &[u16], timeout: Duration) -> Resu
     }
 }
 
-/// Mounts each disk as a read-only EROFS layer, stacks them with a tmpfs upper layer at `ROOT`, and gives
-/// the root its own `/proc`, `/sys` and `/dev`.
-fn prepare_root(disks: &[String]) -> io::Result<()> {
+/// Mounts each disk as a read-only EROFS layer, stacks them at `ROOT` with an upper layer on the ext4 disk
+/// `upper`, or on a tmpfs without one, and gives the root its own `/proc`, `/sys` and `/dev`.
+fn prepare_root(disks: &[String], upper: Option<&str>) -> io::Result<()> {
     let mut layers = ROOT_LAYERS.lock().expect("root layers");
     if layers.is_some() {
         return Err(io::Error::other("the root is already prepared"));
@@ -309,15 +395,22 @@ fn prepare_root(disks: &[String]) -> io::Result<()> {
         .rev()
         .map(|i| format!("{LAYERS}/{i}"))
         .collect();
-    fs::create_dir_all(ROOT_UPPER)?;
-    fs::create_dir_all("/run/root-work")?;
+    let (upper_dir, work_dir) = match upper {
+        Some(disk) => {
+            mount(disk, ROOT_DISK, "ext4", 0, "")?;
+            (format!("{ROOT_DISK}/upper"), format!("{ROOT_DISK}/work"))
+        }
+        None => (ROOT_UPPER.to_string(), "/run/root-work".to_string()),
+    };
+    fs::create_dir_all(&upper_dir)?;
+    fs::create_dir_all(&work_dir)?;
     mount(
         "overlay",
         ROOT,
         "overlay",
         0,
         &format!(
-            "lowerdir={},upperdir={ROOT_UPPER},workdir=/run/root-work",
+            "lowerdir={},upperdir={upper_dir},workdir={work_dir}",
             lower.join(":")
         ),
     )?;
@@ -331,7 +424,7 @@ fn prepare_root(disks: &[String]) -> io::Result<()> {
         "",
     )?;
     // `/tmp` stays part of the overlay, so that what the SUT writes there is an effect like any other
-    // (ADR 0021). The overlay's upper layer is in memory already.
+    // (ADR 0021), and is held as the SUT's other files are.
     fs::create_dir_all(format!("{ROOT}/tmp"))?;
     fs::set_permissions(format!("{ROOT}/tmp"), fs::Permissions::from_mode(0o1777))?;
     // The framework answers every name the SUT looks up, at the gateway (ADR 0021).
@@ -339,16 +432,43 @@ fn prepare_root(disks: &[String]) -> io::Result<()> {
     fs::create_dir_all(format!("{ROOT}/etc"))?;
     let _ = fs::remove_file(&resolv);
     fs::write(&resolv, format!("nameserver {NAME_SERVER}\n"))?;
-    *layers = Some(disks.len());
+    *layers = Some((disks.len(), upper_dir));
     Ok(())
 }
 
-fn command(argv: &[String], cwd: Option<String>, env: &[String]) -> io::Result<Command> {
+/// A program to run. With `in_sut_cgroup`, it joins the SUT's cgroup before it starts, so that nothing it
+/// does escapes the cgroup's limit.
+fn command(
+    argv: &[String],
+    cwd: Option<String>,
+    env: &[String],
+    in_sut_cgroup: bool,
+) -> io::Result<Command> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
+    if in_sut_cgroup {
+        let procs = CString::new(format!("{SUT_CGROUP}/cgroup.procs")).expect("no NUL");
+        // SAFETY: open, write and close are async-signal-safe, and the string outlives the closure.
+        // Writing "0" moves the writing process. This runs before a `chroot`, outside of which the
+        // cgroup file is.
+        unsafe {
+            cmd.pre_exec(move || {
+                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let written = libc::write(fd, b"0".as_ptr().cast(), 1);
+                libc::close(fd);
+                if written != 1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     if !env.is_empty() {
         cmd.env_clear();
         for entry in env {

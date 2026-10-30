@@ -291,9 +291,13 @@ impl<'a> Parser<'a> {
                 self.next();
                 EntryKind::ReadyTimeout(value(self)?)
             }
+            "memory_limit" => {
+                self.next();
+                EntryKind::MemoryLimit(value(self)?)
+            }
             _ => {
                 return Err(self.unexpected(
-                    "`image`, `layer`, `workdir`, `command`, `env`, `port`, `ready_timeout` or `}`",
+                    "`image`, `layer`, `workdir`, `command`, `env`, `port`, `ready_timeout`, `memory_limit` or `}`",
                 ));
             }
         };
@@ -547,27 +551,58 @@ impl<'a> Parser<'a> {
                 body,
             }
         };
+        let within = if self.peek().tok == Tok::Comma {
+            self.next();
+            if !self.is_word("within") {
+                return Err(self.unexpected("`within`"));
+            }
+            Some(self.within()?)
+        } else {
+            None
+        };
         let where_ = if self.eat_word("where") {
             Some(self.expr()?)
         } else {
             None
         };
-        Ok(Effect { kind, where_ })
+        Ok(Effect {
+            kind,
+            within,
+            where_,
+        })
     }
 
     /// `, contents <value>` after a file or a connection, if it is there.
     fn contents(&mut self) -> Result<Option<Expr>> {
-        if self.peek().tok != Tok::Comma {
+        if self.peek().tok != Tok::Comma || *self.peek_at(1) != Tok::Ident("contents".into()) {
             return Ok(None);
         }
         self.next();
-        self.expect_word("contents")?;
+        self.next();
         Ok(Some(self.expr()?))
+    }
+
+    /// `within <duration>`, the last field of an `expect` line (ADR 0024).
+    fn within(&mut self) -> Result<Expr> {
+        self.expect_word("within")?;
+        let e = self.expr()?;
+        if self.peek().tok == Tok::Comma {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "`within` is the last field of an `expect` line",
+            ));
+        }
+        Ok(e)
     }
 
     fn expect_fields(&mut self) -> Result<Expect> {
         let mut fields = Vec::new();
+        let mut within = None;
         loop {
+            if self.is_word("within") {
+                within = Some(self.within()?);
+                break;
+            }
             let name = self.ident("a response field")?;
             let value = self.expr()?;
             fields.push((name, value));
@@ -581,7 +616,11 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(Expect { fields, where_ })
+        Ok(Expect {
+            fields,
+            within,
+            where_,
+        })
     }
 
     /// An expression, with `for each` binding most loosely (ADR 0019).
@@ -631,6 +670,7 @@ impl<'a> Parser<'a> {
                 Tok::Ge => BinOp::Ge,
                 Tok::Plus => BinOp::Add,
                 Tok::Minus => BinOp::Sub,
+                Tok::Star => BinOp::Mul,
                 _ => return Ok(left),
             };
             let prec = op.precedence();
@@ -747,6 +787,10 @@ impl<'a> Parser<'a> {
             Tok::Duration(n, unit) => {
                 self.next();
                 ExprKind::Duration(*n, *unit)
+            }
+            Tok::Size(n, unit) => {
+                self.next();
+                ExprKind::Size(*n, *unit)
             }
             Tok::LBracket => {
                 self.next();
@@ -1034,6 +1078,56 @@ mod tests {
             SourceKind::Duration((1, DurationUnit::S), (24, DurationUnit::H))
         );
         assert!(parse("random d = duration between 2m and 60s").is_err());
+    }
+
+    #[test]
+    fn within_is_the_last_field() {
+        let src = r#"action a() {
+  request http GET "/a" on api
+  expect status 200, body "", within 10ms + 1ms * n where n > 0
+  expect http POST "/e" on "h.test:80" with body "x", within 50ms
+  expect file created at "/d/x", contents "x", within 100ms
+  expect connection on "h.test:443", within 1s
+}"#;
+        let file = parse(src).unwrap();
+        let ItemKind::Action { body, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        let StmtKind::Expect(e) = &body.stmts[1].kind else {
+            panic!()
+        };
+        assert_eq!(e.fields.len(), 2);
+        let Some(Expr {
+            kind: ExprKind::Binary(BinOp::Add, _, mul),
+            ..
+        }) = &e.within
+        else {
+            panic!("{:?}", e.within)
+        };
+        assert!(matches!(mul.kind, ExprKind::Binary(BinOp::Mul, _, _)));
+        assert!(e.where_.is_some());
+        for stmt in &body.stmts[2..] {
+            let StmtKind::Effect(e) = &stmt.kind else {
+                panic!()
+            };
+            assert!(e.within.is_some(), "{stmt:?}");
+        }
+        assert!(parse("action a() { expect within 1s, status 200 }").is_err());
+    }
+
+    #[test]
+    fn memory_limit_is_a_size() {
+        let file = parse("service s { memory_limit = 40MiB }").unwrap();
+        let ItemKind::Service { entries, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        assert_eq!(
+            entries[0].kind,
+            EntryKind::MemoryLimit(Expr {
+                kind: ExprKind::Size(40, SizeUnit::MiB),
+                span: 27..32
+            })
+        );
     }
 
     #[test]

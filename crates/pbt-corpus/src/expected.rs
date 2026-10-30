@@ -18,6 +18,9 @@ pub struct Variant {
     pub violation: Option<String>,
     #[serde(default)]
     pub minimal_case: Vec<Step>,
+    /// The step that fails, and what was expected and observed there, in the entry's own form.
+    #[serde(default)]
+    pub failure: Option<serde_json::Value>,
 }
 
 /// One abstract operation, in the service-specific form `expected.json` uses: the operation's name and its

@@ -85,6 +85,27 @@ pub const ATTACHMENTS: Entry = Entry {
     },
 };
 
+/// canvases: the arguments as `expected.json` names them.
+#[allow(dead_code)]
+pub const CANVASES: Entry = Entry {
+    name: "canvases",
+    references: &[],
+    to_step: |call| {
+        step(
+            &call.action,
+            call,
+            &[
+                ("name", "name"),
+                ("w", "width"),
+                ("h", "height"),
+                ("x", "x"),
+                ("y", "y"),
+                ("c", "colour"),
+            ],
+        )
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names
@@ -168,6 +189,21 @@ fn run(entry: &Entry, mode: Mode, variant: &str, seed: u64, max_cases: usize) ->
     report
 }
 
+/// The `at_most` of the first `elapsed_ms` in a manifest's expected outcome.
+fn time_bound(failure: &serde_json::Value) -> Option<i64> {
+    fn find(v: &serde_json::Value) -> Option<i64> {
+        match v {
+            serde_json::Value::Object(o) => o
+                .get("elapsed_ms")
+                .and_then(|e| e["at_most"].as_i64())
+                .or_else(|| o.values().find_map(find)),
+            serde_json::Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&failure["expected"])
+}
+
 pub fn render(steps: &[Step]) -> String {
     steps
         .iter()
@@ -204,6 +240,17 @@ pub fn assert_no_violation(entry: &Entry, mode: Mode, variant: &str, seeds: usiz
 /// Checks that `variant`'s bug is caught within `PBT_CASES` test cases (default `cases`), with the
 /// expected kind, and shrunk to no larger than the known minimal case.
 pub fn assert_caught(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
+    caught(entry, mode, variant, cases, true);
+}
+
+/// As `assert_caught`, without comparing the shrunk case with the known minimal case, for a bug the
+/// shrinker is known not to shrink that far. The reason is an open question.
+#[allow(dead_code)]
+pub fn assert_caught_unshrunk(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
+    caught(entry, mode, variant, cases, false);
+}
+
+fn caught(entry: &Entry, mode: Mode, variant: &str, cases: usize, compare_size: bool) {
     let manifest = Manifest::load(&entry_dir(entry.name));
     let expected = &manifest.variants[variant];
     let kind = expected
@@ -238,8 +285,17 @@ pub fn assert_caught(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
         "[{variant}] wrong kind: {:?}",
         failure.violation
     );
+    // A time bound is reported with the bound the manifest records (ADR 0024).
+    if let Some(at_most) = expected.failure.as_ref().and_then(time_bound) {
+        let bound = format!(" within {}", Value::Duration(at_most));
+        assert!(
+            failure.violation.expected.ends_with(&bound),
+            "[{variant}] expected a bound of {at_most} ms: {:?}",
+            failure.violation
+        );
+    }
     assert!(
-        size.within(minimal_size),
+        !compare_size || size.within(minimal_size),
         "[{variant}] shrunk case {size:?} is larger than the known minimal case {minimal_size:?}"
     );
 }

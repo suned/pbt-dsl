@@ -93,6 +93,25 @@ starting points, not recommendations.
   - **How many rounds**, and how many are discarded first.
   - **What the report shows:** the cycle, the rounds run, and either the round at which the service was
     killed or the growth per round. Shrinking would look for the shortest cycle that still leaks.
+- **Shrinking a threshold over a sum.** A failure that needs several values to add up past a threshold,
+  such as the memory of several canvases against a limit
+  ([ADR 0024](adr/0024-resources-in-the-dsl.md)), can stop shrinking at a local minimum. Shrinking lowers
+  each value while the case still fails, so it ends with every value just above what the others leave,
+  and then no single deletion or lowering still fails: removing one contribution would need another raised,
+  which no edit does. `canvases`' `delete-keeps-pixels` ends at five steps, with an extra canvas of 700 by
+  875 pixels, instead of its three: the same three steps with the shrunk sizes pass (replayed in a VM),
+  and the fake in `interpret_canvases.rs` stops at the same case. Hypothesis has a pass for this: lower one
+  value while raising another by as much. Open: whether to add one, how it pairs values that belong to
+  different steps, and what it costs in a VM. Its acceptance test checks the violation but not the size
+  until then. A time bound over a sum of sizes would stall the same way.
+- **Deleting a step that a later value refers to.** An `earlier` value is drawn as an index into the values
+  drawn so far, so deleting the step that drew one shifts what later choices mean: deleting
+  `delete-keeps-pixels`' harmless first step, a `fill` of a canvas that does not exist, turns the steps
+  after it into different ones that pass, so it stays in the shrunk case. The realigning passes of
+  [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md)'s shrinker cover only a
+  few small spans after a deletion. Open: whether shrinking should rewrite later `earlier` choices to keep
+  pointing at the same values when it deletes a step, as `one of` keeps its order
+  ([ADR 0023](adr/0023-draw-one-of-in-the-order-values-entered-the-state.md)).
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that
   [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) requires, and how to replay a
