@@ -33,6 +33,7 @@ pub enum Tok {
     Ge,
     Plus,
     Minus,
+    Star,
     Arrow,
     Eof,
 }
@@ -198,6 +199,7 @@ impl Lexer<'_> {
                         }
                         '>' => Tok::Gt,
                         '+' => Tok::Plus,
+                        '*' => Tok::Star,
                         '-' if self.peek() == Some('>') => {
                             self.bump();
                             Tok::Arrow

@@ -26,7 +26,7 @@ An order is a JSON object with these fields, and no others:
 
 | Field | Value |
 |---|---|
-| `customer` | required. An object with exactly the fields `name`, text of 1 to 50 characters, and `email`, text of at most 100 characters with exactly one `@`, at least one character before it and after it, and no space, tab, carriage return or line feed. |
+| `customer` | required. An object with exactly the fields `name`, text of 1 to 50 characters, and `email`, text with exactly one `@`, 1 to 64 characters before it and 1 to 35 after it, and no space, tab, carriage return or line feed. |
 | `items` | required. An array of 1 to 10 items. Each item is an object with exactly the fields `sku`, text matching `[A-Z]{3}-[0-9]{3}`, `quantity`, an integer from 1 to 99, and `unit_price`, an integer from 0 to 100000. No two items have the same `sku`. |
 | `shipping` | required. One of `"pickup"`, `"standard"` and `"express"`. |
 | `address` | required when `shipping` is `"standard"` or `"express"`, and not allowed when it is `"pickup"`. An object with exactly the fields `line`, text of 1 to 100 characters, and `country`, one of `"DK"`, `"DE"`, `"NO"` and `"SE"`. |
@@ -74,6 +74,6 @@ devbox run -- python3 corpus/orders/server.py --port 0 --variant correct   # fro
 The server prints `listening on <port>` as its first line. `--variant` selects a planted bug. The variants
 and their expected failures are listed in [`expected.json`](expected.json).
 
-In `expected.json`, a `create` step's `order` is the request body, as JSON. Another step names an order
+In `expected.json`, a `create` step's `body` is the request body, as JSON. Another step names an order
 by the `create` step that created it: `"order": 1` is the order the first `create` returned, whatever its
 id. A `create` step's expected id is `"new"`: an id not returned before.

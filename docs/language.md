@@ -5,18 +5,20 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 [0012](adr/0012-syntax-of-the-dsl-version-1.md) (version 1), [0013](adr/0013-run-configuration.md) (the
 `service` block), [0015](adr/0015-syntax-of-the-dsl-version-2.md) (version 2),
 [0019](adr/0019-check-invariants-after-every-action.md) (invariants),
-[0020](adr/0020-time-in-the-dsl.md) (time) and [0021](adr/0021-effects-in-the-dsl.md) (effects). The
-examples come from the corpus: [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt),
-[`accounts.pbt`](../corpus/accounts/accounts.pbt), [`sessions.pbt`](../corpus/sessions/sessions.pbt) and
-[`attachments.pbt`](../corpus/attachments/attachments.pbt).
+[0020](adr/0020-time-in-the-dsl.md) (time), [0021](adr/0021-effects-in-the-dsl.md) (effects) and
+[0028](adr/0028-generate-structured-and-invalid-input.md) (structured and invalid input). The examples come
+from the corpus: [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt),
+[`accounts.pbt`](../corpus/accounts/accounts.pbt), [`sessions.pbt`](../corpus/sessions/sessions.pbt),
+[`attachments.pbt`](../corpus/attachments/attachments.pbt) and [`orders.pbt`](../corpus/orders/orders.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
 
 ## Structure
 
-A file has one `service` block, and any number of `state`, `random`, `action` and `invariant` declarations,
-in any order. Comments start with `//` and stand on a line of their own.
+A file has one `service` block, and any number of `state`, `random`, `action` and `invariant` declarations
+and `expect` lines (see [Every response](#every-response)), in any order. Comments start with `//` and stand
+on a line of their own.
 
 ```text
 service accounts { … }
@@ -77,8 +79,18 @@ The first alternative is the simplest, and shrinking moves towards it.
 
 | Alternative | Draws |
 |---|---|
-| `text` | any text, shrinking towards the empty string |
+| `text` | any text of up to 32 characters, shrinking towards the empty string |
+| `text with length between <a> and <b>` | text of `a` to `b` characters (code points), often at or next to either end |
 | `text matching /<regex>/` | text that matches the regular expression, shrinking towards the shortest match |
+| `"pickup"`, `12`, `true`, `null` | that value; `"pickup" or "standard" or "express"` is a fixed set of values |
+| `<random>` | a value of another `random` definition |
+| `{"<field>": <alternatives>, …}` | an object with those fields, each drawn from its alternatives |
+| `absent` | as a field's value only: the field is left out, as in `"note": absent or text` |
+| `{...<random>, …}` | an object with the fields of a definition that draws one object, and the fields after it, which replace those of the same name |
+| `list of <alternative> with length between <a> and <b>` | a list of `a` to `b` elements, often at or next to either end |
+| `list of <alternative> unique with length …` | a list in which no two elements are equal |
+| `list of <alternative> unique by "<field>" with length …` | a list in which no two elements have the same value in that field |
+| `invalid <random>` | a value one change away from a value of the definition, and not one of its values (see [Invalid input](#invalid-input)) |
 | `integer between <a> and <b>` | an integer from `a` to `b`, both included, often a boundary value (the ends, the values next to them, and the value closest to 0); shrinking towards the value closest to 0 |
 | `duration between <a> and <b>` | a duration from `a` to `b`, such as `duration between 1s and 24h`, in whole steps of the smallest unit in `a` and `b` (here seconds); boundary values and shrinking as for integers |
 | `earlier <random>` | a value drawn from that definition earlier in the same test case |
@@ -89,6 +101,27 @@ random keys = earlier keys or text matching /[A-Za-z0-9_-]{1,64}/
 random amounts = earlier amounts or integer between 1 and 2000
 random ids = one of issued or integer between 1 and 1000
 ```
+
+An object's or a list's alternatives are written in place, so `or` inside an object belongs to one field,
+up to the next `,`:
+
+```text
+random items = {
+  "sku": skus,
+  "quantity": integer between 1 and 99,
+  "unit_price": integer between 0 and 100000,
+}
+
+// An address is required for delivery, and not allowed for pickup.
+random orders = {...basics, "shipping": "pickup"}
+  or {...basics, "shipping": "standard" or "express", "address": addresses}
+```
+
+A regular expression covers the whole text. It has literals, escapes (`\d`, `\w`, `\s`, `\n`, `\r`, `\t`
+and escaped punctuation), classes with ranges and negated classes (`[^@ ]`), `.`, `*`, `+`, `?`, `{m}`,
+`{m,}`, `{m,n}`, groups and `|`. `.` and a negated class draw from the characters `text` draws.
+
+A definition may not refer to itself, through any of the forms above; `earlier` may.
 
 `earlier` and `one of` have nothing to draw at first. While they cannot, the other alternatives are used.
 An action with an argument that cannot be drawn yet is not chosen, so `random existing = one of balances`
@@ -112,7 +145,8 @@ action withdraw(id from ids, amount from amounts) {
 }
 ```
 
-- **Arguments** are `<name> from <random>`.
+- **Arguments** are `<name> from <random>`, or `<name> from <alternative> or …` with the alternatives
+  written in place, as in `order from orders or invalid orders`.
 - **`request`**: `request http <METHOD> "<path>" on <port> [with body <value>]`. `{…}` in the path inserts a
   value, URL-encoded. A body is text, or JSON (below), which is sent as `application/json`. Requests are
   built from the arguments only.
@@ -142,8 +176,9 @@ Besides the response, `expect` lines can state what a request does to files and 
 ## Expectations
 
 `expect <field> <value>, …` checks the response's fields; a field that is left out is not checked. For
-`http` the fields are `status` (an integer) and `body` (text, or a JSON pattern). `headers` cannot be
-checked yet.
+`http` the fields are `status` (an integer) and `body` (text, a JSON pattern, or an object or a list from
+the model, which the body must equal as JSON). `headers` cannot be checked yet. `any <name>` as a field's
+whole value, as in `expect status any code`, matches any value and gives it the name.
 
 ```text
 expect status 200, body store[key]
@@ -191,6 +226,7 @@ means the state **before** the action; only what the line describes is the state
 |---|---|
 | `afterwards x becomes e` | `x` has the value `e` had before the action |
 | `afterwards x[k] becomes e` | the entry `k` of the map `x` has that value |
+| `afterwards x[k]["f"] becomes e` | the field `f` of the object that is the entry `k` of `x` has that value; the rest of the entry is unchanged |
 | `afterwards k not in x` | `k` is not a key of the map `x`, or not an element of the set `x` |
 | `afterwards k in s` | `k` is an element of the set `s` |
 
@@ -243,6 +279,49 @@ Model invariants check the specification itself: `balances_add_up` catches a `tr
 change `source`, at the transfer. When the model holds only values the specification computed, as here, a
 failure means the specification is wrong. When it holds values the service returned, it can also mean the
 service is.
+
+## Invalid input
+
+`invalid <random>` draws a valid value of the definition and changes one thing in it, at one place in its
+structure, so that the result is not a value of the definition:
+
+| At | Changed to |
+|---|---|
+| any value | `null`, or a value of another JSON type: a boolean, an integer, a number with a fraction, text, a list, an object |
+| an integer between `a` and `b` | `a - 1`, `b + 1` |
+| text with a length | one character shorter or longer than allowed |
+| text matching a pattern | text that does not match |
+| literal alternatives | text that is none of them, such as one with its case changed |
+| an object | without one of its fields that cannot be `absent`; with a field it does not have; an optional field present with a value of another type |
+| a list | one element shorter or longer than allowed; with an element repeated where `unique` forbids it |
+
+`<value> in <random>` holds when the value is one the definition can draw, and `not in` when it is not.
+Together they state what the service does with any invalid input in one rule:
+
+```text
+action create(order from orders or invalid orders) {
+  request http POST "/orders" on api with body order
+  when order not in orders -> expect status 400, body {"error": "invalid_request"}
+  otherwise                -> { … }
+}
+```
+
+- A definition used with `in` or `invalid` must describe **exactly** the values the service accepts, not a
+  sample of them. If it is narrower, a value the service rightly accepts counts as invalid. The email in
+  `orders.pbt` is written `[^@ \t\r\n]{1,64}@[^@ \t\r\n]{1,35}` for this reason.
+- Neither may use a definition that uses `earlier`, `one of` or `invalid`, whose values depend on the test
+  case.
+- An argument drawn from `orders or invalid orders` has the type of `orders`. Reading a field that an
+  invalid value lacks is a mistake in the specification, so the rule for invalid input comes first.
+- Invalid input below the level of JSON values (bodies that are not JSON, a field written twice, lone
+  surrogates) is not drawn.
+
+## Every response
+
+An `expect` line outside any action states what every response must also meet, as in
+`expect status any code where code < 500`. It applies to every action that sends a request, is checked
+before the action's own `expect` line, and fails as a `response` violation. It may bind values with `any`
+and test them with `where`, and cannot use arguments or the model's state.
 
 ## Time
 
@@ -346,14 +425,17 @@ action put(key from keys, value from values) {
 
 | Kind | Forms |
 |---|---|
-| Values | text `"…"` with `{…}` interpolation; integers such as `-5`; durations such as `10s`; `true`, `false`; `empty map`, `empty set` |
+| Values | text `"…"` with `{…}` interpolation; integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}` |
 | Names | arguments, bound values, states, and `now` |
-| Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; leaving the 64-bit range is a mistake in the specification |
+| Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; `a * b` on integers; a time plus or minus a duration is a time, and a time minus a time is a duration; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Conversion | `d as seconds`, `t as unix seconds` (see [Time](#time)) |
-| Collections | `x[k]` (a map's entry), `k in x`, `k not in x`, `count(x)` |
+| Collections | `x[k]` (a map's entry), `o["f"]` (an object's field), `xs[i]` (a list's element, from 0), `k in x`, `k not in x`, `count(x)` |
+| Objects | `{...o, "f": e}`: the fields of `o`, with those written after it replacing fields of the same name |
+| Membership | `v in <random>`, `v not in <random>`: whether the definition can draw the value (see [Invalid input](#invalid-input)) |
+| List of values | `[<expr> for each k in x]`: the expression's value for each key, element or list element |
 | Logic | `and`, `or`, `not` |
-| Every element | `<condition> for each k in x`: the condition holds for every key of the map `x`, or element of the set `x` |
+| Every element | `<condition> for each k in x`: the condition holds for every key of the map `x`, element of the set `x`, or element of the list `x` |
 | Sum | `sum of <integer> for each k in x`: the integers added up, one for each key or element |
 
 `for each` binds most loosely: `a and b for each k in x` states both conditions for every `k`; use
@@ -361,7 +443,11 @@ parentheses for a narrower scope. After `in` comes a name, possibly indexed, so 
 `sum of m[k] for each k in m = n` the sum is compared with `n`. The name `k` can be used only in that
 expression, and must not already be defined.
 
-There are no type annotations: text, integers, durations, times, conditions, maps and sets are inferred,
+Over a state, `for each` goes through its keys or elements in the order they entered it, and over a list in
+its order.
+
+There are no type annotations: text, integers, durations, times, conditions, maps, sets, lists and objects
+are inferred,
 and mixing them is an error before anything runs. Values are never converted, except that interpolation
 writes an integer in decimal, and `as` writes a time or a duration as an integer. Looking up a map entry that does not exist is a mistake in the specification.
 
@@ -370,4 +456,7 @@ writes an integer in decimal, and `as` writes a time or a duration as an integer
 `pbt fmt` writes two-space indentation, one rule per line with the `->` of a run of rules aligned, a blank
 line between declarations (consecutive `state` and `random` lines stay together unless separated by a blank
 line), and the `service` entries in a fixed order. A line longer than 100 characters breaks: first `where`
-moves to a line of its own, then a body's or contents' JSON object puts one field on each line.
+moves to a line of its own, and each condition it joins with `and` to one more line if it is still too long;
+then a body's or contents' JSON object puts one field on each line, and a `[… for each …]` list puts its
+body on a line of its own. A `random` definition that is too long puts each alternative after the first on
+a line of its own, starting with `or`, and an object one field on each line.

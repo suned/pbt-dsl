@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use serde_json::Value as Json;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
     Bool(bool),
@@ -14,6 +16,14 @@ pub enum Value {
     Duration(i64),
     /// An instant, in milliseconds since the Unix epoch (ADR 0020).
     Time(i64),
+    /// A JSON array (ADR 0028).
+    List(Vec<Value>),
+    /// A JSON object. The order of its fields does not matter.
+    Object(BTreeMap<String, Value>),
+    Null,
+    /// The number `n + 0.5`: a number with a fraction, which only `invalid` draws, to send where an integer
+    /// belongs (ADR 0028).
+    Fraction(i64),
 }
 
 impl Value {
@@ -22,6 +32,44 @@ impl Value {
         match self {
             Value::Text(s) => s.clone(),
             other => other.to_string(),
+        }
+    }
+
+    /// The value as JSON. Maps, sets, durations and times have no form of their own on the wire; the
+    /// checker keeps them out of JSON.
+    pub fn to_json(&self) -> Json {
+        match self {
+            Value::Bool(b) => Json::Bool(*b),
+            Value::Num(n) => Json::from(*n),
+            Value::Text(s) => Json::String(s.clone()),
+            Value::Null => Json::Null,
+            Value::Fraction(n) => {
+                serde_json::Number::from_f64(*n as f64 + 0.5).map_or(Json::Null, Json::Number)
+            }
+            Value::List(items) => Json::Array(items.iter().map(Value::to_json).collect()),
+            Value::Object(fields) => Json::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_json()))
+                    .collect(),
+            ),
+            other => unreachable!("checked: {other} has no JSON form"),
+        }
+    }
+
+    /// The name of the value's JSON type, for messages.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Value::Bool(_) => "boolean",
+            Value::Num(_) => "integer",
+            Value::Fraction(_) => "number",
+            Value::Text(_) => "text",
+            Value::Null => "null",
+            Value::List(_) => "list",
+            Value::Object(_) | Value::Map(_) => "object",
+            Value::Set(_) => "set",
+            Value::Duration(_) => "duration",
+            Value::Time(_) => "time",
         }
     }
 }
@@ -55,6 +103,9 @@ impl fmt::Display for Value {
             }
             Value::Duration(ms) => write!(f, "{}", duration(*ms)),
             Value::Time(ms) => write!(f, "{}", time(*ms)),
+            Value::List(_) | Value::Object(_) | Value::Null | Value::Fraction(_) => {
+                write!(f, "{}", self.to_json())
+            }
         }
     }
 }

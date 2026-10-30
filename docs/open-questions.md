@@ -94,7 +94,8 @@ starting points, not recommendations.
   a JSON body is bound with `any` and tested in `where`, as every condition is (ADR 0015); the same for a
   name bound in a file path; and `text matching /<regex>/` in place of a whole body or a file's contents, as
   in a `random` definition. A match covers the whole text, captures do not bind, and drawing and matching
-  share one dialect, which matching needs extended with negated classes. It is what makes part of a text
+  share one dialect, which has negated classes since `in` tests text against it
+  ([ADR 0028](adr/0028-generate-structured-and-invalid-input.md)). It is what makes part of a text
   (a line in a log) and values with a known shape (tokens, ids) checkable. A corpus bug that only it
   catches is needed, such as a log line written without its newline.
 - **Addressing services.** How a request names where it goes, and whether a file can declare several

@@ -19,9 +19,10 @@ every test case in a VM (`devbox run test-vm`); with plain processes, only its m
 answers every request correctly and shows only in the files the service writes or the requests it sends.
 Like `sessions`, its bugs are caught only in a VM; with plain processes, only its manifest is checked.
 
-`orders` is not yet specified. Each of its bugs is reached only by a request body with a particular
-structure, such as an array at its length limit, a boolean where an integer belongs, or `null` for an
-optional field, so it is the target for the generation language (an open question).
+`orders` draws structured and invalid request bodies
+([ADR 0028](../docs/adr/0028-generate-structured-and-invalid-input.md)). Each of its bugs is reached only by
+a body with a particular structure, such as an array at its length limit, a boolean where an integer
+belongs, or `null` for an optional field.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

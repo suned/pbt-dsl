@@ -165,10 +165,7 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("random") {
             let name = self.ident("a name")?;
             self.expect_tok(Tok::Eq, "`=`")?;
-            let mut sources = vec![self.source()?];
-            while self.eat_word("or") {
-                sources.push(self.source()?);
-            }
+            let sources = self.alternatives()?;
             Ok(ItemKind::Random { name, sources })
         } else if self.eat_word("action") {
             let name = self.ident("an action name")?;
@@ -178,7 +175,7 @@ impl<'a> Parser<'a> {
                 loop {
                     let name = self.ident("an argument name")?;
                     self.expect_word("from")?;
-                    let from = self.ident("the name of a `random` definition")?;
+                    let from = self.alternatives()?;
                     params.push(Param { name, from });
                     if self.peek().tok != Tok::Comma {
                         break;
@@ -189,6 +186,14 @@ impl<'a> Parser<'a> {
             self.expect_tok(Tok::RParen, "`,` or `)`")?;
             let body = self.block()?;
             Ok(ItemKind::Action { name, params, body })
+        } else if self.eat_word("expect") {
+            if self.effect_follows() {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    "an effect is expected of a request, inside an action; outside the actions, an `expect` line is about every response",
+                ));
+            }
+            Ok(ItemKind::Expect(self.expect_fields()?))
         } else if self.eat_word("invariant") {
             let name = self.ident("an invariant name")?;
             self.expect_tok(Tok::LBrace, "`{`")?;
@@ -212,7 +217,7 @@ impl<'a> Parser<'a> {
                 });
             }
         } else {
-            Err(self.unexpected("`service`, `state`, `random`, `action` or `invariant`"))
+            Err(self.unexpected("`service`, `state`, `random`, `action`, `invariant` or `expect`"))
         }
     }
 
@@ -300,6 +305,15 @@ impl<'a> Parser<'a> {
         Ok(kind)
     }
 
+    /// Generators separated by `or`.
+    fn alternatives(&mut self) -> Result<Vec<Source>> {
+        let mut sources = vec![self.source()?];
+        while self.eat_word("or") {
+            sources.push(self.source()?);
+        }
+        Ok(sources)
+    }
+
     fn source(&mut self) -> Result<Source> {
         let start = self.peek().span.start;
         let kind = if self.eat_word("earlier") {
@@ -314,6 +328,9 @@ impl<'a> Parser<'a> {
                     }
                     _ => return Err(self.unexpected("a regular expression `/…/`")),
                 }
+            } else if self.is_word("with") {
+                let (lo, hi) = self.length(start)?;
+                SourceKind::TextLength(lo, hi)
             } else {
                 SourceKind::Text
             }
@@ -348,16 +365,148 @@ impl<'a> Parser<'a> {
                 ));
             }
             SourceKind::Duration(lo, hi)
-        } else if self.eat_word("one") {
-            self.expect_word("of")?;
+        } else if self.is_word("one") && *self.peek_at(1) == Tok::Ident("of".into()) {
+            self.next();
+            self.next();
             SourceKind::OneOf(self.ident("the name of a state")?)
+        } else if self.is_word("list") && *self.peek_at(1) == Tok::Ident("of".into()) {
+            self.next();
+            self.next();
+            let element = Box::new(self.source()?);
+            let unique = if self.eat_word("unique") {
+                if self.eat_word("by") {
+                    Some(Unique::By(self.field_name()?.0))
+                } else {
+                    Some(Unique::Whole)
+                }
+            } else {
+                None
+            };
+            if !self.is_word("with") {
+                return Err(self.unexpected(
+                    "`with length between …`, as in `list of items with length between 1 and 10`",
+                ));
+            }
+            let (lo, hi) = self.length(start)?;
+            SourceKind::List {
+                element,
+                unique,
+                lo,
+                hi,
+            }
+        } else if self.eat_word("absent") {
+            SourceKind::Absent
+        } else if self.eat_word("invalid") {
+            SourceKind::Invalid(self.ident("the name of a `random` definition")?)
+        } else if self.peek().tok == Tok::LBrace {
+            self.object_source()?
+        } else if let Some(literal) = self.literal_source()? {
+            SourceKind::Literal(literal)
+        } else if matches!(&self.peek().tok, Tok::Ident(w) if !KEYWORDS.contains(&w.as_str())) {
+            SourceKind::Ref(self.ident("a `random` definition")?)
         } else {
-            return Err(self.unexpected("`earlier`, `text`, `integer`, `duration` or `one of`"));
+            return Err(self.unexpected(
+                "a generator, such as `text`, `integer between 1 and 10`, `one of <state>`, a literal or the name of a `random` definition",
+            ));
         };
         Ok(Source {
             kind,
             span: start..self.prev_end(),
         })
+    }
+
+    /// `with length between <lo> and <hi>`, for text and lists.
+    fn length(&mut self, start: usize) -> Result<(i64, i64)> {
+        self.expect_word("with")?;
+        self.expect_word("length")?;
+        self.expect_word("between")?;
+        let lo = self.signed_integer()?;
+        self.expect_word("and")?;
+        let hi = self.signed_integer()?;
+        if lo < 0 {
+            return Err(Diagnostic::new(
+                start..self.prev_end(),
+                "a length cannot be negative",
+            ));
+        }
+        if lo > hi {
+            return Err(Diagnostic::new(
+                start..self.prev_end(),
+                format!("the range is empty: {lo} is greater than {hi}"),
+            ));
+        }
+        Ok((lo, hi))
+    }
+
+    /// A literal that draws itself, if one is next.
+    fn literal_source(&mut self) -> Result<Option<Expr>> {
+        let t = self.peek().clone();
+        let literal = match &t.tok {
+            Tok::Str(parts) if parts.iter().all(|p| matches!(p, StrTok::Lit(_))) => true,
+            Tok::Str(_) => {
+                return Err(Diagnostic::new(
+                    t.span,
+                    "a generator's text is a literal, without `{…}`",
+                ));
+            }
+            Tok::Num(_) | Tok::Minus => true,
+            Tok::Ident(w) => matches!(w.as_str(), "true" | "false" | "null"),
+            _ => false,
+        };
+        if !literal {
+            return Ok(None);
+        }
+        Ok(Some(self.unary()?))
+    }
+
+    /// A field name in quotes, and where it is.
+    fn field_name(&mut self) -> Result<(String, Span)> {
+        let key_tok = self.peek().clone();
+        let key = match &key_tok.tok {
+            Tok::Str(parts) => match parts.as_slice() {
+                [] => String::new(),
+                [StrTok::Lit(s)] => s.clone(),
+                _ => {
+                    return Err(Diagnostic::new(
+                        key_tok.span.clone(),
+                        "a field name cannot use `{…}`",
+                    ));
+                }
+            },
+            _ => return Err(self.unexpected("a field name in quotes, such as \"id\"")),
+        };
+        self.next();
+        Ok((key, key_tok.span))
+    }
+
+    /// `{...<random>, "<field>": <generator> or …, …}`
+    fn object_source(&mut self) -> Result<SourceKind> {
+        self.expect_tok(Tok::LBrace, "`{`")?;
+        let mut spread = None;
+        let mut fields = Vec::new();
+        if self.peek().tok == Tok::Ellipsis {
+            self.next();
+            spread = Some(self.ident("the name of a `random` definition after `...`")?);
+            if self.peek().tok == Tok::Comma {
+                self.next();
+            }
+        }
+        while self.peek().tok != Tok::RBrace {
+            let (key, key_span) = self.field_name()?;
+            self.expect_tok(Tok::Colon, "`:`")?;
+            let alts = self.alternatives()?;
+            fields.push(GenField {
+                key,
+                key_span,
+                alts,
+            });
+            if self.peek().tok != Tok::Comma {
+                break;
+            }
+            self.next();
+        }
+        self.expect_tok(Tok::RBrace, "`,` or `}`")?;
+        Ok(SourceKind::Object { spread, fields })
     }
 
     /// An integer literal, possibly negative.
@@ -631,6 +780,7 @@ impl<'a> Parser<'a> {
                 Tok::Ge => BinOp::Ge,
                 Tok::Plus => BinOp::Add,
                 Tok::Minus => BinOp::Sub,
+                Tok::Star => BinOp::Mul,
                 _ => return Ok(left),
             };
             let prec = op.precedence();
@@ -759,7 +909,19 @@ impl<'a> Parser<'a> {
                     self.next();
                 }
                 self.expect_tok(Tok::RBracket, "`,` or `]`")?;
-                ExprKind::List(items)
+                // One element with `for each` is the list of its values (ADR 0028).
+                if items.len() == 1 && matches!(items[0].kind, ExprKind::ForEach(_)) {
+                    let Some(Expr {
+                        kind: ExprKind::ForEach(b),
+                        ..
+                    }) = items.pop()
+                    else {
+                        unreachable!("checked above")
+                    };
+                    ExprKind::Each(b)
+                } else {
+                    ExprKind::List(items)
+                }
             }
             Tok::Ident(w) if w == "empty" => {
                 self.next();
@@ -791,6 +953,17 @@ impl<'a> Parser<'a> {
                 self.next();
                 let mut fields = Vec::new();
                 let mut rest = false;
+                let mut spread = None;
+                // `...<value>` first copies an object's fields; a bare `...` last allows others (ADR 0028).
+                if self.peek().tok == Tok::Ellipsis
+                    && !matches!(self.peek_at(1), Tok::RBrace | Tok::Comma)
+                {
+                    self.next();
+                    spread = Some(Box::new(self.postfix()?));
+                    if self.peek().tok == Tok::Comma {
+                        self.next();
+                    }
+                }
                 while self.peek().tok != Tok::RBrace {
                     if self.peek().tok == Tok::Ellipsis {
                         self.next();
@@ -803,26 +976,12 @@ impl<'a> Parser<'a> {
                         }
                         break;
                     }
-                    let key_tok = self.peek().clone();
-                    let key = match &key_tok.tok {
-                        Tok::Str(parts) => match parts.as_slice() {
-                            [] => String::new(),
-                            [StrTok::Lit(s)] => s.clone(),
-                            _ => {
-                                return Err(Diagnostic::new(
-                                    key_tok.span.clone(),
-                                    "a field name cannot use `{…}`",
-                                ));
-                            }
-                        },
-                        _ => return Err(self.unexpected("a field name in quotes, such as \"id\"")),
-                    };
-                    self.next();
+                    let (key, key_span) = self.field_name()?;
                     self.expect_tok(Tok::Colon, "`:`")?;
                     let value = self.expr()?;
                     fields.push(Field {
                         key,
-                        key_span: key_tok.span,
+                        key_span,
                         value,
                     });
                     if self.peek().tok != Tok::Comma {
@@ -831,7 +990,11 @@ impl<'a> Parser<'a> {
                     self.next();
                 }
                 self.expect_tok(Tok::RBrace, "`,` or `}`")?;
-                ExprKind::Object { fields, rest }
+                ExprKind::Object {
+                    spread,
+                    fields,
+                    rest,
+                }
             }
             Tok::Ident(w) if w == "sum" => {
                 self.next();
@@ -976,7 +1139,7 @@ mod tests {
             panic!()
         };
         assert!(e.where_.is_some());
-        let ExprKind::Object { fields, rest } = &e.fields[1].1.kind else {
+        let ExprKind::Object { fields, rest, .. } = &e.fields[1].1.kind else {
             panic!()
         };
         assert!(*rest);

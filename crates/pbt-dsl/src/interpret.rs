@@ -11,7 +11,7 @@ use serde_json::Value as Json;
 
 use crate::check::{
     self, ActionDef, Destination, EffectDef, EffectDefKind, InvariantDef, PathPattern, Program,
-    Scalar, ServiceConfig, Update,
+    RandomDef, Scalar, ServiceConfig, Update,
 };
 use crate::diag::{self, Diagnostic};
 use crate::parser;
@@ -99,6 +99,8 @@ impl Spec {
             args: &[],
             bindings: &[],
             state: &BTreeMap::new(),
+            defs: &self.program.randoms,
+            members: None,
         };
         let mut state = BTreeMap::from([(NOW.to_string(), Value::Time(START))]);
         for (name, init) in &self.program.states {
@@ -109,6 +111,8 @@ impl Spec {
             args: &[],
             bindings: &[],
             state: &state,
+            defs: &self.program.randoms,
+            members: None,
         };
         for inv in &self.program.invariants {
             for cond in &inv.conditions {
@@ -181,9 +185,27 @@ struct Env<'a> {
     args: &'a [(String, Value)],
     bindings: &'a [(String, Value)],
     state: &'a BTreeMap<String, Value>,
+    /// The `random` definitions, for membership (ADR 0028).
+    defs: &'a [RandomDef],
+    /// The order in which the keys and elements of each state entered it, for `[… for each …]`.
+    members: Option<&'a BTreeMap<String, Vec<Value>>>,
 }
 
-impl Env<'_> {
+impl<'a> Env<'a> {
+    /// The same names, with `bindings` in place of this environment's.
+    fn with<'b>(&self, bindings: &'b [(String, Value)]) -> Env<'b>
+    where
+        'a: 'b,
+    {
+        Env {
+            args: self.args,
+            bindings,
+            state: self.state,
+            defs: self.defs,
+            members: self.members,
+        }
+    }
+
     fn lookup(&self, name: &str) -> &Value {
         self.args
             .iter()
@@ -246,8 +268,38 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
     Ok(match &e.kind {
         ExprKind::Num(n) => Value::Num(*n),
         ExprKind::Bool(b) => Value::Bool(*b),
-        ExprKind::List(_) | ExprKind::Object { .. } | ExprKind::Null | ExprKind::Any(_) => {
-            unreachable!("checked: lists and JSON appear only where they are handled")
+        ExprKind::Any(_) => unreachable!("checked: `any` appears only in patterns"),
+        ExprKind::Null => Value::Null,
+        ExprKind::List(items) => Value::List(
+            items
+                .iter()
+                .map(|i| eval(i, env))
+                .collect::<Result<_, _>>()?,
+        ),
+        ExprKind::Object { spread, fields, .. } => {
+            let mut object = match spread {
+                Some(x) => match eval(x, env)? {
+                    Value::Object(o) => o,
+                    other => {
+                        return Err(EvalError(format!(
+                            "`...{}` copies the fields of an object, but it is {other}",
+                            crate::format::expr(x)
+                        )));
+                    }
+                },
+                None => BTreeMap::new(),
+            };
+            for f in fields {
+                object.insert(f.key.clone(), eval(&f.value, env)?);
+            }
+            Value::Object(object)
+        }
+        ExprKind::Each(b) => {
+            let mut out = Vec::new();
+            for v in elements(b, env)? {
+                out.push(each(b, v, env, |env| eval(&b.body, env))?);
+            }
+            Value::List(out)
         }
         ExprKind::Duration(n, unit) => Value::Duration(
             i64::try_from(*n)
@@ -281,19 +333,33 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
         ExprKind::Count(inner) => match eval(inner, env)? {
             Value::Map(m) => Value::Num(m.len() as i64),
             Value::Set(s) => Value::Num(s.len() as i64),
+            Value::List(l) => Value::Num(l.len() as i64),
             other => unreachable!("checked: count of {other}"),
         },
         ExprKind::Index(m, k) => {
-            let (map, key) = (eval(m, env)?, eval(k, env)?);
-            let Value::Map(map) = map else {
-                unreachable!("checked: indexing {map}")
-            };
-            map.get(&key).cloned().ok_or_else(|| {
-                EvalError(format!(
-                    "`{}` has no entry for {key}",
-                    crate::format::expr(m)
-                ))
-            })?
+            let (container, key) = (eval(m, env)?, eval(k, env)?);
+            let missing =
+                |what: String| EvalError(format!("`{}` has no {what}", crate::format::expr(m)));
+            match (container, key) {
+                (Value::Map(map), key) => map
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| missing(format!("entry for {key}")))?,
+                (Value::Object(o), Value::Text(f)) => o
+                    .get(&f)
+                    .cloned()
+                    .ok_or_else(|| missing(format!("field {}", Value::Text(f.clone()))))?,
+                (Value::List(items), Value::Num(i)) => usize::try_from(i)
+                    .ok()
+                    .and_then(|i| items.get(i).cloned())
+                    .ok_or_else(|| missing(format!("element {i}")))?,
+                (other, _) => {
+                    return Err(EvalError(format!(
+                        "`{}` is {other}, which has no fields",
+                        crate::format::expr(m)
+                    )));
+                }
+            }
         }
         ExprKind::Not(inner) => Value::Bool(!truth(inner, env)?),
         ExprKind::ForEach(b) => {
@@ -316,6 +382,11 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
         }
         ExprKind::Binary(op, l, r) => match op {
             BinOp::Add | BinOp::Sub => arithmetic(*op, eval(l, env)?, eval(r, env)?, e)?,
+            BinOp::Mul => Value::Num(
+                integer(l, env)?
+                    .checked_mul(integer(r, env)?)
+                    .ok_or_else(|| overflow(e))?,
+            ),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let (a, b) = (magnitude(&eval(l, env)?), magnitude(&eval(r, env)?));
                 Value::Bool(match op {
@@ -331,9 +402,17 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             BinOp::Ne => Value::Bool(eval(l, env)? != eval(r, env)?),
             BinOp::In | BinOp::NotIn => {
                 let key = eval(l, env)?;
+                // Membership in a `random` definition (ADR 0028); names of values never shadow one.
+                if let ExprKind::Name(n) = &r.kind
+                    && let Some(def) = env.defs.iter().find(|d| d.name == *n)
+                {
+                    let found = random::member(&def.alts, &key, env.defs);
+                    return Ok(Value::Bool(found == (*op == BinOp::In)));
+                }
                 let found = match eval(r, env)? {
                     Value::Map(map) => map.contains_key(&key),
                     Value::Set(set) => set.contains(&key),
+                    Value::List(items) => items.contains(&key),
                     other => unreachable!("checked: `in` {other}"),
                 };
                 Value::Bool(found == (*op == BinOp::In))
@@ -342,11 +421,19 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
     })
 }
 
-/// What a binder's name ranges over: a map's keys or a set's elements.
+/// What a binder's name ranges over: a map's keys or a set's elements, in the order they entered a state
+/// when it is one (ADR 0028), or a list's elements in order.
 fn elements(b: &Binder, env: &Env) -> Result<Vec<Value>, EvalError> {
+    if let ExprKind::Name(n) = &b.collection.kind
+        && !env.args.iter().chain(env.bindings).any(|(a, _)| a == n)
+        && let Some(order) = env.members.and_then(|m| m.get(n))
+    {
+        return Ok(order.clone());
+    }
     Ok(match eval(&b.collection, env)? {
         Value::Map(m) => m.into_keys().collect(),
         Value::Set(s) => s.into_iter().collect(),
+        Value::List(items) => items,
         other => unreachable!("checked: `for each` over {other}"),
     })
 }
@@ -360,11 +447,7 @@ fn each<T>(
 ) -> Result<T, EvalError> {
     let mut bindings = env.bindings.to_vec();
     bindings.push((b.name.name.clone(), value));
-    f(&Env {
-        args: env.args,
-        bindings: &bindings,
-        state: env.state,
-    })
+    f(&env.with(&bindings))
 }
 
 /// The states an expression reads, with their values, as a report shows them: `balances is {1: 5}`.
@@ -382,9 +465,14 @@ fn read(e: &Expr, state: &BTreeMap<String, Value>) -> String {
                 sub(a);
                 sub(b);
             }
-            ExprKind::ForEach(b) | ExprKind::Sum(b) => {
+            ExprKind::ForEach(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
                 sub(&b.collection);
                 sub(&b.body);
+            }
+            ExprKind::List(items) => items.iter().for_each(sub),
+            ExprKind::Object { spread, fields, .. } => {
+                spread.iter().for_each(|x| sub(x));
+                fields.iter().for_each(|f| sub(&f.value));
             }
             ExprKind::Str(parts) => {
                 for p in parts {
@@ -436,7 +524,11 @@ fn is_json(e: &Expr) -> bool {
 /// The JSON value a request body describes.
 fn json_value(e: &Expr, env: &Env) -> Result<Json, EvalError> {
     Ok(match &e.kind {
-        ExprKind::Object { fields, .. } => Json::Object(
+        ExprKind::Object {
+            spread: None,
+            fields,
+            ..
+        } => Json::Object(
             fields
                 .iter()
                 .map(|f| Ok((f.key.clone(), json_value(&f.value, env)?)))
@@ -448,30 +540,29 @@ fn json_value(e: &Expr, env: &Env) -> Result<Json, EvalError> {
                 .map(|i| json_value(i, env))
                 .collect::<Result<_, _>>()?,
         ),
-        ExprKind::Null => Json::Null,
-        _ => match eval(e, env)? {
-            Value::Num(n) => Json::from(n),
-            Value::Text(s) => Json::String(s),
-            Value::Bool(b) => Json::Bool(b),
-            other => unreachable!("checked: {other} in JSON"),
-        },
+        _ => eval(e, env)?.to_json(),
     })
 }
 
 /// A pattern as it is shown in a report: JSON with each value evaluated, and `any` where a value is bound.
 fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
     Ok(match &e.kind {
-        ExprKind::Object { fields, rest } => {
-            let mut parts = fields
-                .iter()
-                .map(|f| {
-                    Ok(format!(
-                        "{}: {}",
-                        Json::from(f.key.clone()),
-                        show_pattern(&f.value, env)?
-                    ))
-                })
-                .collect::<Result<Vec<_>, EvalError>>()?;
+        ExprKind::Object {
+            spread,
+            fields,
+            rest,
+        } => {
+            let mut parts = spread_fields(spread.as_deref(), fields, env)?
+                .into_iter()
+                .map(|(k, v)| format!("{}: {}", Json::from(k), v.to_json()))
+                .collect::<Vec<_>>();
+            for f in fields {
+                parts.push(format!(
+                    "{}: {}",
+                    Json::from(f.key.clone()),
+                    show_pattern(&f.value, env)?
+                ));
+            }
             if *rest {
                 parts.push("...".into());
             }
@@ -489,6 +580,27 @@ fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
     })
 }
 
+/// The fields `...<value>` copies into an object pattern, without those the pattern writes itself.
+fn spread_fields(
+    spread: Option<&Expr>,
+    fields: &[crate::syntax::Field],
+    env: &Env,
+) -> Result<Vec<(String, Value)>, EvalError> {
+    let Some(x) = spread else {
+        return Ok(Vec::new());
+    };
+    match eval(x, env)? {
+        Value::Object(o) => Ok(o
+            .into_iter()
+            .filter(|(k, _)| !fields.iter().any(|f| f.key == *k))
+            .collect()),
+        other => Err(EvalError(format!(
+            "`...{}` copies the fields of an object, but it is {other}",
+            crate::format::expr(x)
+        ))),
+    }
+}
+
 /// Whether `actual` matches the pattern `e`, collecting the values `any` binds.
 fn matches(
     e: &Expr,
@@ -498,12 +610,22 @@ fn matches(
     bound: &mut Vec<(String, Value)>,
 ) -> Result<bool, EvalError> {
     Ok(match &e.kind {
-        ExprKind::Object { fields, rest } => {
+        ExprKind::Object {
+            spread,
+            fields,
+            rest,
+        } => {
             let Json::Object(object) = actual else {
                 return Ok(false);
             };
-            if !rest && object.len() != fields.len() {
+            let copied = spread_fields(spread.as_deref(), fields, env)?;
+            if !rest && object.len() != fields.len() + copied.len() {
                 return Ok(false);
+            }
+            for (k, v) in &copied {
+                if object.get(k) != Some(&v.to_json()) {
+                    return Ok(false);
+                }
             }
             for f in fields {
                 match object.get(&f.key) {
@@ -546,11 +668,102 @@ fn matches(
         }
         _ => match (eval(e, env)?, actual) {
             (Value::Num(n), Json::Number(m)) => m.as_i64() == Some(n),
-            (Value::Text(s), Json::String(t)) => s == *t,
-            (Value::Bool(b), Json::Bool(c)) => b == *c,
+            (v @ (Value::Text(_) | Value::Bool(_) | Value::Null | Value::Fraction(_)), a)
+            | (v @ (Value::List(_) | Value::Object(_)), a) => v.to_json() == *a,
             _ => false,
         },
     })
+}
+
+/// An `expect` line's fields as a report shows them.
+fn show_fields(fields: &[(String, Expr)], env: &Env) -> Result<String, EvalError> {
+    let mut expected = Vec::new();
+    for (f, e) in fields {
+        let shown = if is_json(e) || matches!(e.kind, ExprKind::Any(_)) {
+            show_pattern(e, env)?
+        } else {
+            eval(e, env)?.to_string()
+        };
+        expected.push(format!("{f} {shown}"));
+    }
+    Ok(expected.join(", "))
+}
+
+/// Whether a response's fields match an `expect` line's: whether they agree, the fields as a report shows
+/// them, and the values the patterns bound.
+#[allow(clippy::type_complexity)]
+fn match_fields(
+    expected: &[(String, Expr)],
+    kinds: &[(String, Scalar)],
+    fields: &[(&'static str, Value)],
+    env: &Env,
+) -> Result<(bool, String, Vec<(String, Value)>), EvalError> {
+    let mut observed = Vec::new();
+    let mut bound = Vec::new();
+    let mut agrees = true;
+    for (f, e) in expected {
+        let actual = fields
+            .iter()
+            .find(|(n, _)| n == f)
+            .map(|(_, v)| v)
+            .expect("the protocol returns every field it defines");
+        if let ExprKind::Any(id) = &e.kind {
+            bound.push((id.name.clone(), actual.clone()));
+            observed.push(format!("{f} {actual}"));
+        } else if is_json(e) {
+            let Value::Text(body) = actual else {
+                unreachable!("checked: a JSON pattern is for a body")
+            };
+            match serde_json::from_str::<Json>(body) {
+                Ok(json) => {
+                    agrees &= matches(e, &json, env, kinds, &mut bound)?;
+                    observed.push(format!("{f} {json}"));
+                }
+                Err(_) => {
+                    agrees = false;
+                    observed.push(format!("{f} {actual}"));
+                }
+            }
+        } else if check::binds_in_text(e) {
+            let ExprKind::Str(parts) = &e.kind else {
+                unreachable!("a text pattern")
+            };
+            match match_text(
+                parts,
+                &actual.to_text(),
+                env,
+                &|s| s.to_string(),
+                false,
+                false,
+            )? {
+                Some(b) => bound.extend(b),
+                None => agrees = false,
+            }
+            observed.push(format!("{f} {actual}"));
+        } else {
+            let want = eval(e, env)?;
+            match (&want, actual) {
+                // An object or a list is compared with the body as JSON (ADR 0028).
+                (Value::List(_) | Value::Object(_), Value::Text(body)) => {
+                    match serde_json::from_str::<Json>(body) {
+                        Ok(json) => {
+                            agrees &= json == want.to_json();
+                            observed.push(format!("{f} {json}"));
+                        }
+                        Err(_) => {
+                            agrees = false;
+                            observed.push(format!("{f} {actual}"));
+                        }
+                    }
+                }
+                _ => {
+                    agrees &= want == *actual;
+                    observed.push(format!("{f} {actual}"));
+                }
+            }
+        }
+    }
+    Ok((agrees, observed.join(", "), bound))
 }
 
 /// A string pattern's parts as text to match: literal text, and the names `{any …}` binds.
@@ -724,12 +937,7 @@ fn effect_matches(
     if let Some(w) = &line.where_ {
         let mut bindings = env.bindings.to_vec();
         bindings.extend(bound.iter().cloned());
-        let env = Env {
-            args: env.args,
-            bindings: &bindings,
-            state: env.state,
-        };
-        if !truth(w, &env)? {
+        if !truth(w, &env.with(&bindings))? {
             return Ok(None);
         }
     }
@@ -985,6 +1193,8 @@ impl StateMachine for Spec {
             args: &[],
             bindings: &[],
             state: &BTreeMap::new(),
+            defs: &self.program.randoms,
+            members: None,
         };
         let state: BTreeMap<String, Value> = self
             .program
@@ -1011,6 +1221,7 @@ impl StateMachine for Spec {
         let sources = random::Sources {
             earlier: &model.drawn,
             members: &model.members,
+            defs: &self.program.randoms,
         };
         let randoms = &self.program.randoms;
         // An action is chosen only when every argument can be drawn (ADR 0015). The choice is among all
@@ -1063,6 +1274,8 @@ impl StateMachine for Spec {
             args: &call.args,
             bindings: &[],
             state: &state,
+            defs: &self.program.randoms,
+            members: None,
         };
         let ExprKind::Str(parts) = &req.path.kind else {
             unreachable!("checked: the path is a string")
@@ -1070,7 +1283,7 @@ impl StateMachine for Spec {
         let path = interpolate(parts, &env, http::encode_path_segment)
             .unwrap_or_else(|e| spec_error(&action.name, e));
         let body = req.body.as_ref().map(|b| {
-            if is_json(b) {
+            if req.json {
                 let json = json_value(b, &env).unwrap_or_else(|e| spec_error(&action.name, e));
                 (json.to_string(), Some("application/json"))
             } else {
@@ -1120,6 +1333,8 @@ impl StateMachine for Spec {
             args: &call.args,
             bindings: &[],
             state: &model.state,
+            defs: &self.program.randoms,
+            members: Some(&model.members),
         };
         let mut rule = None;
         for r in &action.rules {
@@ -1133,74 +1348,31 @@ impl StateMachine for Spec {
         }
         let rule = rule.expect("checked: the rules end with `otherwise`");
 
-        let mut expected = Vec::new();
-        for (f, e) in &rule.fields {
-            let shown = if is_json(e) {
-                show_pattern(e, &env).map_err(mistake)?
-            } else {
-                eval(e, &env).map_err(mistake)?.to_string()
-            };
-            expected.push(format!("{f} {shown}"));
-        }
-        let expected = expected.join(", ");
+        let expected = show_fields(&rule.fields, &env).map_err(mistake)?;
         let fields = match &response.fields {
             Err(e) => return Err(violation(expected, format!("no response: {e}"))),
             Ok(fields) => fields,
         };
-
-        let mut observed = Vec::new();
-        let mut bound = Vec::new();
-        let mut agrees = true;
-        for (f, e) in &rule.fields {
-            let actual = fields
-                .iter()
-                .find(|(n, _)| n == f)
-                .map(|(_, v)| v)
-                .expect("the protocol returns every field it defines");
-            if is_json(e) {
-                let Value::Text(body) = actual else {
-                    unreachable!("checked: a JSON pattern is for a body")
+        // The `expect` lines outside the actions come first (ADR 0028).
+        for global in &self.program.expects {
+            let (agrees, observed, bound) =
+                match_fields(&global.fields, &global.bindings, fields, &env).map_err(mistake)?;
+            let holds = agrees
+                && match &global.where_ {
+                    None => true,
+                    Some(w) => truth(w, &env.with(&bound)).map_err(mistake)?,
                 };
-                match serde_json::from_str::<Json>(body) {
-                    Ok(json) => {
-                        agrees &=
-                            matches(e, &json, &env, &rule.bindings, &mut bound).map_err(mistake)?;
-                        observed.push(format!("{f} {json}"));
-                    }
-                    Err(_) => {
-                        agrees = false;
-                        observed.push(format!("{f} {actual}"));
-                    }
+            if !holds {
+                let mut expected = show_fields(&global.fields, &env).map_err(mistake)?;
+                if let Some(w) = &global.where_ {
+                    expected.push_str(&format!(" where {}", crate::format::expr(w)));
                 }
-            } else if check::binds_in_text(e) {
-                let ExprKind::Str(parts) = &e.kind else {
-                    unreachable!("a text pattern")
-                };
-                match match_text(
-                    parts,
-                    &actual.to_text(),
-                    &env,
-                    &|s| s.to_string(),
-                    false,
-                    false,
-                )
-                .map_err(mistake)?
-                {
-                    Some(b) => bound.extend(b),
-                    None => agrees = false,
-                }
-                observed.push(format!("{f} {actual}"));
-            } else {
-                agrees &= eval(e, &env).map_err(mistake)? == *actual;
-                observed.push(format!("{f} {actual}"));
+                return Err(violation(expected, observed));
             }
         }
-        let observed = observed.join(", ");
-        let env = Env {
-            args: &call.args,
-            bindings: &bound,
-            state: &model.state,
-        };
+        let (agrees, observed, mut bound) =
+            match_fields(&rule.fields, &rule.bindings, fields, &env).map_err(mistake)?;
+        let env = env.with(&bound);
         // The postconditions are evaluated before the response is judged, so that a specification that
         // contradicts itself is reported as such rather than as a violation by the service. A rule's
         // postconditions may use its bindings, which exist only once the response, and the effects that
@@ -1253,6 +1425,8 @@ impl StateMachine for Spec {
             args: &call.args,
             bindings: &bound,
             state: &model.state,
+            defs: &self.program.randoms,
+            members: Some(&model.members),
         };
 
         let changes = match changes {
@@ -1263,7 +1437,7 @@ impl StateMachine for Spec {
             change.apply(&mut model.state, &mut model.members);
         }
         for inv in &self.program.invariants {
-            check_invariant(inv, &action.name, &model.state)?;
+            check_invariant(inv, &action.name, model, &self.program.randoms)?;
         }
         Ok(())
     }
@@ -1273,12 +1447,16 @@ impl StateMachine for Spec {
 fn check_invariant(
     inv: &InvariantDef,
     action: &str,
-    state: &BTreeMap<String, Value>,
+    model: &Model,
+    defs: &[RandomDef],
 ) -> Result<(), Violation> {
+    let state = &model.state;
     let env = Env {
         args: &[],
         bindings: &[],
         state,
+        defs,
+        members: Some(&model.members),
     };
     for cond in &inv.conditions {
         let holds = truth(cond, &env).map_err(|e| Violation {
@@ -1323,6 +1501,42 @@ impl Spec {
                 },
                 Update::Set(x, e) => Change::Set(x.clone(), value(e)?),
                 Update::Put(x, k, e) => Change::Entry(x.clone(), value(k)?, Some(value(e)?)),
+                Update::PutField(x, k, path, e) => {
+                    let key = value(k)?;
+                    let entry = match &model.state[x] {
+                        Value::Map(m) => m.get(&key).cloned(),
+                        _ => None,
+                    };
+                    let Some(mut entry) = entry else {
+                        return Err(EvalError(format!("`{x}` has no entry for {key}")));
+                    };
+                    let mut at = &mut entry;
+                    for f in path {
+                        let Value::Object(o) = at else {
+                            return Err(EvalError(format!(
+                                "`{x}[{key}]` has no field \"{f}\" to set: it is not an object"
+                            )));
+                        };
+                        at = o.entry(f.clone()).or_insert(Value::Null);
+                    }
+                    *at = value(e)?;
+                    // Earlier lines about other fields of the same entry are kept.
+                    if let Some(Change::Entry(_, _, Some(prev))) = changes
+                        .iter_mut()
+                        .find(|c| matches!(c, Change::Entry(y, l, Some(_)) if y == x && *l == key))
+                    {
+                        let mut at = prev;
+                        for f in &path[..path.len() - 1] {
+                            let Value::Object(o) = at else { break };
+                            at = o.entry(f.clone()).or_insert(Value::Null);
+                        }
+                        if let Value::Object(o) = at {
+                            o.insert(path[path.len() - 1].clone(), value(e)?);
+                        }
+                        continue;
+                    }
+                    Change::Entry(x.clone(), key, Some(entry))
+                }
                 Update::Remove(x, k) => match &model.state[x] {
                     Value::Set(_) => Change::Member(x.clone(), value(k)?, false),
                     _ => Change::Entry(x.clone(), value(k)?, None),

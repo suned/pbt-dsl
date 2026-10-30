@@ -14,8 +14,9 @@ observed effect against the specification, and shrinks any failure to a minimal 
 > [ADR 0010](docs/adr/0010-package-suts-as-oci-images.md)). Specifications can make time pass, and the
 > framework sets the service's clock to match ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)). They can
 > also state the files a request changes and the requests it sends, which the framework observes in the
-> VM ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)). Read [`AGENTS.md`](AGENTS.md) before contributing,
-> and check [`docs/adr/`](docs/adr/) for what has been decided.
+> VM ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), and draw structured and invalid request bodies
+> ([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)). Read [`AGENTS.md`](AGENTS.md)
+> before contributing, and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
 
@@ -123,8 +124,9 @@ The DSL is an external language of the project's own, designed for humans to rea
 ([ADR 0011](docs/adr/0011-form-of-the-dsl-and-its-model-language.md)). Its syntax is decided per corpus
 entry: version 1 for `corpus/kv-store` ([ADR 0012](docs/adr/0012-syntax-of-the-dsl-version-1.md)), and
 version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-version-2.md)), time for
-`corpus/sessions` ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)), and effects for `corpus/attachments`
-([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
+`corpus/sessions` ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)), effects for `corpus/attachments`
+([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), and structured and invalid input for `corpus/orders`
+([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
 
 ### 4. Protocol adapters
 
@@ -159,7 +161,7 @@ corpus/              reference services with planted bugs, the framework's accep
   accounts/          bank accounts over HTTP with JSON bodies (Python), specified in accounts.pbt
   sessions/          session tokens that expire (Python), specified in sessions.pbt; needs a VM for its clock
   attachments/       blobs on disk and a webhook (Python), specified in attachments.pbt; its bugs show only in effects
-  orders/            orders as nested JSON documents (Python); its bugs need structured input, not yet specified
+  orders/            orders as nested JSON documents (Python), specified in orders.pbt; its bugs need structured input
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

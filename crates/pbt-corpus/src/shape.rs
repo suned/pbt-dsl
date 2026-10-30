@@ -1,7 +1,8 @@
 //! Comparing a shrunk case with a corpus entry's known minimal case (ADR 0006).
 //!
 //! The concrete values in a minimal case are examples, so cases are compared by size and by shape, never
-//! by exact values. Strings count by length and integers by magnitude. **References**, arguments that name
+//! by exact values. Strings count by length, integers by magnitude and lists by their elements, also inside
+//! JSON arguments (ADR 0028). **References**, arguments that name
 //! something the service created (such as an account), count only by which of them are equal: a minimal case
 //! may name an account by the step that opened it, while a shrunk case has the id the service returned.
 
@@ -9,39 +10,52 @@ use serde_json::Value;
 
 use crate::expected::Step;
 
-/// The size of a case: its number of steps, the total length of its string arguments, and the total
-/// magnitude of its integer arguments other than references.
+/// The size of a case: its number of steps, the total length of its strings, the total magnitude of its
+/// integers and the total number of elements of its lists, inside arguments other than references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Size {
     pub steps: usize,
     pub chars: usize,
     pub magnitude: u64,
+    pub elements: usize,
+}
+
+/// Adds the size of a JSON value to `size`: its strings, integers and lists, at any depth. Field names do
+/// not count.
+fn measure(v: &Value, size: &mut Size) {
+    match v {
+        Value::String(s) => size.chars += s.chars().count(),
+        Value::Number(n) => size.magnitude += n.as_i64().map_or(0, i64::unsigned_abs),
+        Value::Array(items) => {
+            size.elements += items.len();
+            items.iter().for_each(|i| measure(i, size));
+        }
+        Value::Object(fields) => fields.values().for_each(|f| measure(f, size)),
+        Value::Bool(_) | Value::Null => {}
+    }
 }
 
 impl Size {
     pub fn of(case: &[Step], references: &[&str]) -> Self {
-        let values = || {
-            case.iter()
-                .flat_map(|s| s.args.iter())
-                .filter(|(name, _)| !references.contains(&name.as_str()))
-                .map(|(_, v)| v)
-        };
-        Size {
+        let mut size = Size {
             steps: case.len(),
-            chars: values()
-                .filter_map(Value::as_str)
-                .map(|s| s.chars().count())
-                .sum(),
-            magnitude: values()
-                .filter_map(Value::as_i64)
-                .map(i64::unsigned_abs)
-                .sum(),
-        }
+            chars: 0,
+            magnitude: 0,
+            elements: 0,
+        };
+        case.iter()
+            .flat_map(|s| s.args.iter())
+            .filter(|(name, _)| !references.contains(&name.as_str()))
+            .for_each(|(_, v)| measure(v, &mut size));
+        size
     }
 
     /// Whether this size is no larger than `other` in every dimension.
     pub fn within(self, other: Size) -> bool {
-        self.steps <= other.steps && self.chars <= other.chars && self.magnitude <= other.magnitude
+        self.steps <= other.steps
+            && self.chars <= other.chars
+            && self.magnitude <= other.magnitude
+            && self.elements <= other.elements
     }
 }
 
@@ -82,7 +96,8 @@ pub fn same_shape(case: &[Step], minimal: &[Step], references: &[&str]) -> bool 
         && same_equalities(&[flat(&case_refs)], &[flat(&minimal_refs)])
 }
 
-/// Whether `a` is no larger than `b`: no longer as a string, no larger in magnitude as an integer.
+/// Whether `a` is no larger than `b`: no longer as a string, no larger in magnitude as an integer, and as a
+/// list or an object, of the same shape with each value no larger.
 fn no_larger(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::String(a), Value::String(b)) => a.chars().count() <= b.chars().count(),
@@ -90,6 +105,14 @@ fn no_larger(a: &Value, b: &Value) -> bool {
             (Some(a), Some(b)) => a.unsigned_abs() <= b.unsigned_abs(),
             _ => false,
         },
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() <= b.len() && a.iter().zip(b).all(|(x, y)| no_larger(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, x)| b.get(k).is_some_and(|y| no_larger(x, y)))
+        }
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
@@ -212,8 +235,42 @@ mod tests {
             Size {
                 steps: 2,
                 chars: 3,
-                magnitude: 3
+                magnitude: 3,
+                elements: 0
             }
         );
+    }
+
+    #[test]
+    fn json_arguments_are_measured_inside() {
+        let minimal = [step(
+            "create",
+            json!({"body": {"items": [{"sku": "AAA-000", "quantity": 1}], "shipping": "pickup"}}),
+        )];
+        assert_eq!(
+            Size::of(&minimal, &[]),
+            Size {
+                steps: 1,
+                chars: 13,
+                magnitude: 1,
+                elements: 1
+            }
+        );
+        let same = [step(
+            "create",
+            json!({"body": {"items": [{"sku": "BBB-111", "quantity": -1}], "shipping": "abcdef"}}),
+        )];
+        assert!(same_shape(&same, &minimal, &[]));
+        let longer = [step(
+            "create",
+            json!({"body": {"items": [{"sku": "AAA-000", "quantity": 1}, {"sku": "AAA-001", "quantity": 1}], "shipping": "pickup"}}),
+        )];
+        assert!(!same_shape(&longer, &minimal, &[]));
+        assert!(!Size::of(&longer, &[]).within(Size::of(&minimal, &[])));
+        let other_fields = [step(
+            "create",
+            json!({"body": {"items": [], "note": "pickup"}}),
+        )];
+        assert!(!same_shape(&other_fields, &minimal, &[]));
     }
 }

@@ -6,7 +6,7 @@ first disagree at the step and with the response that expected.json records.
 
 Steps name orders by the `create` step that created them (SPEC.md), so the model learns each order's id
 from the server's answer to that `create`. A `create`'s expected id is "new": any id not returned before.
-A `create` step sends its `order` as JSON, or its `raw` text as it is, for bodies that are not valid JSON.
+A `create` step sends its `body` as JSON, or its `raw` text as it is, for bodies that are not valid JSON.
 """
 
 import http.client
@@ -49,7 +49,8 @@ def is_order(o: object) -> bool:
     c = o["customer"]
     if not is_object(c, {"name", "email"}) or not is_text(c["name"], 1, 50):
         return False
-    if not is_text(c["email"], 1, 100) or not re.fullmatch(r"[^@ \t\r\n]+@[^@ \t\r\n]+", c["email"]):
+    email = r"[^@ \t\r\n]{1,64}@[^@ \t\r\n]{1,35}"
+    if not is_text(c["email"], 1, 100) or not re.fullmatch(email, c["email"]):
         return False
     items = o["items"]
     if not isinstance(items, list) or not 1 <= len(items) <= 10:
@@ -93,9 +94,9 @@ class Model:
     def expect(self, s: dict) -> dict:
         op = s["op"]
         if op == "create":
-            if "raw" in s or not is_order(s["order"]):
+            if "raw" in s or not is_order(s["body"]):
                 return INVALID
-            total = sum(i["quantity"] * i["unit_price"] for i in s["order"]["items"])
+            total = sum(i["quantity"] * i["unit_price"] for i in s["body"]["items"])
             return {"status": 201, "body": {"id": "new", "status": "open", "total": total}}
         if op == "list":
             return {"status": 200, "body": {"orders": [self.summary(id) for id in self.orders]}}
@@ -124,7 +125,7 @@ class Model:
         if observed != {"status": 201, "body": {**expected["body"], "id": id}}:
             return False
         self.ids.append(id)
-        self.orders[id] = {"order": s["order"], "status": "open", "total": body["total"]}
+        self.orders[id] = {"order": s["body"], "status": "open", "total": body["total"]}
         return True
 
 
@@ -143,7 +144,7 @@ class Server:
         body = None
         if op == "create":
             method, path = "POST", "/orders"
-            body = s["raw"].encode() if "raw" in s else json.dumps(s["order"]).encode()
+            body = s["raw"].encode() if "raw" in s else json.dumps(s["body"]).encode()
         elif op == "list":
             method, path = "GET", "/orders"
         elif op == "get":
@@ -225,7 +226,7 @@ class OrdersCorpusTest(unittest.TestCase):
         """Valid orders the minimal cases do not cover, read back, listed and cancelled."""
         orders = [
             order(
-                customer={"name": "\U0001f600" * 50, "email": "x" * 98 + "@y"},
+                customer={"name": "\U0001f600" * 50, "email": "x" * 64 + "@" + "y" * 35},
                 items=[item(f"ZZZ-{i:03}", 99, 100000) for i in range(10)],
                 shipping="express",
                 address={"line": "é" * 100, "country": "SE"},
@@ -234,7 +235,7 @@ class OrdersCorpusTest(unittest.TestCase):
             order(shipping="standard", address=ADDRESS, note="n" * 200),
             order(items=[item("BBB-002", 3, 7), item("AAA-001", 2, 5)]),
         ]
-        case = [{"op": "create", "order": o} for o in orders]
+        case = [{"op": "create", "body": o} for o in orders]
         case += [{"op": "get", "order": n} for n in (1, 2, 3)]
         case += [
             {"op": "cancel", "order": 2},
@@ -259,7 +260,8 @@ class OrdersCorpusTest(unittest.TestCase):
             order(customer={"name": "a", "email": "a@b@c"}),
             order(customer={"name": "a", "email": "a b@c"}),
             order(customer={"name": "a", "email": "@a"}),
-            order(customer={"name": "a", "email": "a" * 99 + "@a"}),
+            order(customer={"name": "a", "email": "a" * 65 + "@a"}),
+            order(customer={"name": "a", "email": "a@" + "a" * 36}),
             order(customer=None),
             order(items=[]),
             order(items=[item(f"AAA-{i:03}") for i in range(11)]),
@@ -293,7 +295,7 @@ class OrdersCorpusTest(unittest.TestCase):
             "order",
             None,
         ]
-        case = [{"op": "create", "order": b} for b in bodies]
+        case = [{"op": "create", "body": b} for b in bodies]
         case += [
             {"op": "create", "raw": ""},
             {"op": "create", "raw": "{"},
@@ -304,7 +306,7 @@ class OrdersCorpusTest(unittest.TestCase):
         self.assertIsNone(replay("correct", case))
 
     def test_paths_that_are_not_found_on_the_correct_variant(self) -> None:
-        case = [{"op": "create", "order": order()}]
+        case = [{"op": "create", "body": order()}]
         case += [
             {"op": "request", "method": method, "path": path}
             for method, path in [

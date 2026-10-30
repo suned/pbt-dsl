@@ -46,6 +46,8 @@ pub enum ItemKind {
         params: Vec<Param>,
         body: Block,
     },
+    /// An `expect` line outside any action, which every action's response must also meet (ADR 0028).
+    Expect(Expect),
     /// Conditions on the model, one per line, checked after every action (ADR 0019).
     Invariant {
         name: Ident,
@@ -96,11 +98,12 @@ impl EntryKind {
     }
 }
 
-/// `<name> from <random>` in an action's header.
+/// `<name> from <generator> or …` in an action's header: the name of a `random` definition, or
+/// generators written in place (ADR 0028).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     pub name: Ident,
-    pub from: Ident,
+    pub from: Vec<Source>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,6 +221,43 @@ pub enum SourceKind {
     Duration((i64, DurationUnit), (i64, DurationUnit)),
     /// `one of <state>`: something that is `in` the state.
     OneOf(Ident),
+    /// `text with length between <lo> and <hi>`, in characters (ADR 0028).
+    TextLength(i64, i64),
+    /// A literal, which draws itself: text without `{…}`, an integer, `true`, `false` or `null`.
+    Literal(Expr),
+    /// `absent`, as a field's value only: the field is left out.
+    Absent,
+    /// Another `random` definition, by name.
+    Ref(Ident),
+    /// `invalid <random>`: a value one change away from one of the definition's.
+    Invalid(Ident),
+    /// `{...<random>, "<field>": <generator> or …, …}`: an object.
+    Object {
+        spread: Option<Ident>,
+        fields: Vec<GenField>,
+    },
+    /// `list of <generator> [unique [by "<field>"]] with length between <lo> and <hi>`.
+    List {
+        element: Box<Source>,
+        unique: Option<Unique>,
+        lo: i64,
+        hi: i64,
+    },
+}
+
+/// A field of an object generator, with its alternatives.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenField {
+    pub key: String,
+    pub key_span: Span,
+    pub alts: Vec<Source>,
+}
+
+/// Which elements of a list must differ: whole elements, or their values in one field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unique {
+    Whole,
+    By(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,8 +276,10 @@ pub enum ExprKind {
     EmptyMap,
     EmptySet,
     Neg(Box<Expr>),
-    /// A JSON object. With `rest`, written `...`, the object may have other fields too.
+    /// A JSON object. With `spread`, written `...<value>` first, it has that object's fields too, which
+    /// the fields written replace (ADR 0028). With `rest`, written `...` last, a pattern allows other fields.
     Object {
+        spread: Option<Box<Expr>>,
         fields: Vec<Field>,
         rest: bool,
     },
@@ -256,6 +298,8 @@ pub enum ExprKind {
     ForEach(Box<Binder>),
     /// `sum of <body> for each <name> in <collection>`: the integers added up.
     Sum(Box<Binder>),
+    /// `[<body> for each <name> in <collection>]`: the list of the body's values (ADR 0028).
+    Each(Box<Binder>),
 }
 
 /// The body of `for each` or `sum of`, with the name it binds and what the name ranges over.
@@ -343,6 +387,7 @@ pub enum BinOp {
     Ge,
     Add,
     Sub,
+    Mul,
 }
 
 impl BinOp {
@@ -360,6 +405,7 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::Add => "+",
             BinOp::Sub => "-",
+            BinOp::Mul => "*",
         }
     }
 
@@ -377,6 +423,7 @@ impl BinOp {
             | BinOp::Gt
             | BinOp::Ge => 4,
             BinOp::Add | BinOp::Sub => 5,
+            BinOp::Mul => 6,
         }
     }
 }
@@ -416,4 +463,6 @@ pub const KEYWORDS: &[&str] = &[
     "false",
     "null",
     "now",
+    "absent",
+    "invalid",
 ];

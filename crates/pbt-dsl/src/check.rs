@@ -12,6 +12,7 @@ use crate::pattern;
 use crate::protocol::{self, FieldType};
 use crate::random::Alt;
 use crate::syntax::*;
+use crate::value::Value;
 
 /// A checked specification.
 #[derive(Debug, Clone)]
@@ -23,6 +24,8 @@ pub struct Program {
     pub randoms: Vec<RandomDef>,
     pub actions: Vec<ActionDef>,
     pub invariants: Vec<InvariantDef>,
+    /// `expect` lines outside any action (ADR 0028).
+    pub expects: Vec<GlobalExpect>,
     /// Whether the specification uses `now`, and so needs the service's clock (ADR 0020).
     pub uses_time: bool,
     /// Whether the specification expects effects, and so needs them observed (ADR 0021).
@@ -121,7 +124,17 @@ impl ServiceConfig {
 
 #[derive(Debug, Clone)]
 pub struct RandomDef {
+    /// The definition's name; for generators written after an argument's `from`, `<action>.<argument>`.
+    pub name: String,
     pub alts: Vec<Alt>,
+}
+
+/// An `expect` line outside any action, which every response must also meet (ADR 0028).
+#[derive(Debug, Clone)]
+pub struct GlobalExpect {
+    pub fields: Vec<(String, Expr)>,
+    pub where_: Option<Expr>,
+    pub bindings: Vec<(String, Scalar)>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +156,8 @@ pub struct HttpRequest {
     pub method: String,
     pub path: Expr,
     pub body: Option<Expr>,
+    /// Whether the body is sent as JSON: a JSON value as written, or an object or a list.
+    pub json: bool,
     pub port: String,
 }
 
@@ -213,6 +228,8 @@ pub enum Update {
     Set(String, Expr),
     /// `x[k] becomes e`
     Put(String, Expr, Expr),
+    /// `x[k]["<field>"]… becomes e`: a field below a map's entry (ADR 0028).
+    PutField(String, Expr, Vec<String>, Expr),
     /// `k not in x`, for a map or a set
     Remove(String, Expr),
     /// `k in s`, for a set
@@ -242,13 +259,32 @@ enum Ty {
     Time,
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
+    /// An object, by its index in `Checker::records`, whose fields are known as far as checked so far.
+    Record(usize),
+    List(Box<Ty>),
     Var(usize),
+}
+
+/// The fields of an object type, or the object type it was merged into.
+#[derive(Debug, Clone)]
+enum RecordSlot {
+    Fields(BTreeMap<String, Ty>),
+    Link(usize),
 }
 
 #[derive(Default)]
 struct Checker {
     errors: Vec<Diagnostic>,
     vars: Vec<Option<Ty>>,
+    records: Vec<RecordSlot>,
+    /// Object generators with `...<random>`: their object type and the definition they copy.
+    spreads: Vec<(usize, usize, Span)>,
+    /// Names of `random` definitions that `in` or `invalid` use, which must not depend on the test case.
+    static_uses: Vec<(usize, Span, &'static str)>,
+    /// Lists with `unique by`: the element's type, the field, and where.
+    unique_fields: Vec<(Ty, String, Span)>,
+    /// Each action's request body type, to decide after checking whether it is sent as JSON.
+    body_types: Vec<(String, Ty)>,
     states: BTreeMap<String, Ty>,
     randoms: BTreeMap<String, usize>,
     /// The type each `random` definition draws, by index.
@@ -263,6 +299,8 @@ struct Checker {
     /// Checks that wait until the types they need are known: arithmetic, comparisons, and values sent or
     /// matched on the wire.
     deferred: Vec<Deferred>,
+    /// The `random` definitions written after an argument's `from`, by action and argument.
+    inline_randoms: BTreeMap<(String, String), usize>,
     /// Whether `now` is used.
     uses_time: bool,
     /// Why an `as` that is the right operand of `+` or `-` may be wrong, for its error message.
@@ -290,6 +328,8 @@ enum Deferred {
     Ordered { ty: Ty, negated: bool, span: Span },
     /// A value sent or matched on the wire, which cannot be a time or a duration without `as`.
     Wire { ty: Ty, expr: Expr },
+    /// A response's body compared with a value: text, an object or a list.
+    Body { ty: Ty, span: Span },
 }
 
 /// How `+` and `-` combine integers (N), durations (D) and times (T): the left operand, the right operand
@@ -339,6 +379,32 @@ struct RuleSource<'a> {
     posts: Vec<(&'a Post, Span)>,
 }
 
+/// The generators written after an argument's `from`, unless they are just the name of a `random`
+/// definition.
+fn inline(p: &Param) -> Option<&[Source]> {
+    match p.from.as_slice() {
+        [
+            Source {
+                kind: SourceKind::Ref(_),
+                ..
+            },
+        ] => None,
+        sources => Some(sources),
+    }
+}
+
+/// Whether an alternative can produce a value, given which definitions can.
+fn alt_produces(a: &Alt, produces: &[bool]) -> bool {
+    match a {
+        Alt::Earlier(j) | Alt::Ref(j) | Alt::Invalid(j) => produces[*j],
+        Alt::Object { fields, .. } => fields
+            .iter()
+            .all(|(_, alts)| alts.iter().any(|a| alt_produces(a, produces))),
+        Alt::List { element, lo, .. } => *lo == 0 || alt_produces(element, produces),
+        _ => true,
+    }
+}
+
 const ANY_ONLY_IN_PATTERNS: &str =
     "`any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`";
 
@@ -380,8 +446,46 @@ impl Checker {
             },
             Ty::Map(k, v) => Ty::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
             Ty::Set(e) => Ty::Set(Box::new(self.resolve(e))),
+            Ty::List(e) => Ty::List(Box::new(self.resolve(e))),
+            Ty::Record(r) => Ty::Record(self.find(*r)),
             _ => ty.clone(),
         }
+    }
+
+    /// The object type `r` was merged into.
+    fn find(&self, r: usize) -> usize {
+        match &self.records[r] {
+            RecordSlot::Link(to) => self.find(*to),
+            RecordSlot::Fields(_) => r,
+        }
+    }
+
+    fn new_record(&mut self, fields: BTreeMap<String, Ty>) -> Ty {
+        self.records.push(RecordSlot::Fields(fields));
+        Ty::Record(self.records.len() - 1)
+    }
+
+    fn fields_of(&self, r: usize) -> BTreeMap<String, Ty> {
+        match &self.records[self.find(r)] {
+            RecordSlot::Fields(f) => f.clone(),
+            RecordSlot::Link(_) => unreachable!("found"),
+        }
+    }
+
+    /// The type of the field `key` of the object type `r`. Object types are open: a field not seen yet is
+    /// added, and reading a field an object does not have is a mistake found when it runs.
+    fn field(&mut self, r: usize, key: &str) -> Ty {
+        let r = self.find(r);
+        if let RecordSlot::Fields(f) = &self.records[r]
+            && let Some(t) = f.get(key)
+        {
+            return t.clone();
+        }
+        let t = self.fresh();
+        if let RecordSlot::Fields(f) = &mut self.records[r] {
+            f.insert(key.to_string(), t.clone());
+        }
+        t
     }
 
     fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
@@ -394,6 +498,20 @@ impl Checker {
             }
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
             (Ty::Set(e1), Ty::Set(e2)) => self.unify(e1, e2),
+            (Ty::List(e1), Ty::List(e2)) => self.unify(e1, e2),
+            (Ty::Record(x), Ty::Record(y)) if x == y => true,
+            (Ty::Record(x), Ty::Record(y)) => {
+                // Two object types are one: the fields of both, each field's types unified.
+                let (x, y) = (*x, *y);
+                let theirs = self.fields_of(y);
+                self.records[y] = RecordSlot::Link(x);
+                let mut ok = true;
+                for (k, t) in theirs {
+                    let mine = self.field(x, &k);
+                    ok &= self.unify(&mine, &t);
+                }
+                ok
+            }
             _ => a == b,
         }
     }
@@ -407,6 +525,8 @@ impl Checker {
             Ty::Time => "a time".into(),
             Ty::Map(..) => "a map".into(),
             Ty::Set(_) => "a set".into(),
+            Ty::Record(_) => "an object".into(),
+            Ty::List(_) => "a list".into(),
             Ty::Var(_) => "a value".into(),
         }
     }
@@ -456,14 +576,27 @@ impl Checker {
                 ItemKind::Random { name, .. } => {
                     declare(self, name, "a `random` definition");
                     if !self.randoms.contains_key(&name.name) {
-                        let i = self.randoms.len();
+                        let i = self.random_types.len();
                         self.randoms.insert(name.name.clone(), i);
                         let ty = self.fresh();
                         self.random_types.push(ty);
                     }
                 }
-                ItemKind::Action { name, .. } => declare(self, name, "an action"),
+                ItemKind::Action { name, params, .. } => {
+                    declare(self, name, "an action");
+                    // Generators written after `from` are `random` definitions without a name of their own.
+                    for p in params {
+                        let key = (name.name.clone(), p.name.name.clone());
+                        if inline(p).is_some() && !self.inline_randoms.contains_key(&key) {
+                            let i = self.random_types.len();
+                            self.inline_randoms.insert(key, i);
+                            let ty = self.fresh();
+                            self.random_types.push(ty);
+                        }
+                    }
+                }
                 ItemKind::Invariant { name, .. } => declare(self, name, "an invariant"),
+                ItemKind::Expect(_) => {}
             }
         }
 
@@ -489,14 +622,32 @@ impl Checker {
             }
         }
         for item in &file.items {
-            if let ItemKind::Random { name, sources } = &item.kind
-                && randoms.len() == self.randoms[&name.name]
-            {
-                randoms.push(self.random(name, sources));
-                random_spans.push(name.clone());
+            match &item.kind {
+                ItemKind::Random { name, sources } if randoms.len() == self.randoms[&name.name] => {
+                    randoms.push(self.random(name, sources));
+                    random_spans.push(name.clone());
+                }
+                ItemKind::Action { name, params, .. } => {
+                    for p in params {
+                        let key = (name.name.clone(), p.name.name.clone());
+                        if let Some(sources) = inline(p)
+                            && randoms.len() == self.inline_randoms[&key]
+                        {
+                            let id = Ident {
+                                name: format!("{}.{}", name.name, p.name.name),
+                                span: p.name.span.clone(),
+                            };
+                            randoms.push(self.random(&id, sources));
+                            random_spans.push(id);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        self.never_produce(&randoms, &random_spans);
+        if self.generators(&mut randoms, &random_spans) {
+            self.never_produce(&randoms, &random_spans);
+        }
         for item in &file.items {
             let checked = match &item.kind {
                 ItemKind::Action { name, params, body } => {
@@ -513,16 +664,46 @@ impl Checker {
             };
             actions.extend(checked);
         }
+        let mut expects = Vec::new();
+        let mut expect_types = Vec::new();
+        for item in &file.items {
+            if let ItemKind::Expect(e) = &item.kind {
+                let (def, tys) = self.global_expect(e);
+                expects.push(def);
+                expect_types.push(tys);
+            }
+        }
+        self.static_definitions(&randoms, &random_spans);
         self.solve_deferred();
         self.resolve_bindings(&mut actions);
+        for (def, tys) in expects.iter_mut().zip(expect_types) {
+            for ((_, kind), (ty, span)) in def.bindings.iter_mut().zip(tys) {
+                if let Some(k) = self.scalar(&ty, span) {
+                    *kind = k;
+                }
+            }
+        }
+        for (action, ty) in std::mem::take(&mut self.body_types) {
+            let json = matches!(self.resolve(&ty), Ty::Record(_) | Ty::List(_));
+            if let Some(req) = actions
+                .iter_mut()
+                .find(|a| a.name == action)
+                .and_then(|a| a.request.as_mut())
+            {
+                req.json |= json;
+            }
+        }
         if self.errors.is_empty() && !actions.is_empty() {
+            let (no_earlier, no_members) = (vec![Vec::new(); randoms.len()], BTreeMap::new());
+            let start = crate::random::Sources {
+                earlier: &no_earlier,
+                members: &no_members,
+                defs: &randoms,
+            };
             let ready_at_start = |a: &ActionDef| {
-                a.params.iter().all(|(_, r)| {
-                    randoms[*r]
-                        .alts
-                        .iter()
-                        .any(|alt| !matches!(alt, Alt::Earlier(_) | Alt::OneOf(_)))
-                })
+                a.params
+                    .iter()
+                    .all(|(_, r)| crate::random::ready(&randoms[*r].alts, &start))
             };
             if !actions.iter().any(ready_at_start) {
                 self.error(
@@ -585,6 +766,7 @@ impl Checker {
             randoms,
             actions,
             invariants,
+            expects,
             uses_time: self.uses_time,
             uses_effects: self.uses_effects,
             destinations,
@@ -610,6 +792,19 @@ impl Checker {
         for d in open {
             match d {
                 Deferred::Arith { .. } => {}
+                Deferred::Body { ty, span } => match self.resolve(&ty) {
+                    Ty::Record(_) | Ty::List(_) | Ty::Text => {}
+                    Ty::Var(_) => {
+                        self.unify(&ty, &Ty::Text);
+                    }
+                    other => {
+                        let found = self.describe(&other);
+                        self.error(
+                            span,
+                            format!("`body` is text, an object or a list, but this is {found}"),
+                        );
+                    }
+                },
                 Deferred::Ordered { ty, negated, span } => match self.resolve(&ty) {
                     Ty::Var(_) => {
                         self.unify(&ty, &Ty::Num);
@@ -699,7 +894,7 @@ impl Checker {
     /// Checks that an operand of `word` can be an integer, a duration or a time.
     fn arithmetic_operand(&mut self, ty: &Ty, e: &Expr, word: &str) -> bool {
         match self.resolve(ty) {
-            Ty::Text | Ty::Bool | Ty::Map(..) | Ty::Set(_) => {
+            Ty::Text | Ty::Bool | Ty::Map(..) | Ty::Set(_) | Ty::Record(_) | Ty::List(_) => {
                 let found = self.describe(ty);
                 self.error(
                     e.span.clone(),
@@ -744,12 +939,7 @@ impl Checker {
         loop {
             let mut changed = false;
             for (i, r) in randoms.iter().enumerate() {
-                if !produces[i]
-                    && r.alts.iter().any(|a| match a {
-                        Alt::Earlier(j) => produces[*j],
-                        _ => true,
-                    })
-                {
+                if !produces[i] && r.alts.iter().any(|a| alt_produces(a, &produces)) {
                     produces[i] = true;
                     changed = true;
                 }
@@ -775,24 +965,76 @@ impl Checker {
     /// Fixes the kind of every binding, now that the whole file is checked.
     fn resolve_bindings(&mut self, actions: &mut [ActionDef]) {
         for p in std::mem::take(&mut self.pending) {
-            let kind = match self.resolve(&p.ty) {
-                Ty::Text => Scalar::Text,
-                Ty::Num => Scalar::Integer,
-                Ty::Bool => Scalar::Bool,
-                Ty::Var(_) => Scalar::Any,
-                other => {
-                    let found = self.describe(&other);
-                    self.error(
-                        p.span,
-                        format!("a value taken from a response is text, an integer, `true` or `false`, but this is used as {found}"),
-                    );
-                    continue;
-                }
+            let Some(kind) = self.scalar(&p.ty, p.span) else {
+                continue;
             };
             if let Some(a) = actions.iter_mut().find(|a| a.name == p.action) {
                 a.rules[p.rule].bindings[p.binding].1 = kind;
             }
         }
+    }
+
+    /// The kind of value a binding of type `ty` takes from a response.
+    fn scalar(&mut self, ty: &Ty, span: Span) -> Option<Scalar> {
+        Some(match self.resolve(ty) {
+            Ty::Text => Scalar::Text,
+            Ty::Num => Scalar::Integer,
+            Ty::Bool => Scalar::Bool,
+            Ty::Var(_) => Scalar::Any,
+            other => {
+                let found = self.describe(&other);
+                self.error(
+                    span,
+                    format!("a value taken from a response is text, an integer, `true` or `false`, but this is used as {found}"),
+                );
+                return None;
+            }
+        })
+    }
+
+    /// Checks an `expect` line outside any action (ADR 0028). It sees no arguments and no state, only what
+    /// it binds. Returns it with the types of its bindings, whose kinds are known once the file is checked.
+    fn global_expect(&mut self, e: &Expect) -> (GlobalExpect, Vec<(Ty, Span)>) {
+        let no_params = BTreeMap::new();
+        let scope = Scope {
+            params: &no_params,
+            bindings: None,
+            states: false,
+            context: "an `expect` line outside the actions, which applies to every action",
+        };
+        let mut bound: Vec<(String, Ty, Span)> = Vec::new();
+        let fields = self.expect("http", e, &scope, &no_params, &mut bound);
+        self.used.clear();
+        let names: BTreeMap<String, Ty> = bound
+            .iter()
+            .map(|(n, t, _)| (n.clone(), t.clone()))
+            .collect();
+        if let Some(w) = &e.where_ {
+            let where_scope = Scope {
+                params: &no_params,
+                bindings: Some(&names),
+                states: false,
+                context: "an `expect` line outside the actions, which applies to every action",
+            };
+            self.condition(w, &where_scope, "`where`");
+        }
+        for (n, _, span) in &bound {
+            if !self.used.contains(n) {
+                self.error(
+                    span.clone(),
+                    format!("`{n}` is bound but never used; use it in `where`, or write the value it must have"),
+                );
+            }
+        }
+        let def = GlobalExpect {
+            fields,
+            where_: e.where_.clone(),
+            bindings: bound
+                .iter()
+                .map(|(n, _, _)| (n.clone(), Scalar::Any))
+                .collect(),
+        };
+        (def, bound.into_iter().map(|(_, t, s)| (t, s)).collect())
     }
 
     /// Checks a `service` block and collects the service's setup.
@@ -996,108 +1238,441 @@ impl Checker {
     }
 
     fn random(&mut self, name: &Ident, sources: &[Source]) -> RandomDef {
-        let index = self.randoms[&name.name];
+        let index = match self.randoms.get(&name.name) {
+            Some(&i) => i,
+            None => {
+                let (action, param) = name.name.split_once('.').expect("an inline definition");
+                self.inline_randoms[&(action.to_string(), param.to_string())]
+            }
+        };
         let def_ty = self.random_types[index].clone();
+        let (alts, complete) = self.alternatives(sources, &def_ty, &name.name, false);
+        if !complete {
+            self.incomplete_randoms.insert(index);
+        }
+        RandomDef {
+            name: name.name.clone(),
+            alts,
+        }
+    }
+
+    /// Checks generators separated by `or`, which all draw values of type `ty`. `absent` is allowed only
+    /// for a field. Returns the checked alternatives, and whether all of them checked.
+    fn alternatives(
+        &mut self,
+        sources: &[Source],
+        ty: &Ty,
+        what: &str,
+        field: bool,
+    ) -> (Vec<Alt>, bool) {
         let mut alts = Vec::new();
         for s in sources {
-            let ty = match &s.kind {
-                SourceKind::Earlier(of) => match self.randoms.get(&of.name) {
-                    Some(&i) => {
-                        alts.push(Alt::Earlier(i));
-                        Some(self.random_types[i].clone())
-                    }
-                    None => {
-                        let msg = if self.states.contains_key(&of.name) {
-                            format!(
-                                "`{}` is a state; `earlier` takes a `random` definition, and `one of {}` draws from a state",
-                                of.name, of.name
-                            )
-                        } else {
-                            format!("`{}` is not a `random` definition", of.name)
-                        };
-                        self.error(of.span.clone(), msg);
-                        None
-                    }
-                },
-                SourceKind::Text => {
-                    alts.push(Alt::Text);
-                    Some(Ty::Text)
+            if let SourceKind::Absent = s.kind {
+                if field {
+                    alts.push(Alt::Absent);
+                } else {
+                    self.error(
+                        s.span.clone(),
+                        "`absent` leaves a field out, so it can only be a field's value, as in `\"note\": absent or text`",
+                    );
                 }
-                SourceKind::Matching(re, span) => match pattern::parse(re) {
-                    Ok(node) => {
-                        alts.push(Alt::Matching(node));
-                        Some(Ty::Text)
-                    }
-                    Err(e) => {
-                        let at = span.start + e.at;
-                        self.error(at..at + e.len.max(1), e.message);
-                        None
-                    }
-                },
-                SourceKind::Integer(lo, hi) => {
-                    alts.push(Alt::Integer(*lo, *hi));
-                    Some(Ty::Num)
-                }
-                SourceKind::Duration((lo, lu), (hi, hu)) => {
-                    let millis = |n: i64, u: DurationUnit| n.checked_mul(u.millis() as i64);
-                    match (millis(*lo, *lu), millis(*hi, *hu)) {
-                        (Some(lo), Some(hi)) => {
-                            let step = lu.min(hu).millis() as i64;
-                            alts.push(Alt::Duration { lo, hi, step });
-                            Some(Ty::Duration)
-                        }
-                        _ => {
-                            self.error(s.span.clone(), "this duration is too long");
-                            None
-                        }
-                    }
-                }
-                SourceKind::OneOf(state) => match self.states.get(&state.name).cloned() {
-                    Some(st) => match self.element(&st) {
-                        Some(elem) => {
-                            alts.push(Alt::OneOf(state.name.clone()));
-                            Some(elem)
-                        }
-                        None => {
-                            let found = self.describe(&st);
-                            self.error(
-                                state.span.clone(),
-                                format!(
-                                    "`one of` needs a map or a set, but `{}` is {found}",
-                                    state.name
-                                ),
-                            );
-                            None
-                        }
-                    },
-                    None => {
-                        let msg = if self.randoms.contains_key(&state.name) {
-                            format!(
-                                "`{}` is a `random` definition; `one of` draws from a state, and `earlier {}` reuses drawn values",
-                                state.name, state.name
-                            )
-                        } else {
-                            format!("`{}` is not a state", state.name)
-                        };
-                        self.error(state.span.clone(), msg);
-                        None
-                    }
-                },
+                continue;
+            }
+            let Some((alt, alt_ty)) = self.generator(s) else {
+                continue;
             };
-            if let Some(ty) = ty
-                && !self.unify(&def_ty, &ty)
-            {
-                let (a, b) = (self.describe(&def_ty), self.describe(&ty));
+            alts.push(alt);
+            if !self.unify(ty, &alt_ty) {
+                let (a, b) = (self.describe(ty), self.describe(&alt_ty));
                 self.error(
                     s.span.clone(),
-                    format!("`{}` draws {a}, but this alternative draws {b}", name.name),
+                    format!("`{what}` draws {a}, but this alternative draws {b}"),
                 );
             }
         }
-        if alts.len() < sources.len() {
-            self.incomplete_randoms.insert(index);
+        let complete = alts.len() == sources.len();
+        (alts, complete)
+    }
+
+    /// Checks one generator, and returns it with the type of what it draws.
+    fn generator(&mut self, s: &Source) -> Option<(Alt, Ty)> {
+        Some(match &s.kind {
+            SourceKind::Earlier(of) => match self.randoms.get(&of.name) {
+                Some(&i) => (Alt::Earlier(i), self.random_types[i].clone()),
+                None => {
+                    let msg = if self.states.contains_key(&of.name) {
+                        format!(
+                            "`{}` is a state; `earlier` takes a `random` definition, and `one of {}` draws from a state",
+                            of.name, of.name
+                        )
+                    } else {
+                        format!("`{}` is not a `random` definition", of.name)
+                    };
+                    self.error(of.span.clone(), msg);
+                    return None;
+                }
+            },
+            SourceKind::Ref(of) | SourceKind::Invalid(of) => match self.randoms.get(&of.name) {
+                Some(&i) => {
+                    let alt = if let SourceKind::Invalid(_) = s.kind {
+                        self.static_uses.push((i, of.span.clone(), "`invalid`"));
+                        Alt::Invalid(i)
+                    } else {
+                        Alt::Ref(i)
+                    };
+                    (alt, self.random_types[i].clone())
+                }
+                None => {
+                    let msg = if self.states.contains_key(&of.name) {
+                        format!(
+                            "`{}` is a state; `one of {}` draws from a state",
+                            of.name, of.name
+                        )
+                    } else {
+                        format!("`{}` is not a `random` definition", of.name)
+                    };
+                    self.error(of.span.clone(), msg);
+                    return None;
+                }
+            },
+            SourceKind::Text => (Alt::Text, Ty::Text),
+            SourceKind::TextLength(lo, hi) => {
+                (Alt::TextLength(*lo as usize, *hi as usize), Ty::Text)
+            }
+            SourceKind::Matching(re, span) => match pattern::parse(re) {
+                Ok(node) => {
+                    let full = regex::Regex::new(&format!("^(?:{re})$"))
+                        .expect("the dialect is a subset of the regex crate's");
+                    (Alt::Matching(node, full), Ty::Text)
+                }
+                Err(e) => {
+                    let at = span.start + e.at;
+                    self.error(at..at + e.len.max(1), e.message);
+                    return None;
+                }
+            },
+            SourceKind::Integer(lo, hi) => (Alt::Integer(*lo, *hi), Ty::Num),
+            SourceKind::Duration((lo, lu), (hi, hu)) => {
+                let millis = |n: i64, u: DurationUnit| n.checked_mul(u.millis() as i64);
+                match (millis(*lo, *lu), millis(*hi, *hu)) {
+                    (Some(lo), Some(hi)) => {
+                        let step = lu.min(hu).millis() as i64;
+                        (Alt::Duration { lo, hi, step }, Ty::Duration)
+                    }
+                    _ => {
+                        self.error(s.span.clone(), "this duration is too long");
+                        return None;
+                    }
+                }
+            }
+            SourceKind::OneOf(state) => match self.states.get(&state.name).cloned() {
+                Some(st) => match self.element(&st) {
+                    Some(elem) => (Alt::OneOf(state.name.clone()), elem),
+                    None => {
+                        let found = self.describe(&st);
+                        self.error(
+                            state.span.clone(),
+                            format!(
+                                "`one of` needs a map or a set, but `{}` is {found}",
+                                state.name
+                            ),
+                        );
+                        return None;
+                    }
+                },
+                None => {
+                    let msg = if self.randoms.contains_key(&state.name) {
+                        format!(
+                            "`{}` is a `random` definition; `one of` draws from a state, and `earlier {}` reuses drawn values",
+                            state.name, state.name
+                        )
+                    } else {
+                        format!("`{}` is not a state", state.name)
+                    };
+                    self.error(state.span.clone(), msg);
+                    return None;
+                }
+            },
+            SourceKind::Literal(e) => {
+                let (v, ty) = match &e.kind {
+                    ExprKind::Str(parts) => (
+                        Value::Text(
+                            parts
+                                .iter()
+                                .map(|p| match p {
+                                    StrPart::Lit(s) => s.as_str(),
+                                    StrPart::Interp(_) => unreachable!("parsed without `{{…}}`"),
+                                })
+                                .collect(),
+                        ),
+                        Ty::Text,
+                    ),
+                    ExprKind::Num(n) => (Value::Num(*n), Ty::Num),
+                    ExprKind::Bool(b) => (Value::Bool(*b), Ty::Bool),
+                    ExprKind::Null => (Value::Null, self.fresh()),
+                    _ => {
+                        self.error(
+                            e.span.clone(),
+                            "a literal generator is text, an integer, `true`, `false` or `null`",
+                        );
+                        return None;
+                    }
+                };
+                (Alt::Literal(v), ty)
+            }
+            SourceKind::Absent => unreachable!("handled by `alternatives`"),
+            SourceKind::Object { spread, fields } => {
+                let mut types = BTreeMap::new();
+                let mut checked = Vec::new();
+                let mut ok = true;
+                for (i, f) in fields.iter().enumerate() {
+                    if fields[..i].iter().any(|g| g.key == f.key) {
+                        self.error(
+                            f.key_span.clone(),
+                            format!("the field \"{}\" appears twice", f.key),
+                        );
+                        ok = false;
+                        continue;
+                    }
+                    let ty = self.fresh();
+                    let (alts, complete) =
+                        self.alternatives(&f.alts, &ty, &format!("\"{}\"", f.key), true);
+                    ok &= complete;
+                    if !alts.is_empty() && alts.iter().all(|a| matches!(a, Alt::Absent)) {
+                        self.error(
+                            f.key_span.clone(),
+                            format!(
+                                "\"{}\" is always left out; write it only if it can be present",
+                                f.key
+                            ),
+                        );
+                    }
+                    types.insert(f.key.clone(), ty);
+                    checked.push((f.key.clone(), alts));
+                }
+                let ty = self.new_record(types);
+                let spread = match spread {
+                    Some(name) => match self.randoms.get(&name.name) {
+                        Some(&j) => {
+                            let Ty::Record(r) = ty else { unreachable!() };
+                            self.spreads.push((r, j, name.span.clone()));
+                            Some(j)
+                        }
+                        None => {
+                            self.error(
+                                name.span.clone(),
+                                format!("`{}` is not a `random` definition", name.name),
+                            );
+                            return None;
+                        }
+                    },
+                    None => None,
+                };
+                if !ok {
+                    return None;
+                }
+                (
+                    Alt::Object {
+                        spread,
+                        fields: checked,
+                    },
+                    ty,
+                )
+            }
+            SourceKind::List {
+                element,
+                unique,
+                lo,
+                hi,
+            } => {
+                if let SourceKind::Absent = element.kind {
+                    self.error(element.span.clone(), "a list's elements cannot be `absent`");
+                    return None;
+                }
+                let (alt, ty) = self.generator(element)?;
+                if let Some(Unique::By(f)) = unique {
+                    self.unique_fields
+                        .push((ty.clone(), f.clone(), s.span.clone()));
+                }
+                (
+                    Alt::List {
+                        element: Box::new(alt),
+                        unique: unique.clone(),
+                        lo: *lo as usize,
+                        hi: *hi as usize,
+                    },
+                    Ty::List(Box::new(ty)),
+                )
+            }
+        })
+    }
+
+    /// Checks what can only be checked once every `random` definition is: definitions that refer to
+    /// themselves, `...<random>` (whose fields are copied in) and `unique by`. Returns false when a
+    /// definition refers to itself, which makes the other checks meaningless.
+    fn generators(&mut self, randoms: &mut [RandomDef], names: &[Ident]) -> bool {
+        // Cycles through names, spreads, lists and objects; `earlier` may refer to itself.
+        fn refs(a: &Alt, out: &mut Vec<usize>) {
+            match a {
+                Alt::Ref(j) | Alt::Invalid(j) => out.push(*j),
+                Alt::Object { spread, fields } => {
+                    out.extend(spread);
+                    for (_, alts) in fields {
+                        alts.iter().for_each(|a| refs(a, out));
+                    }
+                }
+                Alt::List { element, .. } => refs(element, out),
+                _ => {}
+            }
         }
-        RandomDef { alts }
+        let edges: Vec<Vec<usize>> = randoms
+            .iter()
+            .map(|r| {
+                let mut out = Vec::new();
+                r.alts.iter().for_each(|a| refs(a, &mut out));
+                out
+            })
+            .collect();
+        let mut cyclic = vec![false; randoms.len()];
+        for start in 0..randoms.len() {
+            let mut stack = edges[start].clone();
+            let mut seen = vec![false; randoms.len()];
+            while let Some(j) = stack.pop() {
+                if j == start {
+                    cyclic[start] = true;
+                    break;
+                }
+                if !std::mem::replace(&mut seen[j], true) {
+                    stack.extend(&edges[j]);
+                }
+            }
+        }
+        for (i, name) in names.iter().enumerate() {
+            if cyclic[i] {
+                self.error(
+                    name.span.clone(),
+                    format!(
+                        "`{}` refers to itself; a `random` definition cannot be recursive",
+                        name.name
+                    ),
+                );
+            }
+        }
+        if cyclic.iter().any(|c| *c) {
+            return false;
+        }
+
+        // `...<random>` copies the fields of a definition that draws one object.
+        fn flatten(i: usize, randoms: &mut [RandomDef], done: &mut [bool], bad: &mut Vec<usize>) {
+            if done[i] {
+                return;
+            }
+            done[i] = true;
+            let mut alts = std::mem::take(&mut randoms[i].alts);
+            for a in &mut alts {
+                flatten_alt(a, randoms, done, bad);
+            }
+            randoms[i].alts = alts;
+        }
+        fn flatten_alt(
+            a: &mut Alt,
+            randoms: &mut [RandomDef],
+            done: &mut [bool],
+            bad: &mut Vec<usize>,
+        ) {
+            match a {
+                Alt::Object { spread, fields } => {
+                    for (_, alts) in fields.iter_mut() {
+                        for a in alts {
+                            flatten_alt(a, randoms, done, bad);
+                        }
+                    }
+                    if let Some(j) = spread.take() {
+                        flatten(j, randoms, done, bad);
+                        match randoms[j].alts.as_slice() {
+                            [Alt::Object { fields: theirs, .. }] => {
+                                let mut merged: Vec<(String, Vec<Alt>)> = theirs
+                                    .iter()
+                                    .filter(|(k, _)| !fields.iter().any(|(f, _)| f == k))
+                                    .cloned()
+                                    .collect();
+                                merged.append(fields);
+                                *fields = merged;
+                            }
+                            _ => bad.push(j),
+                        }
+                    }
+                }
+                Alt::List { element, .. } => flatten_alt(element, randoms, done, bad),
+                _ => {}
+            }
+        }
+        let mut done = vec![false; randoms.len()];
+        let mut bad = Vec::new();
+        for i in 0..randoms.len() {
+            flatten(i, randoms, &mut done, &mut bad);
+        }
+        for (r, j, span) in std::mem::take(&mut self.spreads) {
+            if self.incomplete_randoms.contains(&j) {
+                continue;
+            }
+            if bad.contains(&j) {
+                self.error(
+                    span,
+                    format!("`...{}` copies the fields of one object, but `{}` does not draw exactly one object", names[j].name, names[j].name),
+                );
+                continue;
+            }
+            if let Ty::Record(theirs) = self.resolve(&self.random_types[j].clone()) {
+                let mine = self.fields_of(r);
+                for (k, t) in self.fields_of(theirs) {
+                    if !mine.contains_key(&k) {
+                        let f = self.field(r, &k);
+                        self.unify(&f, &t);
+                    }
+                }
+            }
+        }
+
+        for (ty, field, span) in std::mem::take(&mut self.unique_fields) {
+            let has = match self.resolve(&ty) {
+                Ty::Record(r) => self.fields_of(r).contains_key(&field),
+                _ => false,
+            };
+            if !has {
+                self.error(
+                    span,
+                    format!("`unique by \"{field}\"` needs elements that are objects with the field \"{field}\""),
+                );
+            }
+        }
+
+        true
+    }
+
+    /// Checks that the definitions `in` and `invalid` use do not depend on the test case.
+    fn static_definitions(&mut self, randoms: &[RandomDef], names: &[Ident]) {
+        fn dynamic(a: &Alt, randoms: &[RandomDef]) -> Option<&'static str> {
+            match a {
+                Alt::Earlier(_) => Some("`earlier`"),
+                Alt::OneOf(_) => Some("`one of`"),
+                Alt::Invalid(_) => Some("`invalid`"),
+                Alt::Ref(j) => randoms[*j].alts.iter().find_map(|a| dynamic(a, randoms)),
+                Alt::Object { fields, .. } => fields
+                    .iter()
+                    .find_map(|(_, alts)| alts.iter().find_map(|a| dynamic(a, randoms))),
+                Alt::List { element, .. } => dynamic(element, randoms),
+                _ => None,
+            }
+        }
+        for (j, span, what) in std::mem::take(&mut self.static_uses) {
+            if let Some(why) = randoms[j].alts.iter().find_map(|a| dynamic(a, randoms)) {
+                self.error(
+                    span,
+                    format!("{what} needs a definition whose values do not depend on the test case, but `{}` uses {why}", names[j].name),
+                );
+            }
+        }
     }
 
     /// The type of what is `in` a value of type `ty`: a set's elements or a map's keys. A type not known yet
@@ -1105,7 +1680,7 @@ impl Checker {
     fn element(&mut self, ty: &Ty) -> Option<Ty> {
         match self.resolve(ty) {
             Ty::Map(k, _) => Some(*k),
-            Ty::Set(e) => Some(*e),
+            Ty::Set(e) | Ty::List(e) => Some(*e),
             Ty::Var(_) => {
                 let key = self.fresh();
                 let map = Ty::Map(Box::new(key.clone()), Box::new(self.fresh()));
@@ -1140,21 +1715,36 @@ impl Checker {
                     ),
                 );
             }
-            let ty = match self.randoms.get(&p.from.name) {
+            let from = match p.from.as_slice() {
+                [
+                    Source {
+                        kind: SourceKind::Ref(from),
+                        ..
+                    },
+                ] => from,
+                _ => {
+                    let key = (name.name.clone(), p.name.name.clone());
+                    let i = self.inline_randoms[&key];
+                    checked_params.push((p.name.name.clone(), i));
+                    param_types.insert(p.name.name.clone(), self.random_types[i].clone());
+                    continue;
+                }
+            };
+            let ty = match self.randoms.get(&from.name) {
                 Some(&i) => {
                     checked_params.push((p.name.name.clone(), i));
                     self.random_types[i].clone()
                 }
                 None => {
-                    let msg = if self.states.contains_key(&p.from.name) {
+                    let msg = if self.states.contains_key(&from.name) {
                         format!(
-                            "`{}` is a state; arguments are drawn from `random` definitions",
-                            p.from.name
+                            "`{}` is a state; arguments are drawn from `random` definitions, and `one of {}` draws from a state",
+                            from.name, from.name
                         )
                     } else {
-                        format!("`{}` is not a `random` definition", p.from.name)
+                        format!("`{}` is not a `random` definition", from.name)
                     };
-                    self.error(p.from.span.clone(), msg);
+                    self.error(from.span.clone(), msg);
                     self.fresh()
                 }
             };
@@ -1192,7 +1782,7 @@ impl Checker {
                             states: false,
                             context: "a request, which is built from the action's arguments",
                         };
-                        request = self.request(r, &request_scope);
+                        request = self.request(r, &request_scope, &name.name);
                     }
                 }
                 StmtKind::Expect(_) | StmtKind::When(..) | StmtKind::Otherwise(_) => {
@@ -1604,6 +2194,10 @@ impl Checker {
             Update::Put(x, k, _) | Update::Remove(x, k) | Update::Insert(x, k) => {
                 (x.clone(), Some(format::expr(k)))
             }
+            Update::PutField(x, k, path, _) => (
+                x.clone(),
+                Some(format!("{}{}", format::expr(k), path.join("."))),
+            ),
         };
         for (i, (u, span)) in new.iter().enumerate() {
             let (state, k) = key(u);
@@ -1622,7 +2216,7 @@ impl Checker {
         }
     }
 
-    fn request(&mut self, r: &Request, scope: &Scope) -> Option<HttpRequest> {
+    fn request(&mut self, r: &Request, scope: &Scope, action: &str) -> Option<HttpRequest> {
         if !self.ports.contains(&r.port.name) {
             let known = self
                 .ports
@@ -1653,6 +2247,7 @@ impl Checker {
                 self.json(b, scope, None);
             } else {
                 let ty = self.infer(b, scope);
+                self.body_types.push((action.to_string(), ty.clone()));
                 self.wire(ty, b);
             }
         }
@@ -1660,6 +2255,7 @@ impl Checker {
             method: method.name.clone(),
             path: path.clone(),
             body: body.clone(),
+            json: body.as_ref().is_some_and(is_json),
             port: r.port.name.clone(),
         })
     }
@@ -1700,6 +2296,24 @@ impl Checker {
                 self.error(field.span.clone(), msg);
                 continue;
             };
+            // `any <name>` as a field's whole value binds it, with the field's type (ADR 0028).
+            if let ExprKind::Any(id) = &value.kind {
+                if bound.iter().any(|(n, _, _)| *n == id.name) {
+                    self.error(
+                        id.span.clone(),
+                        format!("`{}` is bound twice in this rule", id.name),
+                    );
+                } else {
+                    let ty = match field_ty {
+                        FieldType::Integer => Ty::Num,
+                        FieldType::Body => Ty::Text,
+                    };
+                    bound.push((id.name.clone(), ty, id.span.clone()));
+                    self.no_shadowing(&bound[bound.len() - 1..], params);
+                }
+                out.push((field.name.clone(), value.clone()));
+                continue;
+            }
             if *field_ty == FieldType::Body && is_json(value) {
                 let before = bound.len();
                 self.json(value, scope, Some(bound));
@@ -1725,10 +2339,16 @@ impl Checker {
                 continue;
             }
             let ty = self.infer(value, scope);
-            let want = match field_ty {
-                FieldType::Integer => Ty::Num,
-                FieldType::Body => Ty::Text,
-            };
+            if *field_ty == FieldType::Body {
+                // Text, or an object or a list compared as JSON (ADR 0028); decided once types are known.
+                self.deferred.push(Deferred::Body {
+                    ty,
+                    span: value.span.clone(),
+                });
+                out.push((field.name.clone(), value.clone()));
+                continue;
+            }
+            let want = Ty::Num;
             if !self.unify(&ty, &want) {
                 let (want, found) = (self.describe(&want), self.describe(&ty));
                 self.error(
@@ -1973,7 +2593,18 @@ impl Checker {
     /// collected there.
     fn json(&mut self, e: &Expr, scope: &Scope, mut bound: Option<&mut Vec<(String, Ty, Span)>>) {
         match &e.kind {
-            ExprKind::Object { fields, .. } => {
+            ExprKind::Object { fields, spread, .. } => {
+                if let Some(x) = spread {
+                    let ty = self.infer(x, scope);
+                    let object = self.new_record(BTreeMap::new());
+                    if !self.unify(&ty, &object) {
+                        let found = self.describe(&ty);
+                        self.error(
+                            x.span.clone(),
+                            format!("`...` copies the fields of an object, but this is {found}"),
+                        );
+                    }
+                }
                 for (i, f) in fields.iter().enumerate() {
                     if fields[..i].iter().any(|g| g.key == f.key) {
                         self.error(
@@ -2043,9 +2674,35 @@ impl Checker {
                             m.span.clone(),
                             Update::Put(x.clone(), (**k).clone(), value.clone()),
                         ),
+                        // Fields below a map's entry: `x[k]["status"]` (ADR 0028).
                         _ => {
-                            not_single(self, target.span.clone());
-                            return None;
+                            let mut path = Vec::new();
+                            let mut at = target;
+                            let base = loop {
+                                let ExprKind::Index(inner, key) = &at.kind else {
+                                    break None;
+                                };
+                                if let ExprKind::Name(x) = &inner.kind {
+                                    break Some((x, inner.span.clone(), key));
+                                }
+                                match &key.kind {
+                                    ExprKind::Str(parts) => match parts.as_slice() {
+                                        [StrPart::Lit(f)] => path.insert(0, f.clone()),
+                                        _ => break None,
+                                    },
+                                    _ => break None,
+                                }
+                                at = inner;
+                            };
+                            let Some((x, span, key)) = base else {
+                                not_single(self, target.span.clone());
+                                return None;
+                            };
+                            (
+                                x.clone(),
+                                span,
+                                Update::PutField(x.clone(), (**key).clone(), path, value.clone()),
+                            )
                         }
                     },
                     _ => {
@@ -2127,19 +2784,67 @@ impl Checker {
         match &e.kind {
             ExprKind::Num(_) => Ty::Num,
             ExprKind::Bool(_) => Ty::Bool,
-            ExprKind::List(_) => {
-                self.error(
-                    e.span.clone(),
-                    "lists can only be used in a service's `command`, or as a JSON array in a body",
-                );
-                self.fresh()
+            ExprKind::List(items) => {
+                let elem = self.fresh();
+                for item in items {
+                    let ty = self.infer(item, scope);
+                    if !self.unify(&elem, &ty) {
+                        let (a, b) = (self.describe(&elem), self.describe(&ty));
+                        self.error(
+                            item.span.clone(),
+                            format!("the elements of a list have one type; this list holds {a}, but this is {b}"),
+                        );
+                    }
+                }
+                Ty::List(Box::new(elem))
             }
-            ExprKind::Object { .. } | ExprKind::Null => {
-                self.error(
-                    e.span.clone(),
-                    "JSON values can only be used as a request's body, after `with body`, or as a response's `body` in an `expect` line",
-                );
-                self.fresh()
+            ExprKind::Null => self.fresh(),
+            ExprKind::Object {
+                spread,
+                fields,
+                rest,
+            } => {
+                if *rest {
+                    self.error(
+                        e.span.clone(),
+                        "`...` at the end allows other fields, which only a response's `body` pattern can do",
+                    );
+                }
+                let mut types = BTreeMap::new();
+                for (i, f) in fields.iter().enumerate() {
+                    if fields[..i].iter().any(|g| g.key == f.key) {
+                        self.error(
+                            f.key_span.clone(),
+                            format!("the field \"{}\" appears twice", f.key),
+                        );
+                    }
+                    let ty = self.infer(&f.value, scope);
+                    types.insert(f.key.clone(), ty);
+                }
+                if let Some(x) = spread {
+                    let ty = self.infer(x, scope);
+                    match self.resolve(&ty) {
+                        Ty::Record(r) => {
+                            for (k, t) in self.fields_of(r) {
+                                types.entry(k).or_insert(t);
+                            }
+                        }
+                        other => {
+                            let found = self.describe(&other);
+                            self.error(
+                                x.span.clone(),
+                                format!(
+                                    "`...` copies the fields of an object, but this is {found}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                self.new_record(types)
+            }
+            ExprKind::Each(b) => {
+                let body = self.binder(b, scope, "`for each`");
+                Ty::List(Box::new(body))
             }
             ExprKind::Any(_) => {
                 self.error(e.span.clone(), ANY_ONLY_IN_PATTERNS);
@@ -2244,6 +2949,46 @@ impl Checker {
             ExprKind::Index(m, k) => {
                 let mt = self.infer(m, scope);
                 let kt = self.infer(k, scope);
+                // A field of an object, by its name written out; an element of a list, by its position.
+                let field_name = match &k.kind {
+                    ExprKind::Str(parts) => match parts.as_slice() {
+                        [StrPart::Lit(s)] => Some(s.clone()),
+                        [] => Some(String::new()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match (self.resolve(&mt), &field_name) {
+                    (Ty::Record(r), Some(f)) => return self.field(r, f),
+                    (Ty::Record(_), None) => {
+                        self.error(
+                            k.span.clone(),
+                            "a field of an object is named in quotes, such as `order[\"items\"]`",
+                        );
+                        return self.fresh();
+                    }
+                    (Ty::List(elem), _) => {
+                        if !self.unify(&kt, &Ty::Num) {
+                            let found = self.describe(&kt);
+                            self.error(
+                                k.span.clone(),
+                                format!(
+                                    "a list's elements are numbered from 0, but this is {found}"
+                                ),
+                            );
+                        }
+                        return *elem;
+                    }
+                    (Ty::Var(_), Some(f)) => {
+                        let object = self.new_record(BTreeMap::new());
+                        self.unify(&mt, &object);
+                        let Ty::Record(r) = object else {
+                            unreachable!()
+                        };
+                        return self.field(r, f);
+                    }
+                    _ => {}
+                }
                 let (key, value) = (self.fresh(), self.fresh());
                 let map = Ty::Map(Box::new(key.clone()), Box::new(value.clone()));
                 if !self.unify(&mt, &map) {
@@ -2266,11 +3011,19 @@ impl Checker {
                 Ty::Bool
             }
             ExprKind::ForEach(b) => {
-                self.binder(b, scope, "`for each`");
+                let body = self.binder(b, scope, "`for each`");
+                self.condition_type(&body, &b.body, "`for each`");
                 Ty::Bool
             }
             ExprKind::Sum(b) => {
-                self.binder(b, scope, "`sum of`");
+                let body = self.binder(b, scope, "`sum of`");
+                if !self.unify(&body, &Ty::Num) {
+                    let found = self.describe(&body);
+                    self.error(
+                        b.body.span.clone(),
+                        format!("`sum of` needs integers, but this is {found}"),
+                    );
+                }
                 Ty::Num
             }
             ExprKind::Binary(op, l, r) => {
@@ -2285,6 +3038,24 @@ impl Checker {
                         if !self.unify(&lt, &rt) {
                             let (a, b) = (self.describe(&lt), self.describe(&rt));
                             self.error(e.span.clone(), format!("cannot compare {a} with {b}"));
+                        }
+                    }
+                    BinOp::In | BinOp::NotIn
+                        if matches!(&r.kind, ExprKind::Name(n) if self.randoms.contains_key(n)
+                            && !scope.params.contains_key(n)
+                            && !self.states.contains_key(n)) =>
+                    {
+                        // Membership: whether a value is one the definition can draw (ADR 0028).
+                        let ExprKind::Name(n) = &r.kind else {
+                            unreachable!()
+                        };
+                        let i = self.randoms[n];
+                        self.static_uses.push((i, r.span.clone(), "`in`"));
+                        let lt = self.infer(l, scope);
+                        let want = self.random_types[i].clone();
+                        if !self.unify(&lt, &want) {
+                            let (a, b) = (self.describe(&want), self.describe(&lt));
+                            self.error(l.span.clone(), format!("`{n}` draws {a}, but this is {b}"));
                         }
                     }
                     BinOp::In | BinOp::NotIn => {
@@ -2331,6 +3102,11 @@ impl Checker {
                                 span: e.span.clone(),
                             });
                         }
+                    }
+                    BinOp::Mul => {
+                        self.integer(l, scope, "`*`");
+                        self.integer(r, scope, "`*`");
+                        return Ty::Num;
                     }
                     BinOp::Add | BinOp::Sub => {
                         let word = format!("`{}`", op.as_str());
@@ -2382,9 +3158,9 @@ impl Checker {
         }
     }
 
-    /// Checks `for each` or `sum of`: the name ranges over a map's keys or a set's elements, and the body
-    /// is a condition or an integer.
-    fn binder(&mut self, b: &Binder, scope: &Scope, word: &str) {
+    /// Checks `for each`, `sum of` or a list of values: the name ranges over a map's keys, a set's elements
+    /// or a list's elements. Returns the type of the body.
+    fn binder(&mut self, b: &Binder, scope: &Scope, word: &str) -> Ty {
         let collection = self.infer(&b.collection, scope);
         let element = match self.element(&collection) {
             Some(t) => t,
@@ -2392,7 +3168,7 @@ impl Checker {
                 let found = self.describe(&collection);
                 self.error(
                     b.collection.span.clone(),
-                    format!("{word} needs a map or a set after `in`, but this is {found}"),
+                    format!("{word} needs a map, a set or a list after `in`, but this is {found}"),
                 );
                 self.fresh()
             }
@@ -2416,10 +3192,16 @@ impl Checker {
             states: scope.states,
             context: scope.context,
         };
-        if word == "`sum of`" {
-            self.integer(&b.body, &inner, word);
-        } else {
-            self.condition(&b.body, &inner, word);
+        self.infer(&b.body, &inner)
+    }
+
+    fn condition_type(&mut self, ty: &Ty, e: &Expr, word: &str) {
+        if !self.unify(ty, &Ty::Bool) {
+            let found = self.describe(ty);
+            self.error(
+                e.span.clone(),
+                format!("{word} needs a condition, but this is {found}"),
+            );
         }
     }
 

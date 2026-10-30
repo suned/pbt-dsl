@@ -1,7 +1,8 @@
 //! Generating text that matches a regular expression, for `text matching /…/`.
 //!
-//! Supports the subset specifications need: literals, escapes (`\d`, `\w`, `\s` and escaped punctuation),
-//! classes with ranges, `.`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, groups and `|`. `^` at the start and `$`
+//! Supports the subset specifications need: literals, escapes (`\d`, `\w`, `\s`, `\n`, `\r`, `\t` and
+//! escaped punctuation), classes with ranges, negated classes, `.`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`,
+//! groups and `|`. A negated class draws from the characters `text` draws, without those it excludes. `^` at the start and `$`
 //! at the end are allowed and change nothing, because the whole text always matches.
 //!
 //! Simpler values come first (ADR 0008): the first character of a class as written, the first alternative
@@ -246,6 +247,7 @@ impl Parser {
                 .collect(),
             's' => vec![' ', '\t', '\n'],
             'n' => vec!['\n'],
+            'r' => vec!['\r'],
             't' => vec!['\t'],
             c if c.is_ascii_punctuation() => vec![c],
             _ => return Err(self.error(&format!("`\\{c}` is not supported"))),
@@ -257,8 +259,9 @@ impl Parser {
     fn class(&mut self) -> Result<Node, Error> {
         let start = self.pos;
         self.bump();
-        if self.peek() == Some('^') {
-            return Err(self.error("negated classes `[^…]` are not supported"));
+        let negated = self.peek() == Some('^');
+        if negated {
+            self.bump();
         }
         let mut chars: Vec<char> = Vec::new();
         let mut first = true;
@@ -299,6 +302,18 @@ impl Parser {
                 chars.push(c);
             }
         }
+        if negated {
+            let rest: Vec<char> = TEXT_ALPHABET
+                .iter()
+                .copied()
+                .filter(|c| !chars.contains(c))
+                .collect();
+            if rest.is_empty() {
+                self.pos = start;
+                return Err(self.error("this class excludes every character"));
+            }
+            return Ok(Node::Chars(rest));
+        }
         Ok(Node::Chars(chars))
     }
 }
@@ -329,12 +344,16 @@ mod tests {
     }
 
     #[test]
+    fn negated_classes_draw_the_other_characters() {
+        let Node::Chars(chars) = parse(r"[^@ \t\r\n0-8]").unwrap() else {
+            panic!()
+        };
+        assert_eq!(chars[0], '9');
+        assert!(!chars.contains(&'@') && !chars.contains(&' '));
+    }
+
+    #[test]
     fn unsupported_syntax_is_reported_where_it_is() {
-        let e = parse("a[^b]").unwrap_err();
-        assert_eq!(
-            (e.at, e.message.as_str()),
-            (2, "negated classes `[^…]` are not supported")
-        );
         assert_eq!(parse("a+?").unwrap_err().at, 2);
         assert_eq!(parse("a^").unwrap_err().at, 1);
     }
@@ -342,7 +361,7 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn generated_text_matches_the_pattern(choices in proptest::collection::vec(proptest::num::u64::ANY, 0..200)) {
-            for re in ["[A-Za-z0-9_-]{1,64}", "(ab|c)+x?", r"\d{3}-\w*", "^a.b$", "[a-c]{2,}", r"\[[\]x-]\]"] {
+            for re in ["[A-Za-z0-9_-]{1,64}", "(ab|c)+x?", r"\d{3}-\w*", "^a.b$", "[a-c]{2,}", r"\[[\]x-]\]", r"[^@ \t\r\n]{1,64}@[^@]{1,35}"] {
                 let node = parse(re).unwrap();
                 let mut c = Choices::replay(&choices);
                 let mut s = String::new();

@@ -79,13 +79,17 @@ fn item(out: &mut String, kind: &ItemKind) {
             out.push_str(&format!("state {} = {}\n", name.name, expr(init)));
         }
         ItemKind::Random { name, sources } => {
-            let alts: Vec<String> = sources.iter().map(source).collect();
-            out.push_str(&format!("random {} = {}\n", name.name, alts.join(" or ")));
+            out.push_str(&random(&format!("random {} = ", name.name), sources));
+            out.push('\n');
+        }
+        ItemKind::Expect(e) => {
+            out.push_str(&expectation("expect ", e, 0));
+            out.push('\n');
         }
         ItemKind::Action { name, params, body } => {
             let params: Vec<String> = params
                 .iter()
-                .map(|p| format!("{} from {}", p.name.name, p.from.name))
+                .map(|p| format!("{} from {}", p.name.name, alternatives(&p.from)))
                 .collect();
             out.push_str(&format!("action {}({}) {{\n", name.name, params.join(", ")));
             block(out, body);
@@ -116,11 +120,17 @@ const ENTRY_ORDER: &[&str] = &[
     "ready_timeout",
 ];
 
+/// Generators separated by `or`, on one line.
+fn alternatives(sources: &[Source]) -> String {
+    sources.iter().map(source).collect::<Vec<_>>().join(" or ")
+}
+
 fn source(s: &Source) -> String {
     match &s.kind {
         SourceKind::Earlier(name) => format!("earlier {}", name.name),
         SourceKind::Text => "text".into(),
         SourceKind::Matching(re, _) => format!("text matching /{re}/"),
+        SourceKind::TextLength(lo, hi) => format!("text with length between {lo} and {hi}"),
         SourceKind::Integer(lo, hi) => format!("integer between {lo} and {hi}"),
         SourceKind::Duration((lo, lu), (hi, hu)) => format!(
             "duration between {lo}{} and {hi}{}",
@@ -128,7 +138,89 @@ fn source(s: &Source) -> String {
             hu.as_str()
         ),
         SourceKind::OneOf(name) => format!("one of {}", name.name),
+        SourceKind::Literal(e) => expr(e),
+        SourceKind::Absent => "absent".into(),
+        SourceKind::Ref(name) => name.name.clone(),
+        SourceKind::Invalid(name) => format!("invalid {}", name.name),
+        SourceKind::Object { spread, fields } => {
+            let mut parts: Vec<String> = spread.iter().map(|n| format!("...{}", n.name)).collect();
+            parts.extend(
+                fields
+                    .iter()
+                    .map(|f| format!("{}: {}", json_key(&f.key), alternatives(&f.alts))),
+            );
+            format!("{{{}}}", parts.join(", "))
+        }
+        SourceKind::List {
+            element,
+            unique,
+            lo,
+            hi,
+        } => {
+            let unique = match unique {
+                None => String::new(),
+                Some(Unique::Whole) => " unique".into(),
+                Some(Unique::By(f)) => format!(" unique by {}", json_key(f)),
+            };
+            format!(
+                "list of {}{unique} with length between {lo} and {hi}",
+                source(element)
+            )
+        }
     }
+}
+
+/// A `random` definition after `prefix`. When it is too long, each alternative after the first goes on a
+/// line of its own, starting with `or`, and an object that is still too long puts one field on each line.
+fn random(prefix: &str, sources: &[Source]) -> String {
+    let one = format!("{prefix}{}", alternatives(sources));
+    if fits(0, &one) {
+        return one;
+    }
+    let mut out = String::new();
+    for (i, s) in sources.iter().enumerate() {
+        let (lead, indent) = if i == 0 {
+            (prefix.to_string(), 0)
+        } else {
+            ("\n  or ".to_string(), 2)
+        };
+        let line = format!("{lead}{}", source(s));
+        if fits(indent, line.trim_start_matches('\n')) {
+            out.push_str(&line);
+        } else {
+            out.push_str(&lead);
+            out.push_str(&broken_source(s, indent));
+        }
+    }
+    out
+}
+
+/// An object generator with one field per line, the closing brace at `indent`; any other generator on one
+/// line.
+fn broken_source(s: &Source, indent: usize) -> String {
+    let SourceKind::Object { spread, fields } = &s.kind else {
+        return source(s);
+    };
+    let pad = " ".repeat(indent + 2);
+    let mut out = String::from("{\n");
+    if let Some(n) = spread {
+        out.push_str(&format!("{pad}...{},\n", n.name));
+    }
+    for f in fields {
+        let head = format!("{pad}{}: ", json_key(&f.key));
+        let line = format!("{head}{},", alternatives(&f.alts));
+        if fits(0, &line) || f.alts.len() != 1 {
+            out.push_str(&line);
+        } else {
+            out.push_str(&head);
+            out.push_str(&broken_source(&f.alts[0], indent + 2));
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(&" ".repeat(indent));
+    out.push('}');
+    out
 }
 
 /// The longest line the formatter writes before it breaks a line (ADR 0015).
@@ -249,17 +341,49 @@ fn expectation(prefix: &str, e: &Expect, indent: usize) -> String {
             format!("{prefix}{}", fields_line(true))
         };
     };
-    let where_ = format!("where {}", expr(w));
-    let one = format!("{main} {where_}");
+    let one = format!("{main} where {}", expr(w));
     if fits(indent, &one) {
         return one;
     }
-    let next = format!("\n{}{where_}", " ".repeat(indent + 2));
+    let next = format!(
+        "\n{}{}",
+        " ".repeat(indent + 2),
+        where_clause(w, indent + 2)
+    );
     if fits(indent, &main) {
         format!("{main}{next}")
     } else {
         format!("{prefix}{}{next}", fields_line(true))
     }
+}
+
+/// `where <condition>` on a line of its own at `indent`. When it is too long, each condition joined by `and`
+/// goes on a line of its own, starting with `and`.
+fn where_clause(w: &Expr, indent: usize) -> String {
+    let one = format!("where {}", expr(w));
+    if fits(indent, &one) {
+        return one;
+    }
+    fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match &e.kind {
+            ExprKind::Binary(BinOp::And, l, r) => {
+                conjuncts(l, out);
+                out.push(r);
+            }
+            _ => out.push(e),
+        }
+    }
+    let mut parts = Vec::new();
+    conjuncts(w, &mut parts);
+    if parts.len() == 1 {
+        return one;
+    }
+    let pad = " ".repeat(indent + 2);
+    let lines: Vec<String> = parts
+        .iter()
+        .map(|c| prec_expr(c, BinOp::And.precedence() + 1))
+        .collect();
+    format!("where {}", lines.join(&format!("\n{pad}and ")))
 }
 
 /// An effect line (ADR 0021). When it is too long, `where` moves to a line of its own, then a JSON value
@@ -322,12 +446,15 @@ fn effect(e: &Effect, indent: usize) -> String {
             line(true)
         };
     };
-    let where_ = format!("where {}", expr(w));
-    let one = format!("{main} {where_}");
+    let one = format!("{main} where {}", expr(w));
     if fits(indent, &one) {
         return one;
     }
-    let next = format!("\n{}{where_}", " ".repeat(indent + 2));
+    let next = format!(
+        "\n{}{}",
+        " ".repeat(indent + 2),
+        where_clause(w, indent + 2)
+    );
     if fits(indent, &main) {
         format!("{main}{next}")
     } else {
@@ -337,13 +464,41 @@ fn effect(e: &Effect, indent: usize) -> String {
 
 /// A JSON object with one field per line, the closing brace at `indent`.
 fn broken(e: &Expr, indent: usize) -> String {
-    let ExprKind::Object { fields, rest } = &e.kind else {
+    if let ExprKind::Each(b) = &e.kind {
+        // `[<body> for each …]`, with the body and its binder on a line of their own.
+        let pad = " ".repeat(indent + 2);
+        let line = format!("{pad}{} {}", prec_expr(&b.body, 1), binder(b));
+        let line = if fits(0, &line) {
+            line
+        } else {
+            format!("{pad}{} {}", broken(&b.body, indent + 2), binder(b))
+        };
+        return format!("[\n{line}\n{}]", " ".repeat(indent));
+    }
+    let ExprKind::Object {
+        spread,
+        fields,
+        rest,
+    } = &e.kind
+    else {
         return expr(e);
     };
     let pad = " ".repeat(indent + 2);
     let mut s = String::from("{\n");
+    if let Some(x) = spread {
+        s.push_str(&format!("{pad}...{},\n", prec_expr(x, POSTFIX)));
+    }
     for f in fields {
-        s.push_str(&format!("{pad}{}: {},\n", json_key(&f.key), expr(&f.value)));
+        let head = format!("{pad}{}: ", json_key(&f.key));
+        let line = format!("{head}{},", expr(&f.value));
+        if fits(0, &line) {
+            s.push_str(&line);
+        } else {
+            s.push_str(&head);
+            s.push_str(&broken(&f.value, indent + 2));
+            s.push(',');
+        }
+        s.push('\n');
     }
     if *rest {
         s.push_str(&format!("{pad}...\n"));
@@ -375,8 +530,8 @@ pub fn expr(e: &Expr) -> String {
 }
 
 const NOT: u8 = 3;
-const NEG: u8 = 6;
-const POSTFIX: u8 = 7;
+const NEG: u8 = 7;
+const POSTFIX: u8 = 8;
 
 fn precedence(e: &Expr) -> u8 {
     match &e.kind {
@@ -399,11 +554,20 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         ExprKind::EmptySet => "empty set".into(),
         ExprKind::Neg(inner) => format!("-{}", prec_expr(inner, NEG)),
         ExprKind::Any(name) => format!("any {}", name.name),
-        ExprKind::Object { fields, rest } => {
-            let mut parts: Vec<String> = fields
+        ExprKind::Object {
+            spread,
+            fields,
+            rest,
+        } => {
+            let mut parts: Vec<String> = spread
                 .iter()
-                .map(|f| format!("{}: {}", json_key(&f.key), expr(&f.value)))
+                .map(|x| format!("...{}", prec_expr(x, POSTFIX)))
                 .collect();
+            parts.extend(
+                fields
+                    .iter()
+                    .map(|f| format!("{}: {}", json_key(&f.key), expr(&f.value))),
+            );
             if *rest {
                 parts.push("...".into());
             }
@@ -412,6 +576,7 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         ExprKind::Count(inner) => format!("count({})", expr(inner)),
         ExprKind::ForEach(b) => format!("{} {}", prec_expr(&b.body, 1), binder(b)),
         ExprKind::Sum(b) => format!("sum of {} {}", prec_expr(&b.body, 1), binder(b)),
+        ExprKind::Each(b) => format!("[{} {}]", prec_expr(&b.body, 1), binder(b)),
         ExprKind::List(items) => {
             let items: Vec<String> = items.iter().map(expr).collect();
             format!("[{}]", items.join(", "))

@@ -6,6 +6,7 @@ use pbt_dsl::Spec;
 const KV_STORE: &str = include_str!("../../../corpus/kv-store/kv-store.pbt");
 const ACCOUNTS: &str = include_str!("../../../corpus/accounts/accounts.pbt");
 const ATTACHMENTS: &str = include_str!("../../../corpus/attachments/attachments.pbt");
+const ORDERS: &str = include_str!("../../../corpus/orders/orders.pbt");
 
 /// The rendered errors after replacing `from` with `to` in the specification `src`, named `name`.
 fn errors_in(name: &str, src: &str, from: &str, to: &str) -> String {
@@ -27,6 +28,65 @@ fn corpus_specifications_are_correct() {
     Spec::parse("kv-store.pbt", KV_STORE).unwrap();
     Spec::parse("accounts.pbt", ACCOUNTS).unwrap();
     Spec::parse("attachments.pbt", ATTACHMENTS).unwrap();
+    Spec::parse("orders.pbt", ORDERS).unwrap();
+}
+
+/// The first line of each error after replacing `from` with `to` in orders.pbt.
+fn orders_first_lines(from: &str, to: &str) -> Vec<String> {
+    errors_in("orders.pbt", ORDERS, from, to)
+        .lines()
+        .filter(|l| l.starts_with("orders.pbt:"))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn generator_errors() {
+    for (from, to, first_lines) in [
+        (
+            "random skus = text matching",
+            "random skus = absent or text matching",
+            &[
+                "orders.pbt:14:15: error: `absent` leaves a field out, so it can only be a field's value, as in `\"note\": absent or text`",
+            ][..],
+        ),
+        (
+            "random skus = text matching",
+            "random skus = earlier skus or text matching",
+            &[
+                "orders.pbt:44:44: error: `invalid` needs a definition whose values do not depend on the test case, but `orders` uses `earlier`",
+                "orders.pbt:46:21: error: `in` needs a definition whose values do not depend on the test case, but `orders` uses `earlier`",
+            ],
+        ),
+        (
+            "unique by \"sku\"",
+            "unique by \"code\"",
+            &[
+                "orders.pbt:31:12: error: `unique by \"code\"` needs elements that are objects with the field \"code\"",
+            ],
+        ),
+        (
+            "\"sku\": skus,",
+            "\"sku\": items,",
+            &[
+                "orders.pbt:15:8: error: `items` refers to itself; a `random` definition cannot be recursive",
+            ],
+        ),
+        (
+            "{...basics, \"shipping\": \"pickup\"}",
+            "{...skus, \"shipping\": \"pickup\"}",
+            &[
+                "orders.pbt:36:21: error: `...skus` copies the fields of one object, but `skus` does not draw exactly one object",
+            ],
+        ),
+        (
+            "list of items unique",
+            "list of absent unique",
+            &["orders.pbt:31:20: error: a list's elements cannot be `absent`"],
+        ),
+    ] {
+        assert_eq!(orders_first_lines(from, to), first_lines, "{to}");
+    }
 }
 
 fn attachments_errors(from: &str, to: &str) -> String {
@@ -139,7 +199,7 @@ fn rules_without_otherwise() {
 fn argument_from_a_state() {
     assert_eq!(
         errors("key from keys, value", "key from store, value"),
-        "kv-store.pbt:16:21: error: `store` is a state; arguments are drawn from `random` definitions\n   |\n16 | action put(key from store, value from values) {\n   |                     ^^^^^\n"
+        "kv-store.pbt:16:21: error: `store` is a state; arguments are drawn from `random` definitions, and `one of store` draws from a state\n   |\n16 | action put(key from store, value from values) {\n   |                     ^^^^^\n"
     );
 }
 
@@ -285,10 +345,10 @@ fn any_in_a_request() {
 }
 
 #[test]
-fn json_outside_a_body() {
+fn object_as_a_status() {
     assert_eq!(
         accounts_errors("    expect status 204\n", "    expect status {\"a\": 1}\n"),
-        "accounts.pbt:86:19: error: JSON values can only be used as a request's body, after `with body`, or as a response's `body` in an `expect` line\n   |\n86 |     expect status {\"a\": 1}\n   |                   ^^^^^^^^\n"
+        "accounts.pbt:86:19: error: `status` is an integer, but this is an object\n   |\n86 |     expect status {\"a\": 1}\n   |                   ^^^^^^^^\n"
     );
 }
 
@@ -375,7 +435,7 @@ fn invariant_line_that_is_not_a_condition() {
 fn for_each_over_an_integer() {
     assert_eq!(
         accounts_errors("for each id in balances = net", "for each id in net = net"),
-        "accounts.pbt:96:38: error: `sum of` needs a map or a set after `in`, but this is an integer\n   |\n96 |   sum of balances[id] for each id in net = net\n   |                                      ^^^\n"
+        "accounts.pbt:96:38: error: `sum of` needs a map, a set or a list after `in`, but this is an integer\n   |\n96 |   sum of balances[id] for each id in net = net\n   |                                      ^^^\n"
     );
 }
 

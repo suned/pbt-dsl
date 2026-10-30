@@ -83,7 +83,9 @@ def customer(value: object) -> None:
     text(c["name"], 1, 50)
     email = text(c["email"], 3, 100)
     local, _, domain = email.partition("@")
-    if not local or not domain or "@" in domain or any(ch in email for ch in " \t\r\n"):
+    if not 1 <= len(local) <= 64 or not 1 <= len(domain) <= 35 or "@" in domain:
+        raise invalid()
+    if any(ch in email for ch in " \t\r\n"):
         raise invalid()
 
 
@@ -122,12 +124,12 @@ def validate(order: object) -> dict:
     items(o["items"])
     if not isinstance(o["shipping"], str) or o["shipping"] not in SHIPPING:
         raise invalid()
-    needs_address = ("standard",) if VARIANT == "express-address" else ("standard", "express")
-    if o["shipping"] in needs_address:
-        if "address" not in o:
+    if o["shipping"] == "pickup":
+        if "address" in o:
             raise invalid()
-        address(o["address"])
     elif "address" in o:
+        address(o["address"])
+    elif o["shipping"] == "standard" or VARIANT != "express-address":
         raise invalid()
     if "note" in o:
         if VARIANT == "null-note":
