@@ -147,8 +147,14 @@ starting points, not recommendations.
 - **Settled state.** How a specification states what holds once every pending delivery has been made
   (ADR 0025), rather than after every action as invariants are checked
   ([ADR 0019](adr/0019-check-invariants-after-every-action.md)).
+  [ADR 0027](adr/0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md)
+  proposes settling as an action the framework chooses, after which such statements are checked.
 - **Contracts weaker than one service.** Deployments that intend less than behaving as one service: stale
   reads from a replica within a bound, sessions tied to one replica, eventual consistency (ADR 0025).
+  [ADR 0027](adr/0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md)
+  proposes, for eventual consistency, checking the set of responses the contract allows after every
+  action and convergence after settling. Open with it: how the framework knows a service whose
+  asynchrony is internal (a background thread) has settled.
 
 ## Protocol adapters
 
