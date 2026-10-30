@@ -159,6 +159,7 @@ corpus/              reference services with planted bugs, the framework's accep
   accounts/          bank accounts over HTTP with JSON bodies (Python), specified in accounts.pbt
   sessions/          session tokens that expire (Python), specified in sessions.pbt; needs a VM for its clock
   attachments/       blobs on disk and a webhook (Python), specified in attachments.pbt; its bugs show only in effects
+  orders/            orders as nested JSON documents (Python); its bugs need structured input, not yet specified
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

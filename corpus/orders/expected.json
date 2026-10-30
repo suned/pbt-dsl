@@ -1,0 +1,119 @@
+{
+  "service": "orders",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "empty-items": {
+      "description": "The items array may be empty, so an order of nothing is accepted with a total of 0.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "a", "email": "a@a"}, "items": [], "shipping": "pickup"}}
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {"status": 400, "body": {"error": "invalid_request"}},
+        "observed": {"status": 201, "body": {"id": 1, "status": "open", "total": 0}}
+      }
+    },
+    "ten-items": {
+      "description": "The items array may have at most 9 elements instead of 10, so an order at the limit is refused.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-000", "quantity": 1, "unit_price": 0}, {"sku": "AAA-001", "quantity": 1, "unit_price": 0}, {"sku": "AAA-002", "quantity": 1, "unit_price": 0}, {"sku": "AAA-003", "quantity": 1, "unit_price": 0}, {"sku": "AAA-004", "quantity": 1, "unit_price": 0}, {"sku": "AAA-005", "quantity": 1, "unit_price": 0}, {"sku": "AAA-006", "quantity": 1, "unit_price": 0}, {"sku": "AAA-007", "quantity": 1, "unit_price": 0}, {"sku": "AAA-008", "quantity": 1, "unit_price": 0}, {"sku": "AAA-009", "quantity": 1, "unit_price": 0}], "shipping": "pickup"}}
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {"status": 201, "body": {"id": "new", "status": "open", "total": 0}},
+        "observed": {"status": 400, "body": {"error": "invalid_request"}}
+      }
+    },
+    "bool-quantity": {
+      "description": "Booleans are accepted as integers, as Python's bool is an int, so a quantity of true counts as 1.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-000", "quantity": true, "unit_price": 0}], "shipping": "pickup"}}
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {"status": 400, "body": {"error": "invalid_request"}},
+        "observed": {"status": 201, "body": {"id": 1, "status": "open", "total": 0}}
+      }
+    },
+    "null-note": {
+      "description": "The note is trimmed before it is checked, so a note that is not text, such as null, crashes the request.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-000", "quantity": 1, "unit_price": 0}], "shipping": "pickup", "note": null}}
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {"status": 400, "body": {"error": "invalid_request"}},
+        "observed": {"status": 500, "body": {"error": "internal"}}
+      }
+    },
+    "express-address": {
+      "description": "Only standard shipping requires an address, so an express order without one is accepted.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-000", "quantity": 1, "unit_price": 0}], "shipping": "express"}}
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {"status": 400, "body": {"error": "invalid_request"}},
+        "observed": {"status": 201, "body": {"id": 1, "status": "open", "total": 0}}
+      }
+    },
+    "nested-extra": {
+      "description": "Fields that are not allowed are refused only at the top level of an order, so an item or a customer with an extra field is accepted.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-000", "quantity": 1, "unit_price": 0, "": 0}], "shipping": "pickup"}}
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {"status": 400, "body": {"error": "invalid_request"}},
+        "observed": {"status": 201, "body": {"id": 1, "status": "open", "total": 0}}
+      }
+    },
+    "byte-length": {
+      "description": "Text is measured in UTF-8 bytes instead of characters, so a name of 50 characters or fewer outside ASCII can be refused.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00\ud800\udc00", "email": "a@a"}, "items": [{"sku": "AAA-000", "quantity": 1, "unit_price": 0}], "shipping": "pickup"}}
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {"status": 201, "body": {"id": "new", "status": "open", "total": 0}},
+        "observed": {"status": 400, "body": {"error": "invalid_request"}}
+      }
+    },
+    "sorted-items": {
+      "description": "GET returns the items sorted by sku instead of in the order they were sent.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-001", "quantity": 1, "unit_price": 0}, {"sku": "AAA-000", "quantity": 1, "unit_price": 0}], "shipping": "pickup"}},
+        {"op": "get", "order": 1}
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {"status": 200, "body": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-001", "quantity": 1, "unit_price": 0}, {"sku": "AAA-000", "quantity": 1, "unit_price": 0}], "shipping": "pickup", "id": 1, "status": "open", "total": 0}},
+        "observed": {"status": 200, "body": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-000", "quantity": 1, "unit_price": 0}, {"sku": "AAA-001", "quantity": 1, "unit_price": 0}], "shipping": "pickup", "id": 1, "status": "open", "total": 0}}
+      }
+    },
+    "duplicate-sku": {
+      "description": "Items are not checked for repeated skus, so an order with the same sku twice is accepted.",
+      "violation": "response",
+      "minimal_case": [
+        {"op": "create", "order": {"customer": {"name": "a", "email": "a@a"}, "items": [{"sku": "AAA-000", "quantity": 1, "unit_price": 0}, {"sku": "AAA-000", "quantity": 1, "unit_price": 0}], "shipping": "pickup"}}
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {"status": 400, "body": {"error": "invalid_request"}},
+        "observed": {"status": 201, "body": {"id": 1, "status": "open", "total": 0}}
+      }
+    }
+  }
+}

@@ -76,7 +76,9 @@ starting points, not recommendations.
   `5xx`", belong here too: they matter once responses are not stated one by one, as with invalid inputs
   ([ADR 0019](adr/0019-check-invariants-after-every-action.md)). The framework already favours boundary
   values of integers on its own (ADR 0018); a specification cannot ask for them. Swarm testing was measured
-  and not adopted for now (ADR 0018).
+  and not adopted for now (ADR 0018). `corpus/orders` is the target: each of its bugs needs a request body with a
+  particular structure (an array at a length limit, a value of the wrong type, `null`, a field that is not
+  allowed, repeated elements, text outside ASCII).
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
