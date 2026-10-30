@@ -1,0 +1,251 @@
+{
+  "service": "deposits",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "duplicate-credit": {
+      "description": "A succeeded event for a deposit that has already succeeded adds its amount to the balance again, so a webhook delivered twice credits the deposit twice.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create",
+          "amount": 1
+        },
+        {
+          "op": "webhook",
+          "deposit": 0,
+          "type": "payment_intent.succeeded",
+          "event": "evt_a"
+        },
+        {
+          "op": "webhook",
+          "deposit": 0,
+          "type": "payment_intent.succeeded",
+          "event": "evt_a"
+        },
+        {
+          "op": "balance"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "status": 200,
+          "body": {
+            "balance": 1
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "balance": 2
+          }
+        }
+      }
+    },
+    "late-processing": {
+      "description": "A processing event sets the deposit's status to pending even when it is final, so a processing event delivered after the succeeded one moves the deposit back to pending.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create",
+          "amount": 1
+        },
+        {
+          "op": "webhook",
+          "deposit": 0,
+          "type": "payment_intent.succeeded",
+          "event": "evt_a"
+        },
+        {
+          "op": "webhook",
+          "deposit": 0,
+          "type": "payment_intent.processing",
+          "event": "evt_b"
+        },
+        {
+          "op": "get",
+          "deposit": 0
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "status": 200,
+          "body": {
+            "id": "dep_1",
+            "amount": 1,
+            "status": "succeeded"
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "id": "dep_1",
+            "amount": 1,
+            "status": "pending"
+          }
+        }
+      }
+    },
+    "unsigned-accepted": {
+      "description": "The webhook's signature is not checked, so a forged event is accepted.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "webhook",
+          "deposit": "a",
+          "type": "payment_intent.succeeded",
+          "event": "evt_a",
+          "signature": "wrong"
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 400,
+          "body": {
+            "error": "invalid_signature"
+          }
+        },
+        "observed": {
+          "status": 204,
+          "body": null
+        }
+      }
+    },
+    "retry-new-key": {
+      "description": "The retry after a failed call to the provider uses a new idempotency key, so when the first call was applied and its answer lost, the provider creates a second intent and the customer is charged twice.",
+      "violation": "invariant",
+      "minimal_case": [
+        {
+          "op": "create",
+          "amount": 1,
+          "provider": [
+            "applied-then-reset",
+            "accept"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "intents_per_deposit": {
+            "at_most": 1
+          }
+        },
+        "observed": {
+          "intents_per_deposit": 2
+        }
+      }
+    },
+    "declined-as-paid": {
+      "description": "A 402 from the provider is taken as a payment, so a declined deposit succeeds and is credited.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create",
+          "amount": 1,
+          "provider": [
+            "decline"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201,
+          "body": {
+            "id": "new",
+            "amount": 1,
+            "status": "failed"
+          }
+        },
+        "observed": {
+          "status": 201,
+          "body": {
+            "id": "new",
+            "amount": 1,
+            "status": "succeeded"
+          }
+        }
+      }
+    },
+    "ordered-event-ids": {
+      "description": "Events whose id sorts before the last one applied to the deposit are dropped as stale, which holds only while the provider issues event ids in order, as its sandbox does but its contract does not promise.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create",
+          "amount": 1
+        },
+        {
+          "op": "webhook",
+          "deposit": 0,
+          "type": "payment_intent.processing",
+          "event": "evt_b"
+        },
+        {
+          "op": "webhook",
+          "deposit": 0,
+          "type": "payment_intent.succeeded",
+          "event": "evt_a"
+        },
+        {
+          "op": "get",
+          "deposit": 0
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "status": 200,
+          "body": {
+            "id": "dep_1",
+            "amount": 1,
+            "status": "succeeded"
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "id": "dep_1",
+            "amount": 1,
+            "status": "pending"
+          }
+        }
+      }
+    },
+    "analytics-blocking": {
+      "description": "A failed call to analytics fails the request, so a deposit is answered with 500 while analytics is down.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create",
+          "amount": 1,
+          "analytics": "refused"
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201,
+          "body": {
+            "id": "new",
+            "amount": 1,
+            "status": "pending"
+          }
+        },
+        "observed": {
+          "status": 500,
+          "body": {
+            "error": "internal"
+          }
+        }
+      }
+    }
+  }
+}

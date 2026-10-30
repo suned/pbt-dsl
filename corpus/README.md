@@ -12,6 +12,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`attachments`](attachments/SPEC.md) | file effects, outbound connections, a webhook the framework imitates, a file written after the response | Python (stdlib) |
 | [`orders`](orders/SPEC.md) | structured and invalid input: nested objects, arrays, optional and conditional fields, fixed sets of values, text outside ASCII | Python (stdlib) |
 | [`canvases`](canvases/SPEC.md) | time per request, a fixed memory limit with a capacity in the model, an outbound call made in the background within a time | Python (stdlib) |
+| [`deposits`](deposits/SPEC.md) | a third-party dependency imitated from its contract: answers that matter, idempotency, faults, signed webhooks delivered at least once and in any order, a destination that is only allowed | Python (stdlib) |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -31,6 +32,14 @@ its bugs are caught only in a VM.
 ([ADR 0028](../docs/adr/0028-generate-structured-and-invalid-input.md)). Each of its bugs is reached only by
 a body with a particular structure, such as an array at its length limit, a boolean where an integer
 belongs, or `null` for an optional field.
+
+`deposits` is not yet specified. It is the target for imitating a dependency
+([ADR 0017](../docs/adr/0017-test-services-that-depend-on-other-services.md), proposed). Every one of its
+bugs passes the happy path, where the payment provider accepts every payment and delivers every event once,
+in order and signed. Each shows only when the provider does something else its contract allows: a webhook
+delivered twice or late, event ids out of order, a request applied and its answer lost, a decline, a
+forged webhook, or analytics that are down. Its self-check stands in for the provider with a local
+server that answers each call as the step says.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.
