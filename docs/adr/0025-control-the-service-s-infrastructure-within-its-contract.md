@@ -68,6 +68,7 @@ open is a **choice** in the test case's choice sequence (ADR 0008):
 | Network | delay, order, dropped connections, partitions |
 | Clock | an offset per machine, jumps |
 | Message queue | when a message is delivered, duplicates, order outside its ordering guarantee, redelivery, which consumer receives it |
+| Database | which earlier state an eventually consistent read returns, a conditional write that loses a race |
 | Process | restart, losing what it held in memory; pause |
 
 Every such choice **shrinks towards well-behaved infrastructure**: the first replica, delivered once, in
@@ -97,6 +98,52 @@ Where a piece of infrastructure can be had more than one way, the more precise w
 less precise kept as a check that the imitation matches the real thing, as ADR 0017 keeps running together
 alongside imitation.
 
+### The environment acts
+
+Infrastructure that delivers a message, a dependency that sends a webhook
+([ADR 0017](0017-test-services-that-depend-on-other-services.md)) and time that passes
+([ADR 0020](0020-time-in-the-dsl.md)) are one thing: **the environment acts on the service without a
+request from the specification**. Each is an action the framework draws between the specification's
+requests, wherever the model allows it, with its departures from good behaviour as choices that shrink.
+They are drawn, shrunk and reported by one mechanism, and the syntax for them should be one construct, not
+one per kind of infrastructure.
+
+### The first queue: SQS and SNS
+
+The first message queue the framework imitates (the second way) is **Amazon SQS, with SNS topics that fan
+out to queues**. It is what the first users' services use, and its protocol is small: HTTP with JSON
+bodies, and a handful of operations that client libraries use (sending, receiving, deleting and changing
+the visibility of messages on a queue; publishing to a topic). Every AWS SDK lets the endpoint be
+overridden, so a service reaches the imitation without changes to its code and without TLS (the open
+question on TLS to dependencies), and the framework already answers the service's name lookups
+(ADR 0021).
+
+Its contract, and so its choices:
+
+- **A standard queue** delivers at least once and in no particular order: a message may be delivered
+  again, and messages in any order.
+- **A message received and not deleted** becomes visible again when its visibility timeout ends, measured
+  on the service's clock, which the framework moves (ADR 0020). A consumer that is slower than the timeout
+  sees its message delivered to another consumer.
+- **A FIFO queue** delivers in order within a message group, and drops a message whose deduplication id was
+  seen within five minutes. The imitation enforces these, and departs only where they leave room.
+- **A topic** delivers each message to every queue subscribed to it, with the same choices on each.
+- **Long polling**: a receive that finds nothing waits for a message or its wait time. The framework
+  decides when the wait ends, as it decides delivery.
+
+The imitation implements this contract, not the behaviour of one SQS region on one day, and tests the
+service against everything the contract allows. Limits that SQS states (the size of a message, the number
+of messages in a batch) are part of the contract and enforced.
+
+### Databases
+
+A database is run, not imitated, at first (the third way): **DynamoDB Local** from its own image, run with
+the service as ADR 0017 runs a dependency. The framework controls its network and its clock, and restores
+it with the service between test cases. Imitating DynamoDB (the second way) is what would make its
+eventually consistent reads and its conditional writes choices, and is worth doing once a corpus entry
+shows bugs there; the part of its API that client libraries use (queries, condition expressions, indexes)
+is large.
+
 ### What the specification must be able to express
 
 How each of these is written is left to later ADRs, one per kind of infrastructure, each with a corpus
@@ -117,15 +164,17 @@ entry first (ADR 0004):
 
 ### Order of work
 
-1. **Replicas with routing as a choice.** Several processes of one service in one VM, sharing what the VM
+1. **SQS and SNS imitated by the framework**, with a corpus entry of two services that communicate through
+   a topic and a queue, and bugs that show only under duplicate, late or reordered delivery, or a
+   visibility timeout that ends before the consumer is done: a consumer that is not idempotent, one that
+   deletes the message before it has processed it, one that assumes an update never arrives before its
+   create. ADR 0017's dependencies come first, since the actions the environment starts are built there.
+2. **DynamoDB Local run with the service**, once services can run together (ADR 0017).
+3. **Replicas with routing as a choice.** Several processes of one service in one VM, sharing what the VM
    holds (a file, a database process), with each request routed to a replica the framework chooses. This
-   needs no concurrency and no new runtime machinery, and finds the bugs of state assumed shared. A corpus
-   entry with such bugs comes first.
-2. **A message queue imitated by the framework**, for a protocol small enough to implement, with a corpus
-   entry of two services and bugs that show only under duplicate, late or reordered delivery.
-3. **One VM per replica or service**, with clock offsets per machine, restarts and partitions, once
-   services can run together (ADR 0017).
-4. **Real infrastructure controlled from outside**, as a check of the imitations and for infrastructure
+   needs no concurrency, and finds the bugs of state assumed shared.
+4. **One VM per replica or service**, with clock offsets per machine, restarts and partitions.
+5. **Real infrastructure controlled from outside**, as a check of the imitations and for infrastructure
    not imitated.
 
 ## Consequences
@@ -144,6 +193,8 @@ entry first (ADR 0004):
   needs fresh entropy after a restore, or a saved state of its own.
 - Effects (ADR 0021) are collected from every machine, and each is reported with the machine that caused
   it. When requests overlap, effects can be attributed only to the requests together, not to one.
-- New open questions: where the topology is declared, which queue protocol comes first, how a
-  specification states what holds once the system has settled, and the contracts weaker than "behaves as
-  one service" that some deployments intend (stale reads from a replica, sessions tied to one replica).
+- If accepted, the open question on which queue protocol comes first is settled, by SQS and SNS. New
+  open questions: where the topology is declared, how a specification states what holds once the system
+  has settled, the contracts weaker than "behaves as one service" that some deployments intend (stale
+  reads from a replica, sessions tied to one replica), and how queue, topic and table names are kept in
+  step with a deployment described elsewhere, such as in Terraform.

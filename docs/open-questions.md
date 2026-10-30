@@ -54,6 +54,8 @@ starting points, not recommendations.
 - **Message queues.** Which broker protocol the framework imitates first (ADR 0025's second way): small
   ones (SQS over HTTP, NATS, Redis streams) or the ones services most use (AMQP, Kafka), and which part of
   each, as far as client libraries use it.
+  [ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md) proposes SQS with SNS
+  topics first, with DynamoDB Local run beside the service as the first database.
 
 ## PBT runtime
 
@@ -143,6 +145,14 @@ starting points, not recommendations.
 ## DSL
 
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
+- **Functions for providers' protocols.** A specification of a third-party API used as a fake
+  ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)) needs computations the model
+  language does not have, such as an HMAC signature over a webhook's body. Which functions, and whether
+  they are built in or come with an adapter.
+- **Checking a third-party specification against a sandbox.** A specification of a third-party API
+  (ADR 0017) can drift from the provider. Running it against the provider's sandbox or paper-trading
+  account would check what the sandbox does, with the cost of network access, credentials and a state
+  that cannot be reset between test cases.
 - **Weights and asked-for boundary values.** [ADR 0028](adr/0028-generate-structured-and-invalid-input.md)
   settles structured data, fixed sets of values, optional fields, lengths, invalid inputs and a rule over
   every response. Still open: weights on alternatives, and a specification asking for boundary values
@@ -201,15 +211,18 @@ starting points, not recommendations.
   request a service sends with `204 No Content`. A service that needs a real answer (an id from a payment
   service) needs one the specification states, or one an imitated dependency computes
   ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)). Related: checking the headers of
-  those requests, several requests on one connection, and faults (a timeout, a `5xx`, a refused
-  connection).
+  those requests, and several requests on one connection. ADR 0017 proposes faults (a timeout, a `5xx`, a
+  refused connection, a request applied and its answer lost) as choices within what an imitated
+  dependency allows, and webhooks and stream events as actions the dependency starts.
 - **Invariants over the environment.** Conditions on the files the service holds, checked after every
   action, such as "the data directory holds one file for each stored key". ADR 0021 states effects per
   request instead; whether invariants over the environment are also needed is open until a service needs
   them.
 - **Allowances for effects.** ADR 0021 is a closed world: every file a request writes must be expected by
   a line of the action. A service that writes logs or caches as a matter of course needs a line in every
-  action, unless the specification can allow such effects once for the service (`/var/log/...`).
+  action, unless the specification can allow such effects once for the service (`/var/log/...`). For
+  requests the service sends, ADR 0017 proposes declaring a destination as ignored (analytics, logging):
+  answered and never checked. Files are still open.
 - **CPU time.** [ADR 0030](adr/0030-resources-in-the-dsl.md) bounds the time a request takes and the
   memory a service may hold, not the CPU time it uses, totals over a run, or the number of CPUs it is
   given.
@@ -225,7 +238,9 @@ starting points, not recommendations.
 - **Topology.** Where the services, their replicas and the infrastructure between them are declared
   ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   in the specification, in a description of the deployment of its own, or imported from files a project
-  already has (Compose, Kubernetes manifests), so that it is not stated twice.
+  already has (Compose, Kubernetes manifests), so that it is not stated twice. A deployment described in
+  Terraform states cloud resources rather than how they are wired locally, so at most the names of
+  queues, topics and tables could be taken from it.
 - **Settled state.** How a specification states what holds once every pending delivery has been made
   (ADR 0025), rather than after every action as invariants are checked
   ([ADR 0019](adr/0019-check-invariants-after-every-action.md)).
@@ -247,7 +262,10 @@ starting points, not recommendations.
   ([ADR 0021](adr/0021-effects-in-the-dsl.md), [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)).
   [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) proposes Rust codecs that
   declare their fields and leave I/O to the framework. Protocols where the service speaks first, or that
-  keep a connection open across actions (WebSocket, server push), are not covered by it.
+  keep a connection open across actions (WebSocket, server push), are not covered by it. A dependency that
+  reports through such a connection, such as a broker's stream of order updates, needs one
+  ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)), and so does a session protocol
+  such as FIX.
 - **The form of a request template.** [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)
   proposes that an adapter declares its request syntax as a template the framework parses: fixed words,
   expression slots, choices from a fixed set and optional clauses, each mapped to a declared field, with
