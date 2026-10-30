@@ -42,6 +42,16 @@ starting points, not recommendations.
 
 - **Concurrency testing.** Whether to support parallel command execution with linearizability checking, and
   when.
+- **Finding small memory leaks.** A memory limit (ADR 0024, proposed) finds a leak only once it has
+  grown past the bound's slack within one test case, and the slack has to cover how collectors and
+  allocators hold memory. Bounding the change in memory per action does not help: the noise is per action,
+  so each action needs the slack, and a leak smaller than it passes every action however long the test
+  case runs. What can work is repetition: replay a cycle of actions that returns the model to the same
+  state (a put and a delete) many times, and look for memory that grows from one round to the next,
+  measured from a later round than the first, so that lazy initialisation and the allocator's high-water
+  mark have settled. The noise does not grow with the rounds; a leak does. Undecided: who chooses the
+  cycle (the framework, from the model's states, or the specification), how many rounds, how a trend is
+  told from a collector growing its heap, and what the report shows.
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that
   [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) requires, and how to replay a
