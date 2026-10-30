@@ -27,6 +27,9 @@ starting points, not recommendations.
   as an OCI image; how its dependencies are packaged is still open.
   [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md) proposes running them together or
   imitating them from their own specification.
+  [ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)
+  proposes treating each piece of infrastructure as choices within its contract: the framework is it,
+  imitates it, or runs it and controls it from outside.
 - **Local images.** How to test an image that is not in a registry (an OCI layout directory, or a local
   container daemon's images), so that developing a service does not require pushing it.
   [ADR 0010](adr/0010-package-suts-as-oci-images.md) reads images from a registry, and
@@ -37,11 +40,28 @@ starting points, not recommendations.
   (`SSL_CERT_FILE` and its equivalents per runtime), or not at all for runtimes that pin their roots.
 - **Resource measurement precision.** What "memory" means (RSS, peak, cgroup accounting), and how to keep
   measurement noise from causing flaky resource-bound failures.
+- **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
+  as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
+  several processes in one VM first, one VM each later. Replicas restored from one saved state share its
+  random-number state and so draw the same ids; each needs fresh entropy after a restore (vmgenid, or the
+  agent reseeding the kernel), or a saved state of its own.
+  Related: an offset per replica's clock, and restarting one replica.
+- **Message queues.** Which broker protocol the framework imitates first (ADR 0025's second way): small
+  ones (SQS over HTTP, NATS, Redis streams) or the ones services most use (AMQP, Kafka), and which part of
+  each, as far as client libraries use it.
 
 ## PBT runtime
 
 - **Concurrency testing.** Whether to support parallel command execution with linearizability checking, and
-  when.
+  when. Known options, from nearest to furthest: parallel branches after a sequential prefix, checked by
+  searching for an order of the requests that the model accepts (Wing and Gong, Porcupine), repeated
+  because a race shows only sometimes, also while shrinking; the framework choosing when the service's
+  requests and outbound answers are delivered (ADR 0025); pausing the service's threads at system calls
+  inside the guest and releasing them in a chosen order (probabilistic concurrency testing); and, as an
+  upper bound, a deterministic hypervisor. Undecided with it: drawing `one of` and `earlier` arguments
+  while the model's state depends on an order not yet known, attributing effects to requests that
+  overlap (ADR 0021), `now` within a parallel branch (ADR 0020), and reporting a request that never
+  completes as a deadlock. Replicas (ADR 0025) make in-process locks ineffective and race windows wider.
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that
   [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) requires, and how to replay a
@@ -120,11 +140,37 @@ starting points, not recommendations.
   action, unless the specification can allow such effects once for the service (`/var/log/...`).
 - **Contents that are not text.** ADR 0021 matches file contents and request bodies as UTF-8 text or JSON.
   Binary contents (images, archives, protocol buffers) match no pattern.
+- **Topology.** Where the services, their replicas and the infrastructure between them are declared
+  ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
+  in the specification, in a description of the deployment of its own, or imported from files a project
+  already has (Compose, Kubernetes manifests), so that it is not stated twice.
+- **Settled state.** How a specification states what holds once every pending delivery has been made
+  (ADR 0025), rather than after every action as invariants are checked
+  ([ADR 0019](adr/0019-check-invariants-after-every-action.md)).
+- **Contracts weaker than one service.** Deployments that intend less than behaving as one service: stale
+  reads from a replica within a bound, sessions tied to one replica, eventual consistency (ADR 0025).
 
 ## Protocol adapters
 
-- **Adapter interface.** The boundary between the runtime and adapters, so new protocols (gRPC, WebSocket)
-  can be added without changing the core.
+- **Adapter interface.** The boundary between the runtime and adapters, so new protocols (GraphQL, gRPC,
+  users' own) can be added without changing the core. The options are to describe protocols in the DSL or
+  to write adapters in native code. An adapter is used in both directions: to send requests and read
+  responses, and to read the requests the service sends and answer them
+  ([ADR 0021](adr/0021-effects-in-the-dsl.md), [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)).
+  [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) proposes Rust codecs that
+  declare their fields and leave I/O to the framework. Protocols where the service speaks first, or that
+  keep a connection open across actions (WebSocket, server push), are not covered by it.
+- **How a request is written for any protocol.** Today the parser holds HTTP's request grammar. If each
+  adapter brought its own grammar, every protocol would add syntax, and formatting and error messages would
+  differ between them. The direction discussed: one protocol-neutral request form over the fields an
+  adapter declares, as `expect` already is over its response fields
+  ([ADR 0012](adr/0012-syntax-of-the-dsl-version-1.md)), with HTTP's request line possibly kept as a form
+  of its own. Public syntax, so it needs an ADR the user accepts.
+- **Loading adapters the framework does not ship.** Built into a custom `pbt` from a crate, a separate
+  process speaking a message protocol (as language servers do), or a WebAssembly component. A process
+  allows any language and survives an adapter crashing; WebAssembly is sandboxed and deterministic but
+  needs more machinery. Dynamic libraries are ruled out by ADR 0026, if accepted. Best decided when there
+  is a real user protocol to load.
 - **Command-line programs as SUTs.** Whether the framework tests non-interactive command-line programs
   (one action per invocation: arguments, input and files in; exit status, output streams and file effects
   out) as well as network services, which would let `pbt` test itself. ADR 0003 allows only network
