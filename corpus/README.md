@@ -42,10 +42,8 @@ delivered twice or late, event ids out of order, a request applied and its answe
 forged webhook, or analytics that are down. Its self-check stands in for the provider with a local
 server that answers each call as the step says.
 
-`projects` is not yet specified. It is the target for GraphQL as a protocol
-([ADR 0033](../docs/adr/0033-graphql-in-the-dsl.md), proposed, on
-[ADR 0026](../docs/adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) and
-[ADR 0032](../docs/adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md)). It is the
+`projects` is specified over GraphQL ([ADR 0033](../docs/adr/0033-graphql-in-the-dsl.md)), checked against
+its `schema.graphql` when the specification is loaded. It is the
 first entry that is not Python with its standard library: it runs Apollo Server on Node, as services in
 production do, so that the adapter is checked against what a real GraphQL server sends. Its packages are
 installed from `package-lock.json` into `node_modules/`, which is not committed, by `npm ci`, which

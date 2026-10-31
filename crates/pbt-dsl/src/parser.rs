@@ -239,7 +239,9 @@ impl<'a> Parser<'a> {
                 });
             }
         } else {
-            Err(self.unexpected("`service`, `protocol`, `state`, `random`, `action`, `invariant` or `expect`"))
+            Err(self.unexpected(
+                "`service`, `protocol`, `state`, `random`, `action`, `invariant` or `expect`",
+            ))
         }
     }
 
@@ -703,7 +705,8 @@ impl<'a> Parser<'a> {
             self.expect_word("http")?;
             let http = protocol::adapter("http").expect("http is built in");
             let mut head = self.head(http.declaration())?.into_iter();
-            let (Some(HeadArg::Word(method)), Some(HeadArg::Expr(path))) = (head.next(), head.next())
+            let (Some(HeadArg::Word(method)), Some(HeadArg::Expr(path))) =
+                (head.next(), head.next())
             else {
                 unreachable!("http's head is a method and a path")
             };

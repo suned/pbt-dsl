@@ -1,6 +1,6 @@
 [package]
 name = "pbt-http"
-description = "Minimal HTTP/1.1 client used as the first protocol adapter"
+description = "HTTP/1.1 as a codec, used by the http protocol adapter (ADR 0026)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

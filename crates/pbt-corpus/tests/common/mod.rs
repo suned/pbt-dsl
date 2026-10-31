@@ -114,6 +114,33 @@ pub const CANVASES: Entry = Entry {
     },
 };
 
+/// projects: `anonymous` is `me` without a viewer, an `_invalid` action is the action it refuses, and
+/// projects and tasks are references.
+#[allow(dead_code)]
+pub const PROJECTS: Entry = Entry {
+    name: "projects",
+    references: &["project", "task", "a", "b"],
+    to_step: |call| {
+        let names: &[(&str, &str)] = &[
+            ("viewer", "viewer"),
+            ("email", "email"),
+            ("name", "name"),
+            ("project", "project"),
+            ("title", "title"),
+            ("assignee", "assignee"),
+            ("task", "task"),
+            ("a", "a"),
+            ("b", "b"),
+        ];
+        if call.action == "anonymous" {
+            let mut s = step("me", call, names);
+            s.args.insert("viewer".into(), serde_json::Value::Null);
+            return s;
+        }
+        step(call.action.trim_end_matches("_invalid"), call, names)
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names

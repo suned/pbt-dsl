@@ -181,7 +181,9 @@ pub struct Problem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     /// A value without fields, such as text or an integer.
-    Leaf { nullable: bool },
+    Leaf {
+        nullable: bool,
+    },
     /// An object. When `exact`, it always has exactly these fields; otherwise it has some of them.
     Object {
         nullable: bool,

@@ -145,8 +145,8 @@ starting points, not recommendations.
 ## DSL
 
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
-  [ADR 0033](adr/0033-graphql-in-the-dsl.md) proposes reading a GraphQL schema only to check documents,
-  variables and `data` patterns, not to draw values.
+  [ADR 0033](adr/0033-graphql-in-the-dsl.md) reads a GraphQL schema only to check documents, variables and
+  `data` patterns, not to draw values.
 - **Functions for providers' protocols.** A specification of a third-party API used as a fake
   ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)) needs computations the model
   language does not have, such as an HMAC signature over a webhook's body. Which functions, and whether

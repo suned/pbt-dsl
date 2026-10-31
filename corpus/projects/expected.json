@@ -18,7 +18,7 @@
         {
           "op": "two_projects",
           "viewer": "ada",
-          "a": 0,
+          "a": "project#0",
           "b": "none"
         }
       ],
@@ -65,9 +65,9 @@
         {
           "op": "add_task",
           "viewer": "ada",
-          "project": 0,
+          "project": "project#0",
           "title": "a",
-          "assignee": "a"
+          "assignee": "bob"
         }
       ],
       "failure": {
@@ -81,7 +81,7 @@
                 "title": "a",
                 "done": false,
                 "assignee": {
-                  "name": "a",
+                  "name": "bob",
                   "email": null
                 },
                 "project": {
@@ -113,7 +113,7 @@
                 "title": "a",
                 "done": false,
                 "assignee": {
-                  "name": "a",
+                  "name": "bob",
                   "email": null
                 },
                 "project": {
@@ -138,19 +138,19 @@
         {
           "op": "add_task",
           "viewer": "ada",
-          "project": 0,
+          "project": "project#0",
           "title": "a",
           "assignee": "ada"
         },
         {
           "op": "delete_project",
           "viewer": "ada",
-          "project": 0
+          "project": "project#0"
         },
         {
           "op": "get_task",
           "viewer": "ada",
-          "task": 0
+          "task": "task#0"
         }
       ],
       "failure": {
@@ -196,14 +196,14 @@
         {
           "op": "add_task",
           "viewer": "ada",
-          "project": 0,
+          "project": "project#0",
           "title": "a",
           "assignee": "ada"
         },
         {
           "op": "complete_task",
           "viewer": "ada",
-          "task": 0
+          "task": "task#0"
         }
       ],
       "failure": {

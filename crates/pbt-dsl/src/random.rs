@@ -683,7 +683,9 @@ mod tests {
     /// The `random` definitions of a specification, by name.
     fn defs(src: &str) -> Vec<RandomDef> {
         let file = crate::parser::parse(src).unwrap();
-        crate::check::check(&file, std::path::Path::new(".")).unwrap().randoms
+        crate::check::check(&file, std::path::Path::new("."))
+            .unwrap()
+            .randoms
     }
 
     const ORDERS: &str = include_str!("../../../corpus/orders/orders.pbt");

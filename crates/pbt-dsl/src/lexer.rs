@@ -15,7 +15,10 @@ pub enum Tok {
     Str(Vec<StrTok>),
     /// `"""…"""`, its text with the common indentation removed, and where each of its lines starts in the
     /// source (ADR 0033).
-    Raw { text: String, lines: Vec<usize> },
+    Raw {
+        text: String,
+        lines: Vec<usize>,
+    },
     /// A regular expression after `matching`, without its slashes.
     Regex(String),
     /// A `//` comment on a line of its own, with its text after the slashes.

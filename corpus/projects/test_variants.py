@@ -6,8 +6,8 @@ first disagree at the step and with the response that expected.json records.
 
 Each op sends one GraphQL operation with a fixed selection (OPERATIONS) as the step's `viewer`, or with no
 `Authorization` header when the viewer is null. Steps name projects and tasks by the step that created
-them: `"project": 0` is the project of the first `create_project`, and text is an id as it is, such as
-`"none"` for one never issued. A created id is "new" in an expected response: any id not returned before.
+them: `"project": "project#0"` is the project of the first `create_project`, `"task#0"` the task of the
+first `add_task`, and other text is an id as it is, such as `"none"` for one never issued. A created id is "new" in an expected response: any id not returned before.
 An error is compared by its `path` and `extensions` only, since SPEC.md leaves its message open.
 """
 
@@ -81,8 +81,10 @@ class Model:
         self.created: dict[str, list[str]] = {"project": [], "task": []}  # ids by creating step
         self.issued: set[str] = set()
 
-    def id(self, kind: str, ref: int | str) -> str:
-        return self.created[kind][ref] if isinstance(ref, int) else ref
+    def id(self, kind: str, ref: str) -> str:
+        if ref.startswith(f"{kind}#"):
+            return self.created[kind][int(ref.split("#")[1])]
+        return ref
 
     def own_project(self, viewer: str, id: str) -> dict | None:
         p = self.projects.get(id)
@@ -257,6 +259,11 @@ def replay(variant: str, case: list[dict]) -> tuple[int, dict, dict] | None:
 
 
 def step(op: str, viewer: str | None = "ada", **args: object) -> dict:
+    """A step; an integer project or task is the one created by that `create_project` or `add_task`."""
+    for kind, names in (("project", ("project", "a", "b")), ("task", ("task",))):
+        for n in names:
+            if isinstance(args.get(n), int):
+                args[n] = f"{kind}#{args[n]}"
     return {"op": op, "viewer": viewer, **args}
 
 

@@ -1146,7 +1146,11 @@ impl Checker {
         // The line applies to every response, so its fields are those every protocol used has.
         let decls: Vec<&Declaration> = used
             .iter()
-            .map(|p| protocol::adapter(p).expect("a known protocol").declaration())
+            .map(|p| {
+                protocol::adapter(p)
+                    .expect("a known protocol")
+                    .declaration()
+            })
             .collect();
         let mut every = decls[0].clone();
         every.name = protocol::names(used).replace('`', "");
@@ -2558,10 +2562,7 @@ impl Checker {
 
         let mut head = Vec::new();
         let mut constants: Vec<(String, String, &Expr)> = Vec::new();
-        let parts = decl
-            .head
-            .iter()
-            .filter(|p| !matches!(p, HeadPart::Word(_)));
+        let parts = decl.head.iter().filter(|p| !matches!(p, HeadPart::Word(_)));
         for (part, arg) in parts.zip(&r.head) {
             match (part, arg) {
                 (HeadPart::Choice { name, .. }, HeadArg::Word(w)) => {
@@ -2615,7 +2616,10 @@ impl Checker {
         let mut fields = Vec::new();
         let mut json = Vec::new();
         for (name, value) in &r.with {
-            if fields.iter().any(|(f, _, _): &(String, FieldType, Expr)| *f == name.name) {
+            if fields
+                .iter()
+                .any(|(f, _, _): &(String, FieldType, Expr)| *f == name.name)
+            {
                 self.error(name.span.clone(), format!("`{}` is given twice", name.name));
                 continue;
             }
@@ -2645,12 +2649,12 @@ impl Checker {
         let settings = self.settings_of(&decl.name);
         fn keys(e: &Expr) -> Option<Vec<&str>> {
             match &e.kind {
-            ExprKind::Object {
-                spread: None,
-                fields,
-                ..
-            } => Some(fields.iter().map(|f| f.key.as_str()).collect()),
-            _ => None,
+                ExprKind::Object {
+                    spread: None,
+                    fields,
+                    ..
+                } => Some(fields.iter().map(|f| f.key.as_str()).collect()),
+                _ => None,
             }
         }
         let checked = adapter.check(
@@ -2673,15 +2677,17 @@ impl Checker {
                     .iter()
                     .find(|(n, _, _)| n == slot)
                     .map(|(_, _, e)| constant_span(e, at.clone())),
-                Place::Field { name, key } => r.with.iter().find(|(n, _)| n.name == *name).map(
-                    |(n, v)| match (&v.kind, key) {
-                        (ExprKind::Object { fields, .. }, Some(key)) => fields
-                            .iter()
-                            .find(|f| f.key == *key)
-                            .map_or(v.span.clone(), |f| f.key_span.clone()),
-                        _ => n.span.start..v.span.end,
-                    },
-                ),
+                Place::Field { name, key } => {
+                    r.with.iter().find(|(n, _)| n.name == *name).map(|(n, v)| {
+                        match (&v.kind, key) {
+                            (ExprKind::Object { fields, .. }, Some(key)) => fields
+                                .iter()
+                                .find(|f| f.key == *key)
+                                .map_or(v.span.clone(), |f| f.key_span.clone()),
+                            _ => n.span.start..v.span.end,
+                        }
+                    })
+                }
                 Place::Setting(s) => self
                     .setting_spans
                     .get(&(decl.name.clone(), s.clone()))
@@ -2794,13 +2800,15 @@ impl Checker {
             ) => {
                 for f in fields {
                     match selected.iter().find(|(k, _)| *k == f.key) {
-                        Some((_, inner)) => self.shape(&f.value, inner, &format!("{path}.{}", f.key)),
+                        Some((_, inner)) => {
+                            self.shape(&f.value, inner, &format!("{path}.{}", f.key))
+                        }
                         None => self.error(
                             f.key_span.clone(),
                             format!(
-                                "the document selects no \"{}\" in `{path}`; it selects {}",
+                                "the document selects no `{}` in `{path}`; it selects {}",
                                 f.key,
-                                protocol::names(selected.iter().map(|(k, _)| format!("\"{k}\"")))
+                                protocol::names(selected.iter().map(|(k, _)| k.as_str()))
                             ),
                         ),
                     }
@@ -2815,7 +2823,7 @@ impl Checker {
                         e.span.clone(),
                         format!(
                             "the document also selects {} in `{path}`, so this object never matches; add {}, or end it with `...`",
-                            protocol::names(missing.iter().map(|k| format!("\"{k}\""))),
+                            protocol::names(&missing),
                             if missing.len() == 1 { "it" } else { "them" }
                         ),
                     );
@@ -2834,7 +2842,9 @@ impl Checker {
                 };
                 self.error(
                     e.span.clone(),
-                    format!("`{path}` is {kind} in the document's selection, but this is {written}"),
+                    format!(
+                        "`{path}` is {kind} in the document's selection, but this is {written}"
+                    ),
                 );
             }
             _ => {}

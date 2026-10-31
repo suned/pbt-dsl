@@ -84,7 +84,8 @@ mod tests {
 
     #[test]
     fn parses_status_headers_and_body() {
-        let r = parse_response(b"HTTP/1.0 404 Not Found\r\nContent-Length: 2\r\nX-A: b\r\n\r\nno").unwrap();
+        let r = parse_response(b"HTTP/1.0 404 Not Found\r\nContent-Length: 2\r\nX-A: b\r\n\r\nno")
+            .unwrap();
         assert_eq!(
             r,
             Response {

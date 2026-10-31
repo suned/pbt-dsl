@@ -735,6 +735,14 @@ mod tests {
     }
 
     #[test]
+    fn raw_text_and_protocol_blocks() {
+        let src = "protocol graphql {\n  schema = \"s.graphql\"\n}\n\naction a() {\n  request graphql \"\"\"\n        query {\n          me { name }\n        }\n  \"\"\" on api with variables {\"x\": 1}\n  expect errors [{\"path\": [\"me\"], ...}, ...]\n}\n";
+        let want = "protocol graphql {\n  schema = \"s.graphql\"\n}\n\naction a() {\n  request graphql \"\"\"\n    query {\n      me { name }\n    }\n  \"\"\" on api with variables {\"x\": 1}\n  expect errors [{\"path\": [\"me\"], ...}, ...]\n}\n";
+        assert_eq!(fmt(src), want);
+        assert_eq!(fmt(want), want);
+    }
+
+    #[test]
     fn messy_input_becomes_canonical() {
         let messy = "// A store.\nservice s{port api=1 image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){request http PUT \"/kv/{key}\" on api with body key\nwhen key in a->expect status 200,body \"\"\n// New keys.\notherwise->expect status 201\nafterwards a[key]=key}\ninvariant small{\n// At most one.\ncount(a)<=1\nb>= 0 for each k in a}\n";
         let want = "// A store.\nservice s {\n  image = \"i\"\n  port api = 1\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  request http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant small {\n  // At most one.\n  count(a) <= 1\n  b >= 0 for each k in a\n}\n";

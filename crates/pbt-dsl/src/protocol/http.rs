@@ -73,7 +73,8 @@ impl Adapter for Http {
             }
         }
         // A JSON body is sent as `application/json`, unless the request says otherwise.
-        let has = |h: &[(String, String)], n: &str| h.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+        let has =
+            |h: &[(String, String)], n: &str| h.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
         if matches!(body, Some((_, true))) && !has(&headers, "content-type") {
             headers.push(("Content-Type".into(), "application/json".into()));
         }

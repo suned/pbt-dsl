@@ -623,6 +623,20 @@ fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
             format!("[{}]", parts.join(", "))
         }
         ExprKind::Any(_) => "any".into(),
+        // Text that binds with `{any …}`: the values it inserts, and the bindings as written.
+        ExprKind::Str(parts) if check::binds_in_text(e) => {
+            let mut text = String::new();
+            for part in parts {
+                match part {
+                    StrPart::Lit(s) => text.push_str(s),
+                    StrPart::Interp(x) => match &x.kind {
+                        ExprKind::Any(id) => text.push_str(&format!("{{any {}}}", id.name)),
+                        _ => text.push_str(&eval(x, env)?.to_text()),
+                    },
+                }
+            }
+            Json::String(text).to_string()
+        }
         _ => json_value(e, env)?.to_string(),
     })
 }
@@ -1449,10 +1463,11 @@ impl StateMachine for Spec {
                 _ => return sut.effects(),
             };
             // A wrong response is reported before any effect, so there is nothing to wait for.
-            let bound = match match_fields(&rule.fields, &rule.bindings, response, &req.protocol, &env) {
-                Ok((true, _, bound)) => bound,
-                _ => return sut.effects(),
-            };
+            let bound =
+                match match_fields(&rule.fields, &rule.bindings, response, &req.protocol, &env) {
+                    Ok((true, _, bound)) => bound,
+                    _ => return sut.effects(),
+                };
             let env = env.with(&bound);
             let deadlines: Vec<Option<Instant>> = lines
                 .iter()

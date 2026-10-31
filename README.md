@@ -16,7 +16,10 @@ observed effect against the specification, and shrinks any failure to a minimal 
 > also state the files a request changes and the requests it sends, which the framework observes in the
 > VM ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), draw structured and invalid request bodies
 > ([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), and bound the time a request or an
-> effect takes and the memory the service may hold ([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)). Read [`AGENTS.md`](AGENTS.md)
+> effect takes and the memory the service may hold ([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)). Services
+> can be spoken to over HTTP or GraphQL, through protocol adapters the framework declares as data
+> ([ADR 0032](docs/adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md),
+> [ADR 0033](docs/adr/0033-graphql-in-the-dsl.md)). Read [`AGENTS.md`](AGENTS.md)
 > before contributing, and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
@@ -127,12 +130,17 @@ entry: version 1 for `corpus/kv-store` ([ADR 0012](docs/adr/0012-syntax-of-the-d
 version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-version-2.md)), time for
 `corpus/sessions` ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)), effects for `corpus/attachments`
 ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), structured and invalid input for `corpus/orders`
-([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), and resources for `corpus/canvases`
-([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
+([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), resources for `corpus/canvases`
+([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)), and GraphQL for `corpus/projects`
+([ADR 0033](docs/adr/0033-graphql-in-the-dsl.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
 
 ### 4. Protocol adapters
 
-Translate between abstract operations and the SUT's wire protocol. HTTP and GraphQL are the first priority.
+Translate between abstract operations and the SUT's wire protocol. HTTP and GraphQL are built in. An adapter
+is a two-way codec that does no I/O of its own ([ADR 0026](docs/adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)),
+and declares its request form, fields and settings as data, so the parser, checker and interpreter need no
+change for a new protocol ([ADR 0032](docs/adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md)).
+GraphQL is layered on HTTP. How adapters the framework does not ship are loaded is still open.
 
 ## Repository layout
 
@@ -145,8 +153,8 @@ Cargo.toml           Rust workspace
 crates/
   pbt-runtime/       generation, stateful action sequences, choice-sequence shrinking (ADR 0008)
   pbt/               the `pbt` command and the library behind `pbt run` (ADR 0014)
-  pbt-dsl/           the specification language: parser, checker, interpreter, formatter
-  pbt-http/          minimal HTTP/1.1 client, the first protocol adapter
+  pbt-dsl/           the specification language: parser, checker, interpreter, formatter, protocol adapters
+  pbt-http/          HTTP/1.1 as a codec, used by the `http` protocol adapter
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
@@ -166,7 +174,7 @@ corpus/              reference services with planted bugs, the framework's accep
   orders/            orders as nested JSON documents (Python), specified in orders.pbt; its bugs need structured input
   canvases/          canvases of pixels (Python), specified in canvases.pbt; its bugs show only in time and memory
   deposits/          deposits paid through a payment provider with webhooks (Python); its bugs need an imitated dependency, not yet specified
-  projects/          projects and tasks over GraphQL (Node, Apollo Server); its bugs need GraphQL's data and errors, not yet specified
+  projects/          projects and tasks over GraphQL (Node, Apollo Server), specified in projects.pbt; its bugs need GraphQL's data and errors
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
