@@ -1,0 +1,33 @@
+type Query {
+  me: User!
+  project(id: ID!): Project
+  task(id: ID!): Task
+}
+
+type Mutation {
+  setEmail(email: String!): User!
+  createProject(name: String!): Project!
+  addTask(projectId: ID!, title: String!, assignee: String!): Task!
+  completeTask(id: ID!): Task!
+  deleteProject(id: ID!): ID!
+}
+
+type User {
+  name: String!
+  email: String
+}
+
+type Project {
+  id: ID!
+  name: String!
+  owner: User!
+  openTasks: Int!
+}
+
+type Task {
+  id: ID!
+  title: String!
+  done: Boolean!
+  assignee: User!
+  project: Project!
+}

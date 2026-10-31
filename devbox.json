@@ -8,15 +8,18 @@
     "zstd@latest",
     "crane@latest",
     "erofs-utils@latest",
-    "e2fsprogs@latest"
+    "e2fsprogs@latest",
+    "nodejs@22"
   ],
   "shell": {
     "scripts": {
       "test-pbt": [
+        "npm ci --prefix corpus/projects --no-audit --no-fund",
         "cargo test --workspace",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
       "test-corpus": [
+        "npm ci --prefix corpus/projects --no-audit --no-fund",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
       "test-virt": [

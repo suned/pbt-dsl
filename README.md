@@ -166,6 +166,7 @@ corpus/              reference services with planted bugs, the framework's accep
   orders/            orders as nested JSON documents (Python), specified in orders.pbt; its bugs need structured input
   canvases/          canvases of pixels (Python), specified in canvases.pbt; its bugs show only in time and memory
   deposits/          deposits paid through a payment provider with webhooks (Python); its bugs need an imitated dependency, not yet specified
+  projects/          projects and tasks over GraphQL (Node, Apollo Server); its bugs need GraphQL's data and errors, not yet specified
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

@@ -1,0 +1,336 @@
+{
+  "service": "projects",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "alias-cache": {
+      "description": "`project` is cached for the request by the field's name, so the second of two aliased `project` fields in one operation gets the first one's project.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create_project",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "two_projects",
+          "viewer": "ada",
+          "a": 0,
+          "b": "none"
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "status": 200,
+          "body": {
+            "data": {
+              "a": {
+                "id": "p1",
+                "name": "a"
+              },
+              "b": null
+            }
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "data": {
+              "a": {
+                "id": "p1",
+                "name": "a"
+              },
+              "b": {
+                "id": "p1",
+                "name": "a"
+              }
+            }
+          }
+        }
+      }
+    },
+    "assignee-email-leak": {
+      "description": "`Task.assignee` loads the user with their email and `User.email` returns it without checking the viewer, so another user's email is shown, here null, without the FORBIDDEN error.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create_project",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "add_task",
+          "viewer": "ada",
+          "project": 0,
+          "title": "a",
+          "assignee": "a"
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "status": 200,
+          "body": {
+            "data": {
+              "addTask": {
+                "id": "new",
+                "title": "a",
+                "done": false,
+                "assignee": {
+                  "name": "a",
+                  "email": null
+                },
+                "project": {
+                  "id": "p1",
+                  "openTasks": 1
+                }
+              }
+            },
+            "errors": [
+              {
+                "path": [
+                  "addTask",
+                  "assignee",
+                  "email"
+                ],
+                "extensions": {
+                  "code": "FORBIDDEN"
+                }
+              }
+            ]
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "data": {
+              "addTask": {
+                "id": "t1",
+                "title": "a",
+                "done": false,
+                "assignee": {
+                  "name": "a",
+                  "email": null
+                },
+                "project": {
+                  "id": "p1",
+                  "openTasks": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "orphan-tasks": {
+      "description": "`deleteProject` leaves the project's tasks behind, so `task` finds one and fails on its non-null `project`: `data` is the same, with an error that should not be there.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create_project",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "add_task",
+          "viewer": "ada",
+          "project": 0,
+          "title": "a",
+          "assignee": "ada"
+        },
+        {
+          "op": "delete_project",
+          "viewer": "ada",
+          "project": 0
+        },
+        {
+          "op": "get_task",
+          "viewer": "ada",
+          "task": 0
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "status": 200,
+          "body": {
+            "data": {
+              "task": null
+            }
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "errors": [
+              {
+                "path": [
+                  "task",
+                  "project"
+                ],
+                "extensions": {
+                  "code": "INTERNAL_SERVER_ERROR"
+                }
+              }
+            ],
+            "data": {
+              "task": null
+            }
+          }
+        }
+      }
+    },
+    "stale-payload": {
+      "description": "`completeTask` counts the project's open tasks before marking the task done, so `project { openTasks }` in its result is one too high.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create_project",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "add_task",
+          "viewer": "ada",
+          "project": 0,
+          "title": "a",
+          "assignee": "ada"
+        },
+        {
+          "op": "complete_task",
+          "viewer": "ada",
+          "task": 0
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 200,
+          "body": {
+            "data": {
+              "completeTask": {
+                "id": "t1",
+                "title": "a",
+                "done": true,
+                "assignee": {
+                  "name": "ada"
+                },
+                "project": {
+                  "id": "p1",
+                  "openTasks": 0
+                }
+              }
+            }
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "data": {
+              "completeTask": {
+                "id": "t1",
+                "title": "a",
+                "done": true,
+                "assignee": {
+                  "name": "ada"
+                },
+                "project": {
+                  "id": "p1",
+                  "openTasks": 1
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "error-code": {
+      "description": "`addTask` for a project the viewer does not own throws a plain error, which Apollo reports as INTERNAL_SERVER_ERROR instead of NOT_FOUND.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "add_task",
+          "viewer": "ada",
+          "project": "none",
+          "title": "a",
+          "assignee": "ada"
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 200,
+          "body": {
+            "data": null,
+            "errors": [
+              {
+                "path": [
+                  "addTask"
+                ],
+                "extensions": {
+                  "code": "NOT_FOUND"
+                }
+              }
+            ]
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "errors": [
+              {
+                "path": [
+                  "addTask"
+                ],
+                "extensions": {
+                  "code": "INTERNAL_SERVER_ERROR"
+                }
+              }
+            ],
+            "data": null
+          }
+        }
+      }
+    },
+    "anonymous-viewer": {
+      "description": "A request without an Authorization header is executed as the user `dev` instead of being refused with 401.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "me",
+          "viewer": null
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 401,
+          "body": {
+            "errors": [
+              {
+                "extensions": {
+                  "code": "UNAUTHENTICATED"
+                }
+              }
+            ]
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "data": {
+              "me": {
+                "name": "dev",
+                "email": null
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

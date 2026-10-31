@@ -4,3 +4,4 @@ __pycache__/
 target/
 guest/.cache/
 guest/out/
+node_modules/
