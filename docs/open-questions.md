@@ -271,31 +271,18 @@ starting points, not recommendations.
 
 ## Protocol adapters
 
-- **Adapter interface.** The boundary between the runtime and adapters, so new protocols (GraphQL, gRPC,
-  users' own) can be added without changing the core. The options are to describe protocols in the DSL or
-  to write adapters in native code. An adapter is used in both directions: to send requests and read
-  responses, and to read the requests the service sends and answer them
-  ([ADR 0021](adr/0021-effects-in-the-dsl.md), [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)).
-  [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) proposes Rust codecs that
-  declare their fields and leave I/O to the framework. Protocols where the service speaks first, or that
-  keep a connection open across actions (WebSocket, server push), are not covered by it. A dependency that
-  reports through such a connection, such as a broker's stream of order updates, needs one
+- **Connections held open across actions.** [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)
+  and [ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) cover one
+  request and one response. Protocols where the service speaks first, or that keep a connection open across
+  actions (WebSocket, server push, GraphQL subscriptions), are not covered. A dependency that reports
+  through such a connection, such as a broker's stream of order updates, needs one
   ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)), and so does a session protocol
   such as FIX.
-- **The form of a request template.** [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)
-  proposes that an adapter declares its request syntax as a template the framework parses: fixed words,
-  expression slots, choices from a fixed set and optional clauses, each mapped to a declared field, with
-  HTTP's request line as HTTP's template. Undecided: exactly which parts a template may have, whether an
-  adapter without a template gets a protocol-neutral form over its fields, and how a reader of a
-  specification finds out a protocol's form. Public syntax, so it needs an ADR the user accepts.
-  [ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) proposes a head of
-  the protocol's own followed by the framework's `on` and `with <field> <value>, …`, constants the adapter
-  checks at load time, a `protocol` block for settings, and the declaration as data.
 - **Loading adapters the framework does not ship.** Built into a custom `pbt` from a crate, a separate
   process speaking a message protocol (as language servers do), or a WebAssembly component. A process
   allows any language and survives an adapter crashing; WebAssembly is sandboxed and deterministic but
-  needs more machinery. Dynamic libraries are ruled out by ADR 0026, if accepted. Best decided when there
-  is a real user protocol to load.
+  needs more machinery. Dynamic libraries are ruled out by ADR 0026. ADR 0032's interface is data only, so any of
+  the others can provide it. Best decided when there is a real user protocol to load.
 - **Command-line programs as SUTs.** Whether the framework tests non-interactive command-line programs
   (one action per invocation: arguments, input and files in; exit status, output streams and file effects
   out) as well as network services, which would let `pbt` test itself. ADR 0003 allows only network

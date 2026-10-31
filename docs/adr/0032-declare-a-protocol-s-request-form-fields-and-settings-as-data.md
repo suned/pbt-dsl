@@ -1,6 +1,6 @@
 # 0032. Declare a protocol's request form, fields and settings as data
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-10-31
 - **Deciders:** project owner
 - **Related:** [0012](0012-syntax-of-the-dsl-version-1.md), [0013](0013-run-configuration.md),
