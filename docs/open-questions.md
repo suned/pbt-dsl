@@ -271,13 +271,13 @@ starting points, not recommendations.
 
 ## Protocol adapters
 
-- **Connections held open across actions.** [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)
-  and [ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) cover one
-  request and one response. Protocols where the service speaks first, or that keep a connection open across
-  actions (WebSocket, server push, GraphQL subscriptions), are not covered. A dependency that reports
-  through such a connection, such as a broker's stream of order updates, needs one
-  ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)), and so does a session protocol
-  such as FIX.
+- **Connections the service opens or speaks first on.** [ADR 0034](adr/0034-graphql-subscriptions-in-the-dsl.md)
+  covers connections the framework opens as a client and holds across actions, with handles, event lines
+  and `close`. Not covered: connections the service opens to a dependency and keeps, and protocols where
+  the service speaks first. A dependency that reports through such a connection, such as a broker's stream
+  of order updates, needs one ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)), and
+  so does a session protocol such as FIX. Undecided: which side opens the connection in the
+  specification, and how an imitated dependency's events are caused.
 - **Loading adapters the framework does not ship.** Built into a custom `pbt` from a crate, a separate
   process speaking a message protocol (as language servers do), or a WebAssembly component. A process
   allows any language and survives an adapter crashing; WebAssembly is sandboxed and deterministic but
