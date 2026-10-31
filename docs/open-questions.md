@@ -56,6 +56,34 @@ starting points, not recommendations.
   each, as far as client libraries use it.
   [ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md) proposes SQS with SNS
   topics first, with DynamoDB Local run beside the service as the first database.
+- **Services packaged as serverless functions.** A service deployed as functions (AWS Lambda) has no
+  server that listens on a port: each entry point is a handler invoked with an event, such as an HTTP
+  request in the shape of the gateway in front of it (a function URL, or an API gateway with the claims
+  its authorizer adds), a batch of queue messages, a scheduled event, or database stream records.
+  Undecided: whether the framework speaks the function runtime's own interface (the Lambda runtime API)
+  or the service's image carries an adapter that turns HTTP into events; how one service exposes several
+  entry points, which [ADR 0013](adr/0013-run-configuration.md)'s single port does not allow; and how such
+  a service is packaged as an image when its build produces archives and runtime layers rather than an
+  image ([ADR 0010](adr/0010-package-suts-as-oci-images.md)).
+- **Event buses and delivery to functions.** Between functions, messages often go through a bus that
+  routes by rules on the event's fields (EventBridge) into queues, from which a poller the platform runs
+  invokes the handler in batches, retries a failed message and moves it to a dead-letter queue after a
+  number of attempts. Database change streams reach handlers the same way. Undecided: which of these
+  the framework imitates (the bus's rules, the poller, FIFO groups, delays, dead-letter queues), whether
+  their configuration is taken from the deployment description or stated in the specification, and how
+  delivery order, duplication and delay become choices within their contract
+  ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)). Extends the message
+  queues question above from a broker's protocol to the routing around it.
+- **Creating the infrastructure's resources.** A database or queue run beside the service starts empty,
+  but the service expects its tables (with their names, secondary indexes, streams and expiry), queues
+  and buckets to exist, sometimes under names fixed in its code. Undecided: who creates them and from
+  what (the specification, the deployment description such as Terraform, or a step the project
+  provides), and whether they are part of the state saved before the first test case.
+- **Identity providers.** Services that verify the caller's token check its signature against keys
+  fetched from the identity provider over HTTPS, at an address derived from configuration that a test
+  cannot always change. Testing authentication needs tokens signed with a key the framework controls and
+  the provider's key endpoint answered by the framework, which depends on the TLS question above;
+  bypassing it, where the service has a trusted-header path, tests authorization only.
 
 ## PBT runtime
 
@@ -274,6 +302,16 @@ starting points, not recommendations.
   proposes, for eventual consistency, checking the set of responses the contract allows after every
   action and convergence after settling. Open with it: how the framework knows a service whose
   asynchrony is internal (a background thread) has settled.
+- **Messages as effects and as actions.** A service that answers a request by enqueuing work and returning
+  at once does its real work later, and its result is a message it publishes, not a response. Undecided:
+  how a specification expects a message on a bus or queue (its source, type and contents) as an effect,
+  as [ADR 0021](adr/0021-effects-in-the-dsl.md) expects files and requests; and how a message delivered to
+  the service, from a dependency or the framework, is an action. Related to settled state above.
+- **Data owned by other services.** A service often reads, at the start of a test case, data another
+  service writes: permissions, accounts, campaigns. The model's `state` starts from a literal, but the
+  service's own store can only be filled through its image, a `layer`, or its own requests, which may not
+  exist for data it does not own. Undecided: whether a specification states initial records for an
+  infrastructure store, and whether they are fixed or drawn.
 
 ## Protocol adapters
 
@@ -319,6 +357,9 @@ starting points, not recommendations.
 
 - **Failure output.** How minimized failures, observed effects and resource measurements are shown, and
   whether there are machine-readable formats for CI.
+- **Logs of the services.** With several services and dependencies in a test case, a failure is hard to
+  explain from requests and responses alone. Whether the report includes each service's output for the
+  shrunk case, and how it is attributed to steps.
 
 ## Distribution
 
