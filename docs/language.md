@@ -5,20 +5,24 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 [0012](adr/0012-syntax-of-the-dsl-version-1.md) (version 1), [0013](adr/0013-run-configuration.md) (the
 `service` block), [0015](adr/0015-syntax-of-the-dsl-version-2.md) (version 2),
 [0019](adr/0019-check-invariants-after-every-action.md) (invariants),
-[0020](adr/0020-time-in-the-dsl.md) (time), [0021](adr/0021-effects-in-the-dsl.md) (effects) and
-[0028](adr/0028-generate-structured-and-invalid-input.md) (structured and invalid input) and
-[0030](adr/0030-resources-in-the-dsl.md) (resources). The examples come from the corpus:
+[0020](adr/0020-time-in-the-dsl.md) (time), [0021](adr/0021-effects-in-the-dsl.md) (effects),
+[0028](adr/0028-generate-structured-and-invalid-input.md) (structured and invalid input),
+[0030](adr/0030-resources-in-the-dsl.md) (resources),
+[0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) (protocols) and
+[0033](adr/0033-graphql-in-the-dsl.md) (GraphQL). The examples come from the corpus:
 [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt),
 [`sessions.pbt`](../corpus/sessions/sessions.pbt), [`attachments.pbt`](../corpus/attachments/attachments.pbt),
-[`orders.pbt`](../corpus/orders/orders.pbt) and [`canvases.pbt`](../corpus/canvases/canvases.pbt).
+[`orders.pbt`](../corpus/orders/orders.pbt), [`canvases.pbt`](../corpus/canvases/canvases.pbt) and
+[`projects.pbt`](../corpus/projects/projects.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
 
 ## Structure
 
-A file has one `service` block, and any number of `state`, `random`, `action` and `invariant` declarations
-and `expect` lines (see [Every response](#every-response)), in any order. Comments start with `//` and stand
+A file has one `service` block, at most one `protocol` block for each protocol (see
+[Protocols](#protocols)), and any number of `state`, `random`, `action` and `invariant` declarations and
+`expect` lines (see [Every response](#every-response)), in any order. Comments start with `//` and stand
 on a line of their own.
 
 ```text
@@ -149,9 +153,11 @@ action withdraw(id from ids, amount from amounts) {
 
 - **Arguments** are `<name> from <random>`, or `<name> from <alternative> or …` with the alternatives
   written in place, as in `order from orders or invalid orders`.
-- **`request`**: `request http <METHOD> "<path>" on <port> [with body <value>]`. `{…}` in the path inserts a
-  value, URL-encoded. A body is text, or JSON (below), which is sent as `application/json`. Requests are
-  built from the arguments only.
+- **`request`**: `request <protocol> <head> on <port> [with <field> <value>, …]`. The head is the
+  protocol's own; what follows `with` are the request's fields, written as an `expect` line's are. For
+  HTTP: `request http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`. `{…}` in the path
+  inserts a value, URL-encoded. A body is text, or JSON (below), which is sent as `application/json`.
+  Requests are built from the arguments only. Each protocol's form is in [Protocols](#protocols).
 - **Expectations**: one `expect` line, or rules. Each `when <condition>` is tried in order against the state
   before the action, and `otherwise` is the last rule; exactly one applies. After a rule's `->` comes one
   `expect` line, or a block `{ … }` with the `expect` line and `afterwards` lines that apply only when that
@@ -177,9 +183,10 @@ Besides the response, `expect` lines can state what a request does to files and 
 
 ## Expectations
 
-`expect <field> <value>, …` checks the response's fields; a field that is left out is not checked. For
-`http` the fields are `status` (an integer) and `body` (text, a JSON pattern, or an object or a list from
-the model, which the body must equal as JSON). `headers` cannot be checked yet. `any <name>` as a field's
+`expect <field> <value>, …` checks the response's fields; a field that is left out is not checked, unless
+its protocol says what it must then be, as GraphQL does for `errors`. For `http` the fields are `status`
+(an integer), `headers` and `body` (text, a JSON pattern, or an object or a list from the model, which the
+body must equal as JSON); each protocol's are in [Protocols](#protocols). `any <name>` as a field's
 whole value, as in `expect status any code`, matches any value and gives it the name. The last field may be
 `within <duration>`, the longest the request may take (see [Resources](#resources)).
 
@@ -198,7 +205,9 @@ expect status 200, body {"id": id, "balance": balances[id]}
 
 - An object matches an object with **exactly** these fields. End it with `...` to allow other fields too:
   `{"id": id, ...}`.
-- An array matches an array of the same length, element by element.
+- An array matches an array of the same length, element by element. End it with `...` to match an array
+  that starts with these elements: `[...]` is any array, and `[{"path": ["a"], ...}, ...]` one whose first
+  element has that `path`. `...` is for patterns only, not for values sent.
 - An integer matches only a JSON number with that value, and text only a JSON string: `1000` does not
   match `"1,000"` or `"1000"`.
 - A string's `{…}` interpolates; write `\{` for a literal brace in a string.
@@ -325,6 +334,84 @@ An `expect` line outside any action states what every response must also meet, a
 `expect status any code where code < 500`. It applies to every action that sends a request, is checked
 before the action's own `expect` line, and fails as a `response` violation. It may bind values with `any`
 and test them with `where`, and cannot use arguments or the model's state.
+
+## Protocols
+
+A request line is `request <protocol> <head> on <port> [with <field> <value>, …]`, and an `expect` line
+names the response's fields. Each protocol declares its head, its request and response fields and its
+settings ([ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md)); `pbt check`
+reports a field a protocol does not have, with the ones it has.
+
+Settings are given in a `protocol` block, shaped like the `service` block:
+
+```text
+protocol graphql {
+  schema = "schema.graphql"
+}
+```
+
+A setting's value is text, written out. One that names a file is relative to the specification.
+
+### HTTP
+
+`request http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`
+
+| Field | In | Meaning |
+|---|---|---|
+| `headers` | request | an object of header names and text, such as `{"Authorization": "Bearer {token}"}` |
+| `body` | request | text, or JSON, sent as `application/json` |
+| `status` | response | an integer |
+| `headers` | response | an object of the headers that must be present; names without regard to case, values as text patterns, so `{"Location": "/orders/{any id}"}` binds `id`; others are allowed |
+| `body` | response | text, a JSON pattern, or an object or a list from the model |
+
+HTTP has no settings.
+
+### GraphQL
+
+GraphQL over HTTP ([ADR 0033](adr/0033-graphql-in-the-dsl.md)). The document is written in the action,
+normally as `"""…"""` text, and values reach it only through variables:
+
+```text
+action get_task(viewer from viewers, task from task_ids) {
+  request graphql """
+    query($task: ID!) {
+      task(id: $task) { id title done }
+    }
+  """ on api with variables {"task": task}, headers {"Authorization": "Bearer {viewer}"}
+  when task not in tasks -> expect data {"task": null}
+  otherwise              -> {
+    expect data {"task": {"id": task, "title": tasks[task]["title"], "done": tasks[task]["done"]}}
+  }
+}
+```
+
+| Field | In | Meaning | Left out of `expect` |
+|---|---|---|---|
+| `variables` | request | a JSON object | |
+| `headers` | request | as for HTTP | |
+| `data` | response | a JSON value; `null` when the response has none | not checked |
+| `errors` | response | a JSON list; `[]` when the response has none | `[]`: no errors |
+| `status` | response | HTTP's | not checked |
+| `headers` | response | HTTP's | not checked |
+
+- **A document** holds exactly one operation, a query or a mutation, and any fragments it uses.
+  Subscriptions are not supported. It is a constant: written out, without `{…}`.
+- **`errors` is `[]` unless the line says otherwise**, so `expect data {"task": null}` also says that
+  nothing went wrong. To allow errors, state them, such as
+  `errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]`, or `errors [...]` for any. An
+  error object has `message` and `locations` too, so its pattern ends with `...`.
+- **On the wire**: `POST` to the endpoint, with `Content-Type: application/json`, `Accept:
+  application/graphql-response+json, application/json`, the headers given, and the body
+  `{"query": …, "variables": …}`. A response that is not JSON with `data` or `errors` is a `response`
+  violation.
+- **Settings**: `endpoint`, the path, by default `"/graphql"`; `schema`, an SDL file. With a schema, `pbt
+  check` validates each document against it and reports mistakes at their place in the document; checks
+  that the variables written are the document's, and that its required ones are given; and checks `data`
+  patterns against the selection: a field the document does not select, `null` where the schema does not
+  allow it, and an object without `...` that leaves out a field the document selects, which could never
+  match.
+- **Invalid variables** are sent as drawn. Apollo Server, for one, refuses a value of the wrong type with
+  `400` and `BAD_USER_INPUT` before the service sees it, so a rule for invalid input states that.
 
 ## Time
 
@@ -498,7 +585,7 @@ steps back it is.
 
 | Kind | Forms |
 |---|---|
-| Values | text `"…"` with `{…}` interpolation; integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
+| Values | text `"…"` with `{…}` interpolation; text `"""…"""` without escapes or interpolation, which may span lines and loses the indentation its lines have in common (a first and a last line that are blank are dropped); integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
 | Names | arguments, bound values, states, and `now` |
 | Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |

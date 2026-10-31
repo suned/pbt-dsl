@@ -1,0 +1,10 @@
+{
+  "name": "pbt-corpus-projects",
+  "private": true,
+  "description": "A pbt-dsl corpus entry: projects and tasks over GraphQL, served by Apollo Server.",
+  "type": "module",
+  "dependencies": {
+    "@apollo/server": "^5",
+    "graphql": "^16"
+  }
+}

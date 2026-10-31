@@ -76,6 +76,23 @@ fn item(out: &mut String, kind: &ItemKind) {
             comments(out, trailing, "  ");
             out.push_str("}\n");
         }
+        ItemKind::Protocol {
+            name,
+            settings,
+            trailing,
+        } => {
+            out.push_str(&format!("protocol {} {{\n", name.name));
+            for setting in settings {
+                comments(out, &setting.comments, "  ");
+                out.push_str(&format!(
+                    "  {} = {}\n",
+                    setting.name.name,
+                    text_value(&setting.value, 2)
+                ));
+            }
+            comments(out, trailing, "  ");
+            out.push_str("}\n");
+        }
         ItemKind::State { name, init } => {
             out.push_str(&format!("state {} = {}\n", name.name, expr(init)));
         }
@@ -263,29 +280,7 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
         comments(out, &stmt.comments, &pad);
         out.push_str(&pad);
         match &stmt.kind {
-            StmtKind::Request(r) => {
-                let RequestForm::Http { method, path, body } = &r.form;
-                let line = format!(
-                    "request {} {} {} on {}",
-                    r.protocol.name,
-                    method.name,
-                    expr(path),
-                    r.port.name
-                );
-                match body {
-                    None => out.push_str(&line),
-                    Some(body) => {
-                        let prefix = format!("{line} with body ");
-                        let one = format!("{prefix}{}", expr(body));
-                        if fits(indent, &one) {
-                            out.push_str(&one);
-                        } else {
-                            out.push_str(&prefix);
-                            out.push_str(&broken(body, indent));
-                        }
-                    }
-                }
-            }
+            StmtKind::Request(r) => out.push_str(&request(r, indent)),
             StmtKind::Expect(e) => out.push_str(&expectation("expect ", e, indent)),
             StmtKind::Effect(e) => out.push_str(&effect(e, indent)),
             StmtKind::When(_, outcome) | StmtKind::Otherwise(outcome) => {
@@ -311,6 +306,82 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
         out.push('\n');
     }
     comments(out, &b.trailing, &pad);
+}
+
+/// A request line (ADR 0032). When it is too long, the last field's object breaks into one field per line,
+/// then every field's.
+fn request(r: &Request, indent: usize) -> String {
+    let head: Vec<String> = r
+        .head
+        .iter()
+        .map(|h| match h {
+            HeadArg::Word(w) => w.name.clone(),
+            HeadArg::Expr(e) => text_value(e, indent),
+        })
+        .collect();
+    let line = format!(
+        "request {} {} on {}",
+        r.protocol.name,
+        head.join(" "),
+        r.port.name
+    );
+    if r.with.is_empty() {
+        return line;
+    }
+    let with = |broken_from: usize| {
+        let fields: Vec<String> = r
+            .with
+            .iter()
+            .enumerate()
+            .map(|(i, (name, value))| {
+                let v = if i >= broken_from && matches!(value.kind, ExprKind::Object { .. }) {
+                    broken(value, indent)
+                } else {
+                    text_value(value, indent)
+                };
+                format!("{} {v}", name.name)
+            })
+            .collect();
+        format!("{line} with {}", fields.join(", "))
+    };
+    // A line after a `"""…"""` block starts at `indent`, so only the last line is measured.
+    let fits_last = |s: &str| match s.rsplit_once('\n') {
+        Some((_, last)) => fits(0, last),
+        None => fits(indent, s),
+    };
+    let one = with(r.with.len());
+    if fits_last(&one) {
+        return one;
+    }
+    let last = with(r.with.len() - 1);
+    if fits_last(&last) { last } else { with(0) }
+}
+
+/// A value, with `"""…"""` text that spans lines laid out as a block: its lines indented one level more
+/// than `indent`, and its closing quotes at `indent`.
+fn text_value(e: &Expr, indent: usize) -> String {
+    match &e.kind {
+        ExprKind::Raw { text, .. } => raw(text, indent),
+        _ => expr(e),
+    }
+}
+
+fn raw(text: &str, indent: usize) -> String {
+    if !text.contains('\n') {
+        return format!("\"\"\"{text}\"\"\"");
+    }
+    let pad = " ".repeat(indent + 2);
+    let mut s = String::from("\"\"\"\n");
+    for line in text.lines() {
+        if !line.is_empty() {
+            s.push_str(&pad);
+            s.push_str(line);
+        }
+        s.push('\n');
+    }
+    s.push_str(&" ".repeat(indent));
+    s.push_str("\"\"\"");
+    s
 }
 
 /// Whether `line`, indented by `indent` spaces, fits within the width.
@@ -586,10 +657,14 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         ExprKind::ForEach(b) => format!("{} {}", prec_expr(&b.body, 1), binder(b)),
         ExprKind::Sum(b) => format!("sum of {} {}", prec_expr(&b.body, 1), binder(b)),
         ExprKind::Each(b) => format!("[{} {}]", prec_expr(&b.body, 1), binder(b)),
-        ExprKind::List(items) => {
-            let items: Vec<String> = items.iter().map(expr).collect();
+        ExprKind::List { items, rest } => {
+            let mut items: Vec<String> = items.iter().map(expr).collect();
+            if *rest {
+                items.push("...".into());
+            }
             format!("[{}]", items.join(", "))
         }
+        ExprKind::Raw { text, .. } => raw(text, 0),
         ExprKind::Duration(n, unit) => format!("{n}{}", unit.as_str()),
         ExprKind::Size(n, unit) => format!("{n}{}", unit.as_str()),
         ExprKind::Index(m, k) => format!("{}[{}]", prec_expr(m, POSTFIX), expr(k)),
@@ -657,6 +732,14 @@ mod tests {
 
     fn fmt(src: &str) -> String {
         file(&parse(src).unwrap(), src)
+    }
+
+    #[test]
+    fn raw_text_and_protocol_blocks() {
+        let src = "protocol graphql {\n  schema = \"s.graphql\"\n}\n\naction a() {\n  request graphql \"\"\"\n        query {\n          me { name }\n        }\n  \"\"\" on api with variables {\"x\": 1}\n  expect errors [{\"path\": [\"me\"], ...}, ...]\n}\n";
+        let want = "protocol graphql {\n  schema = \"s.graphql\"\n}\n\naction a() {\n  request graphql \"\"\"\n    query {\n      me { name }\n    }\n  \"\"\" on api with variables {\"x\": 1}\n  expect errors [{\"path\": [\"me\"], ...}, ...]\n}\n";
+        assert_eq!(fmt(src), want);
+        assert_eq!(fmt(want), want);
     }
 
     #[test]

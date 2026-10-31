@@ -112,6 +112,18 @@ impl FileChange {
     }
 }
 
+/// How the framework reads and answers what a SUT sends on a connection to a destination it expects
+/// (ADR 0021, 0026). The network keeps the connection and its reads; a protocol adapter says when a
+/// request is complete, what it was, and what to answer.
+pub trait Server: Send + Sync {
+    /// Where the request in `read` ends, once all of it has been read. When `closed`, the SUT has closed its
+    /// side, so what was read is all there is.
+    fn request_end(&self, read: &[u8], closed: bool) -> Option<usize>;
+
+    /// What was received, as the connection's log records it, and the bytes to answer with.
+    fn answer(&self, request: &[u8]) -> (Received, Vec<u8>);
+}
+
 /// What the framework read on a connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Received {
@@ -121,6 +133,8 @@ pub enum Received {
     Http {
         method: String,
         path: String,
+        /// Each header as it was sent, in order.
+        headers: Vec<(String, String)>,
         body: Vec<u8>,
     },
     /// The bytes sent until the SUT closed its side, on a connection to any other expected destination.

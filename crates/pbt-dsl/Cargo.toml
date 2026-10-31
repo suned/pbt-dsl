@@ -12,6 +12,7 @@ pbt-runner.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }
 # Tests whether text is a value of `text matching /…/` (ADR 0028).
 regex = "1"
+apollo-compiler = "1"
 
 [dev-dependencies]
 proptest = "1"

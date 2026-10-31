@@ -62,8 +62,11 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0023](0023-draw-one-of-in-the-order-values-entered-the-state.md) | Draw `one of` in the order values entered the state | Accepted |
 | [0024](0024-lower-a-choice-by-binary-search-while-shrinking.md) | Lower a choice by binary search while shrinking | Accepted |
 | [0025](0025-control-the-service-s-infrastructure-within-its-contract.md) | Control the service's infrastructure within its contract | Proposed |
-| [0026](0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) | Write protocol adapters in Rust as two-way codecs | Proposed |
+| [0026](0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) | Write protocol adapters in Rust as two-way codecs | Accepted |
 | [0027](0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md) | Specify eventual consistency as safety before settling and convergence after | Proposed |
 | [0028](0028-generate-structured-and-invalid-input.md) | Generate structured and invalid input | Accepted |
 | [0029](0029-shrink-structured-values-by-zeroing-and-realigning-spans.md) | Shrink structured values by zeroing and realigning spans | Accepted |
 | [0030](0030-resources-in-the-dsl.md) | Resources in the DSL | Accepted |
+| [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Proposed |
+| [0032](0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) | Declare a protocol's request form, fields and settings as data | Accepted |
+| [0033](0033-graphql-in-the-dsl.md) | GraphQL in the DSL | Accepted |

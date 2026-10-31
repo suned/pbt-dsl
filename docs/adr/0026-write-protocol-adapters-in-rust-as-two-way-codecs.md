@@ -1,6 +1,6 @@
 # 0026. Write protocol adapters in Rust as two-way codecs
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-10-30
 - **Deciders:** project owner
 - **Related:** [0003](0003-black-box-testing-over-network-protocols.md),

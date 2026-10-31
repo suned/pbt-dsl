@@ -15,6 +15,7 @@ mod value;
 
 pub use check::{ServiceConfig, Template, TemplatePart};
 pub use interpret::{Call, Model, Ports, Response, START, Spec, SpecMistake};
+pub use protocol::server;
 pub use value::Value;
 
 /// Parses `src` and returns it in canonical layout, or the rendered parse error. Formatting does not need

@@ -13,6 +13,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`orders`](orders/SPEC.md) | structured and invalid input: nested objects, arrays, optional and conditional fields, fixed sets of values, text outside ASCII | Python (stdlib) |
 | [`canvases`](canvases/SPEC.md) | time per request, a fixed memory limit with a capacity in the model, an outbound call made in the background within a time | Python (stdlib) |
 | [`deposits`](deposits/SPEC.md) | a third-party dependency imitated from its contract: answers that matter, idempotency, faults, signed webhooks delivered at least once and in any order, a destination that is only allowed | Python (stdlib) |
+| [`projects`](projects/SPEC.md) | a GraphQL API: aliases, partial data with errors at a path, errors that leave `data` unchanged, nested fields of a mutation's result, error codes, HTTP status and an `Authorization` header | Node, Apollo Server |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -40,6 +41,14 @@ in order and signed. Each shows only when the provider does something else its c
 delivered twice or late, event ids out of order, a request applied and its answer lost, a decline, a
 forged webhook, or analytics that are down. Its self-check stands in for the provider with a local
 server that answers each call as the step says.
+
+`projects` is specified over GraphQL ([ADR 0033](../docs/adr/0033-graphql-in-the-dsl.md)), checked against
+its `schema.graphql` when the specification is loaded. It is the
+first entry that is not Python with its standard library: it runs Apollo Server on Node, as services in
+production do, so that the adapter is checked against what a real GraphQL server sends. Its packages are
+installed from `package-lock.json` into `node_modules/`, which is not committed, by `npm ci`, which
+`devbox run test-corpus` and `devbox run test-pbt` run first. Two of its bugs, `orphan-tasks` and
+`assignee-email-leak`, return the same `data` as the correct service and differ only in `errors`.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

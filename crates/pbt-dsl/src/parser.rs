@@ -2,7 +2,7 @@
 
 use crate::diag::Diagnostic;
 use crate::lexer::{StrTok, Tok, Token, lex};
-use crate::protocol;
+use crate::protocol::{self, Declaration, HeadPart};
 use crate::syntax::*;
 
 pub fn parse(src: &str) -> std::result::Result<File, Diagnostic> {
@@ -157,6 +157,28 @@ impl<'a> Parser<'a> {
                     span: start..self.prev_end(),
                 });
             }
+        } else if self.eat_word("protocol") {
+            let name = self.ident("a protocol")?;
+            self.expect_tok(Tok::LBrace, "`{`")?;
+            let mut settings = Vec::new();
+            loop {
+                let comments = self.comments();
+                if self.peek().tok == Tok::RBrace {
+                    self.next();
+                    return Ok(ItemKind::Protocol {
+                        name,
+                        settings,
+                        trailing: comments,
+                    });
+                }
+                let setting = self.ident("a setting, or `}`")?;
+                self.expect_tok(Tok::Eq, "`=`")?;
+                settings.push(SettingLine {
+                    comments,
+                    name: setting,
+                    value: self.expr()?,
+                });
+            }
         } else if self.eat_word("state") {
             let name = self.ident("a state name")?;
             self.expect_tok(Tok::Eq, "`=`")?;
@@ -217,7 +239,9 @@ impl<'a> Parser<'a> {
                 });
             }
         } else {
-            Err(self.unexpected("`service`, `state`, `random`, `action`, `invariant` or `expect`"))
+            Err(self.unexpected(
+                "`service`, `protocol`, `state`, `random`, `action`, `invariant` or `expect`",
+            ))
         }
     }
 
@@ -453,7 +477,7 @@ impl<'a> Parser<'a> {
                     "a generator's text is a literal, without `{…}`",
                 ));
             }
-            Tok::Num(_) | Tok::Minus => true,
+            Tok::Num(_) | Tok::Minus | Tok::Raw { .. } => true,
             Tok::Ident(w) => matches!(w.as_str(), "true" | "false" | "null"),
             _ => false,
         };
@@ -570,19 +594,25 @@ impl<'a> Parser<'a> {
     fn stmt(&mut self) -> Result<StmtKind> {
         if self.eat_word("request") {
             let protocol = self.ident("a protocol")?;
-            let (form, port) = match protocol.name.as_str() {
-                "http" => protocol::http::parse(self)?,
-                other => {
-                    return Err(Diagnostic::new(
-                        protocol.span.clone(),
-                        format!("unknown protocol `{other}`; version 1 supports `http`"),
-                    ));
-                }
+            let Some(adapter) = protocol::adapter(&protocol.name) else {
+                return Err(Diagnostic::new(
+                    protocol.span.clone(),
+                    format!(
+                        "unknown protocol `{}`; the protocols are {}",
+                        protocol.name,
+                        protocol::known()
+                    ),
+                ));
             };
+            let head = self.head(adapter.declaration())?;
+            self.expect_word("on")?;
+            let port = self.ident("a port name")?;
+            let with = self.with_fields()?;
             Ok(StmtKind::Request(Request {
                 protocol,
-                form,
+                head,
                 port,
+                with,
             }))
         } else if self.eat_word("expect") {
             if self.effect_follows() {
@@ -673,26 +703,28 @@ impl<'a> Parser<'a> {
             }
         } else {
             self.expect_word("http")?;
-            let method = match &self.peek().tok {
-                Tok::Ident(w) if protocol::http::METHODS.contains(&w.as_str()) => {
-                    self.ident("a method")?
-                }
-                _ => {
-                    return Err(self.unexpected(&format!(
-                        "an HTTP method ({})",
-                        protocol::http::METHODS.join(", ")
-                    )));
-                }
+            let http = protocol::adapter("http").expect("http is built in");
+            let mut head = self.head(http.declaration())?.into_iter();
+            let (Some(HeadArg::Word(method)), Some(HeadArg::Expr(path))) =
+                (head.next(), head.next())
+            else {
+                unreachable!("http's head is a method and a path")
             };
-            let path = self.expr()?;
             self.expect_word("on")?;
             let destination = self.expr()?;
-            let body = if self.eat_word("with") {
-                self.expect_word("body")?;
-                Some(self.expr()?)
-            } else {
-                None
-            };
+            let mut body = None;
+            for (field, value) in self.with_fields()? {
+                if field.name != "body" {
+                    return Err(Diagnostic::new(
+                        field.span,
+                        format!(
+                            "`{}` cannot be checked on a request the service sends yet; only `body` can",
+                            field.name
+                        ),
+                    ));
+                }
+                body = Some(value);
+            }
             EffectKind::Http {
                 method,
                 path,
@@ -719,6 +751,52 @@ impl<'a> Parser<'a> {
             within,
             where_,
         })
+    }
+
+    /// A request's head, as its protocol declares it (ADR 0032): fixed words, words of a fixed set, and values.
+    fn head(&mut self, decl: &Declaration) -> Result<Vec<HeadArg>> {
+        let mut out = Vec::new();
+        for part in &decl.head {
+            match part {
+                HeadPart::Word(w) => {
+                    self.expect_word(w)?;
+                }
+                HeadPart::Choice { name, words } => {
+                    let word = match &self.peek().tok {
+                        Tok::Ident(w) if words.contains(w) => w.clone(),
+                        _ => {
+                            return Err(self.unexpected(&format!(
+                                "the {} {} ({})",
+                                decl.name.to_uppercase(),
+                                name.to_lowercase(),
+                                words.join(", ")
+                            )));
+                        }
+                    };
+                    let span = self.next().span;
+                    out.push(HeadArg::Word(Ident { name: word, span }));
+                }
+                HeadPart::Slot { .. } => out.push(HeadArg::Expr(self.expr()?)),
+            }
+        }
+        Ok(out)
+    }
+
+    /// `with <field> <value>, …` after a request's destination, if it is there. A `,` before `within` ends it.
+    fn with_fields(&mut self) -> Result<Vec<(Ident, Expr)>> {
+        let mut out = Vec::new();
+        if !self.eat_word("with") {
+            return Ok(out);
+        }
+        loop {
+            let name = self.ident("a request field")?;
+            let value = self.expr()?;
+            out.push((name, value));
+            if self.peek().tok != Tok::Comma || *self.peek_at(1) == Tok::Ident("within".into()) {
+                return Ok(out);
+            }
+            self.next();
+        }
     }
 
     /// `, contents <value>` after a file or a connection, if it is there.
@@ -924,6 +1002,13 @@ impl<'a> Parser<'a> {
                 }
                 ExprKind::Str(out)
             }
+            Tok::Raw { text, lines } => {
+                self.next();
+                ExprKind::Raw {
+                    text: text.clone(),
+                    lines: lines.clone(),
+                }
+            }
             Tok::LParen => {
                 self.next();
                 let inner = self.expr()?;
@@ -944,7 +1029,20 @@ impl<'a> Parser<'a> {
             Tok::LBracket => {
                 self.next();
                 let mut items = Vec::new();
+                let mut rest = false;
                 while self.peek().tok != Tok::RBracket {
+                    // A bare `...` last allows more elements (ADR 0033).
+                    if self.peek().tok == Tok::Ellipsis {
+                        self.next();
+                        rest = true;
+                        if self.peek().tok == Tok::Comma {
+                            self.next();
+                        }
+                        if self.peek().tok != Tok::RBracket {
+                            return Err(self.unexpected("`]` after `...`, which comes last"));
+                        }
+                        break;
+                    }
                     items.push(self.expr()?);
                     if self.peek().tok != Tok::Comma {
                         break;
@@ -953,7 +1051,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_tok(Tok::RBracket, "`,` or `]`")?;
                 // One element with `for each` is the list of its values (ADR 0028).
-                if items.len() == 1 && matches!(items[0].kind, ExprKind::ForEach(_)) {
+                if !rest && items.len() == 1 && matches!(items[0].kind, ExprKind::ForEach(_)) {
                     let Some(Expr {
                         kind: ExprKind::ForEach(b),
                         ..
@@ -963,7 +1061,7 @@ impl<'a> Parser<'a> {
                     };
                     ExprKind::Each(b)
                 } else {
-                    ExprKind::List(items)
+                    ExprKind::List { items, rest }
                 }
             }
             Tok::Ident(w) if w == "empty" => {

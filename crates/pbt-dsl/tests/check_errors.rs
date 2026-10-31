@@ -136,7 +136,7 @@ fn misspelled_field() {
             "otherwise         -> expect status 404\n}\n\naction delete",
             "otherwise         -> expect stauts 404\n}\n\naction delete"
         ),
-        "kv-store.pbt:26:31: error: `stauts` is not a field of an http response; its fields are `status` and `body`\n   |\n26 |   otherwise         -> expect stauts 404\n   |                               ^^^^^^\n"
+        "kv-store.pbt:26:31: error: `stauts` is not a field of the `http` response; its fields are `status`, `headers` and `body`\n   |\n26 |   otherwise         -> expect stauts 404\n   |                               ^^^^^^\n"
     );
 }
 
@@ -621,4 +621,88 @@ fn a_bound_may_read_the_response() {
     );
     assert_ne!(src, CANVASES);
     Spec::parse("canvases.pbt", &src).unwrap();
+}
+
+const PROJECTS: &str = include_str!("../../../corpus/projects/projects.pbt");
+
+/// The first line of each error after replacing `from` with `to` in projects.pbt, whose schema is read
+/// from its directory (ADR 0033).
+fn projects_first_lines(from: &str, to: &str) -> Vec<String> {
+    assert!(PROJECTS.contains(from), "{from:?} is not in projects.pbt");
+    let src = PROJECTS.replacen(from, to, 1);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/projects");
+    Spec::parse_in("projects.pbt", &src, &dir)
+        .expect_err("the specification has a mistake")
+        .lines()
+        .filter(|l| l.starts_with("projects.pbt:"))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn projects_specification_is_correct() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/projects");
+    Spec::parse_in("projects.pbt", PROJECTS, &dir).unwrap();
+}
+
+#[test]
+fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
+    for (from, to, first_line) in [
+        (
+            "setEmail(email: $email) { name email }",
+            "setEmail(email: $email) { name emial }",
+            "projects.pbt:62:38: error: type `User` does not have a field `emial`",
+        ),
+        (
+            r#"with variables {"name": name}, headers"#,
+            r#"with varibles {"name": name}, headers"#,
+            "projects.pbt:80:19: error: `varibles` is not a field of the `graphql` request; its fields are `variables` and `headers`",
+        ),
+        (
+            r#"expect data {"deleteProject": project}"#,
+            r#"expect data {"deleteProject": project, "deleted": true}"#,
+            "projects.pbt:240:44: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
+        ),
+        (
+            r#"when viewer in emails -> expect data {"me": {"name": viewer, "email": emails[viewer]}}"#,
+            r#"when viewer in emails -> expect data {"me": null}"#,
+            "projects.pbt:49:47: error: `data.me` is never `null`: the schema makes it non-null",
+        ),
+        (
+            r#"""query { me { name } }""" on api"#,
+            r#"""subscription { me { name } }""" on api"#,
+            "projects.pbt:55:22: error: `subscription` root operation type is not defined",
+        ),
+        (
+            "  schema = \"schema.graphql\"",
+            "  schema = \"schema.graphql\"\n  endpont = \"/gql\"",
+            "projects.pbt:13:3: error: `endpont` is not a setting of `graphql`; its settings are `endpoint` and `schema`",
+        ),
+        (
+            "request graphql",
+            "request grpc",
+            "projects.pbt:46:11: error: unknown protocol `grpc`; the protocols are `request http <METHOD> <path> on <port> [with headers …, body …]`, `request graphql <document> on <port> [with variables …, headers …]`",
+        ),
+    ] {
+        let lines = projects_first_lines(from, to);
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some(first_line),
+            "{lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_list_ending_in_dots_is_only_a_pattern() {
+    let lines = projects_first_lines(
+        r#"with variables {"name": name}, headers"#,
+        r#"with variables {"name": [name, ...]}, headers"#,
+    );
+    assert!(
+        lines[0].ends_with(
+            "`...` in a list is for patterns; a value sent has all its elements written out"
+        ),
+        "{lines:#?}"
+    );
 }

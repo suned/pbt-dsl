@@ -145,10 +145,15 @@ starting points, not recommendations.
 ## DSL
 
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
+  [ADR 0033](adr/0033-graphql-in-the-dsl.md) reads a GraphQL schema only to check documents, variables and
+  `data` patterns, not to draw values.
 - **Functions for providers' protocols.** A specification of a third-party API used as a fake
   ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)) needs computations the model
   language does not have, such as an HMAC signature over a webhook's body. Which functions, and whether
-  they are built in or come with an adapter.
+  they are built in or come with an adapter. ADR 0031 proposes `json` and `hmac_sha256`, built in.
+- **Bounding the number of calls.** A service that retries a failed call to a dependency without limit
+  passes ADR 0031's call lines, which match every call with the same arguments. Whether a line can bound
+  how many calls it matches.
 - **Checking a third-party specification against a sandbox.** A specification of a third-party API
   (ADR 0017) can drift from the provider. Running it against the provider's sandbox or paper-trading
   account would check what the sandbox does, with the cost of network access, credentials and a state
@@ -198,6 +203,9 @@ starting points, not recommendations.
   ([ADR 0021](adr/0021-effects-in-the-dsl.md) writes it in each), a path prefix, a limit. Undecided:
   where such a name is declared and what it may stand for (a literal only, or an expression over the
   model), and how it differs from a `state` that never changes.
+  [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)'s worked example is the strongest case so far:
+  the deposit an event is for is written out in full five times in one action, and the webhook secret
+  twice.
 
   The port names of [ADR 0013](adr/0013-run-configuration.md) (`port api = 8080` in the `service` block,
   `on api` in a request, `"{api}"` in `command`) are the same kind of name, and are considered a mistake
@@ -214,6 +222,14 @@ starting points, not recommendations.
   those requests, and several requests on one connection. ADR 0017 proposes faults (a timeout, a `5xx`, a
   refused connection, a request applied and its answer lost) as choices within what an imitated
   dependency allows, and webhooks and stream events as actions the dependency starts.
+  [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md) proposes the syntax: a `dependency` block that
+  imitates a specification of its own, the dependency's actions as effect lines with the status the
+  service got, `fault` lines, and a `headers` field.
+- **Values that depend on the state.** The language has no conditional expression, so a value that is
+  `null` or an object depending on the state needs a rule for each case, and several such values need a
+  rule for each combination: two aliased GraphQL fields that may each be `null` need four
+  ([ADR 0033](adr/0033-graphql-in-the-dsl.md)). Whether to add one, and in what form, when a
+  specification shows the rules are too many to read.
 - **Invariants over the environment.** Conditions on the files the service holds, checked after every
   action, such as "the data directory holds one file for each stored key". ADR 0021 states effects per
   request instead; whether invariants over the environment are also needed is open until a service needs
@@ -255,28 +271,18 @@ starting points, not recommendations.
 
 ## Protocol adapters
 
-- **Adapter interface.** The boundary between the runtime and adapters, so new protocols (GraphQL, gRPC,
-  users' own) can be added without changing the core. The options are to describe protocols in the DSL or
-  to write adapters in native code. An adapter is used in both directions: to send requests and read
-  responses, and to read the requests the service sends and answer them
-  ([ADR 0021](adr/0021-effects-in-the-dsl.md), [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)).
-  [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) proposes Rust codecs that
-  declare their fields and leave I/O to the framework. Protocols where the service speaks first, or that
-  keep a connection open across actions (WebSocket, server push), are not covered by it. A dependency that
-  reports through such a connection, such as a broker's stream of order updates, needs one
+- **Connections held open across actions.** [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)
+  and [ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) cover one
+  request and one response. Protocols where the service speaks first, or that keep a connection open across
+  actions (WebSocket, server push, GraphQL subscriptions), are not covered. A dependency that reports
+  through such a connection, such as a broker's stream of order updates, needs one
   ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)), and so does a session protocol
   such as FIX.
-- **The form of a request template.** [ADR 0026](adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)
-  proposes that an adapter declares its request syntax as a template the framework parses: fixed words,
-  expression slots, choices from a fixed set and optional clauses, each mapped to a declared field, with
-  HTTP's request line as HTTP's template. Undecided: exactly which parts a template may have, whether an
-  adapter without a template gets a protocol-neutral form over its fields, and how a reader of a
-  specification finds out a protocol's form. Public syntax, so it needs an ADR the user accepts.
 - **Loading adapters the framework does not ship.** Built into a custom `pbt` from a crate, a separate
   process speaking a message protocol (as language servers do), or a WebAssembly component. A process
   allows any language and survives an adapter crashing; WebAssembly is sandboxed and deterministic but
-  needs more machinery. Dynamic libraries are ruled out by ADR 0026, if accepted. Best decided when there
-  is a real user protocol to load.
+  needs more machinery. Dynamic libraries are ruled out by ADR 0026. ADR 0032's interface is data only, so any of
+  the others can provide it. Best decided when there is a real user protocol to load.
 - **Command-line programs as SUTs.** Whether the framework tests non-interactive command-line programs
   (one action per invocation: arguments, input and files in; exit status, output streams and file effects
   out) as well as network services, which would let `pbt` test itself. ADR 0003 allows only network
@@ -292,7 +298,9 @@ starting points, not recommendations.
   and when, is still open. Packaging is part of the same question: so far every entry adds its source to a
   published interpreter image, and none is a binary built on the host and added with `layer`, or an image
   built for the service. Testing several toolchains and packaging styles side by side, as one effort, may
-  serve better than spreading them over entries chosen for other reasons.
+  serve better than spreading them over entries chosen for other reasons. `projects` is the first entry in another runtime: Node, with Apollo Server installed
+  from npm by `npm ci` into a `node_modules/` that is not committed; its image will add that directory with
+  the source.
 - **Services that act on the random values they choose.** Since
   [ADR 0023](adr/0023-draw-one-of-in-the-order-values-entered-the-state.md) a run is reproducible from its
   seed when the service's behaviour does not depend on the random values it chooses. One whose behaviour
