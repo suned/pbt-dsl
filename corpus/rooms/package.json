@@ -1,0 +1,15 @@
+{
+  "name": "pbt-corpus-rooms",
+  "private": true,
+  "description": "A pbt-dsl corpus entry: chat rooms over GraphQL with subscriptions, served by Apollo Server and graphql-ws.",
+  "type": "module",
+  "dependencies": {
+    "@apollo/server": "^5",
+    "@as-integrations/express5": "^1",
+    "@graphql-tools/schema": "^10",
+    "express": "^5",
+    "graphql": "^16",
+    "graphql-ws": "^6",
+    "ws": "^8"
+  }
+}

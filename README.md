@@ -17,9 +17,11 @@ observed effect against the specification, and shrinks any failure to a minimal 
 > VM ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), draw structured and invalid request bodies
 > ([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), and bound the time a request or an
 > effect takes and the memory the service may hold ([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)). Services
-> can be spoken to over HTTP or GraphQL, through protocol adapters the framework declares as data
+> can be spoken to over HTTP or GraphQL, with GraphQL subscriptions held open across actions, through
+> protocol adapters the framework declares as data
 > ([ADR 0032](docs/adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md),
-> [ADR 0033](docs/adr/0033-graphql-in-the-dsl.md)). Read [`AGENTS.md`](AGENTS.md)
+> [ADR 0033](docs/adr/0033-graphql-in-the-dsl.md), [ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)).
+> Read [`AGENTS.md`](AGENTS.md)
 > before contributing, and check [`docs/adr/`](docs/adr/) for what has been decided.
 
 ## Why
@@ -131,8 +133,9 @@ version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-vers
 `corpus/sessions` ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)), effects for `corpus/attachments`
 ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), structured and invalid input for `corpus/orders`
 ([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), resources for `corpus/canvases`
-([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)), and GraphQL for `corpus/projects`
-([ADR 0033](docs/adr/0033-graphql-in-the-dsl.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
+([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)), GraphQL for `corpus/projects`
+([ADR 0033](docs/adr/0033-graphql-in-the-dsl.md)), and subscriptions for `corpus/rooms`
+([ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
 
 ### 4. Protocol adapters
 
@@ -140,7 +143,10 @@ Translate between abstract operations and the SUT's wire protocol. HTTP and Grap
 is a two-way codec that does no I/O of its own ([ADR 0026](docs/adr/0026-write-protocol-adapters-in-rust-as-two-way-codecs.md)),
 and declares its request form, fields and settings as data, so the parser, checker and interpreter need no
 change for a new protocol ([ADR 0032](docs/adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md)).
-GraphQL is layered on HTTP. How adapters the framework does not ship are loaded is still open.
+GraphQL is layered on HTTP. A request may instead open a session that stays open across actions, such as a
+GraphQL subscription over a WebSocket; its adapter then gives a codec with state, which the framework
+keeps and feeds what it reads ([ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)). How adapters
+the framework does not ship are loaded is still open.
 
 ## Repository layout
 
@@ -175,6 +181,7 @@ corpus/              reference services with planted bugs, the framework's accep
   canvases/          canvases of pixels (Python), specified in canvases.pbt; its bugs show only in time and memory
   deposits/          deposits paid through a payment provider with webhooks (Python); its bugs need an imitated dependency, not yet specified
   projects/          projects and tasks over GraphQL (Node, Apollo Server), specified in projects.pbt; its bugs need GraphQL's data and errors
+  rooms/             chat rooms over GraphQL (Node, Apollo Server, graphql-ws), specified in rooms.pbt; its bugs show only in subscriptions
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

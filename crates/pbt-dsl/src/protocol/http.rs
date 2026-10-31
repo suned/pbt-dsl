@@ -47,6 +47,7 @@ impl Http {
                 ],
                 settings: Vec::new(),
                 beneath: None,
+                session: None,
             },
         }
     }

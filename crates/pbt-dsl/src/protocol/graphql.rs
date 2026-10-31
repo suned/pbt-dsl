@@ -3,6 +3,11 @@
 //! leaves it out), and HTTP's `status` and `headers`. Settings: `endpoint`, by default `/graphql`, and
 //! `schema`, an SDL file. With a schema, a document is validated against it, its variables against the
 //! request's, and the shape of `data` follows from its selection.
+//!
+//! A `subscription` document opens a subscription (ADR 0034), over `graphql-transport-ws` on a WebSocket at
+//! `subscription_endpoint` (by default `endpoint`), with `init` as the `connection_init` payload. Its opening
+//! has the fields `subscription`, the handle, and `errors`; each `next` is an event with `data` and
+//! `errors`, and `error` or `complete` its end, with `errors`. Nothing acknowledges a subscription.
 
 use apollo_compiler::ast;
 use apollo_compiler::executable::{self, ExecutableDocument, Selection, SelectionSet};
@@ -11,9 +16,10 @@ use apollo_compiler::validation::{DiagnosticList, Valid};
 use apollo_compiler::{Node, Schema};
 use serde_json::{Map, Value as Json, json};
 
+use super::websocket::{Frame, WebSocket};
 use super::{
-    Adapter, Arg, CheckRequest, Checked, Declaration, Encoded, FieldType, HeadPart, Place, Problem,
-    Received, ResponseField, Setting, Settings, Shape, http,
+    Adapter, Arg, CheckRequest, Checked, Declaration, Encoded, FieldType, HeadPart, Message, Place,
+    Problem, Received, ResponseField, Session, SessionDeclaration, Setting, Settings, Shape, http,
 };
 use crate::value::Value;
 
@@ -39,6 +45,7 @@ impl Graphql {
                 request_fields: vec![
                     ("variables".into(), FieldType::Json),
                     ("headers".into(), FieldType::Headers),
+                    ("init".into(), FieldType::Json),
                 ],
                 response_fields: vec![
                     field("data", FieldType::Json, None),
@@ -57,12 +64,38 @@ impl Graphql {
                         file: true,
                         default: None,
                     },
+                    Setting {
+                        name: "subscriptions".into(),
+                        file: false,
+                        default: Some(TRANSPORT.into()),
+                    },
+                    Setting {
+                        name: "subscription_endpoint".into(),
+                        file: false,
+                        default: None,
+                    },
                 ],
                 beneath: Some("http".into()),
+                session: Some(SessionDeclaration {
+                    handle: "subscription".into(),
+                    opening_fields: vec![
+                        field("subscription", FieldType::Handle, None),
+                        field("errors", FieldType::Json, Some(json!([]))),
+                    ],
+                    event_fields: vec![
+                        field("data", FieldType::Json, None),
+                        field("errors", FieldType::Json, Some(json!([]))),
+                    ],
+                    end_fields: vec![field("errors", FieldType::Json, Some(json!([])))],
+                    acknowledged: false,
+                }),
             },
         }
     }
 }
+
+/// The transport for subscriptions, and the WebSocket subprotocol it is spoken as.
+const TRANSPORT: &str = "graphql-transport-ws";
 
 /// The schema, if the settings name one and it is valid.
 fn schema(settings: &Settings) -> Option<Result<Valid<Schema>, DiagnosticList>> {
@@ -268,11 +301,24 @@ impl Adapter for Graphql {
                 message: format!("the schema is not valid: {}", shown.join("; ")),
             });
         }
-        let endpoint = settings.get("endpoint").unwrap_or("/graphql");
-        if !endpoint.starts_with('/') {
+        for name in ["endpoint", "subscription_endpoint"] {
+            if let Some(path) = settings.get(name)
+                && !path.starts_with('/')
+            {
+                problems.push(Problem {
+                    place: Place::Setting(name.into()),
+                    message: format!("`{name}` is a path, such as \"/graphql\""),
+                });
+            }
+        }
+        if let Some(t) = settings.get("subscriptions")
+            && t != TRANSPORT
+        {
             problems.push(Problem {
-                place: Place::Setting("endpoint".into()),
-                message: "the endpoint is a path, such as \"/graphql\"".into(),
+                place: Place::Setting("subscriptions".into()),
+                message: format!(
+                    "subscriptions are spoken as \"{TRANSPORT}\" for now; \"{t}\" is not supported"
+                ),
             });
         }
         problems
@@ -354,12 +400,18 @@ impl Adapter for Graphql {
                 }
             },
         };
-        if operation.kind == ast::OperationType::Subscription {
-            checked.problems.push(whole(
-                "subscriptions are not supported yet; a request is a query or a mutation (ADR 0033)".into(),
-            ));
-            checked.shapes.clear();
-            return checked;
+        // A subscription opens one, whose events have the shape its selection gives (ADR 0034).
+        checked.opens = operation.kind == ast::OperationType::Subscription;
+        if !checked.opens && request.fields.iter().any(|(f, _)| *f == "init") {
+            checked.problems.push(Problem {
+                place: Place::Field {
+                    name: "init".into(),
+                    key: None,
+                },
+                message:
+                    "`init` is sent when a subscription opens; this document is not a subscription"
+                        .into(),
+            });
         }
         check_variables(&operation, request, &mut checked.problems);
         checked
@@ -426,6 +478,187 @@ impl Adapter for Graphql {
                 get("headers").unwrap_or(Value::Object(Default::default())),
             ),
         ])
+    }
+
+    fn open(&self, args: &[(String, Arg)], settings: &Settings) -> Box<dyn Session> {
+        let mut payload = Map::new();
+        let mut headers = Vec::new();
+        let mut init = None;
+        for (name, arg) in args {
+            match (name.as_str(), arg) {
+                ("document", Arg::Text(d)) => {
+                    payload.insert("query".into(), Json::String(d.clone()));
+                }
+                ("variables", Arg::Json(v)) => {
+                    payload.insert("variables".into(), v.clone());
+                }
+                ("headers", Arg::Headers(h)) => headers.extend(h.iter().cloned()),
+                ("init", Arg::Json(v)) => init = Some(v.clone()),
+                _ => unreachable!("checked: a graphql request's fields"),
+            }
+        }
+        let path = settings
+            .get("subscription_endpoint")
+            .or(settings.get("endpoint"))
+            .unwrap_or("/graphql");
+        let (socket, upgrade) = WebSocket::handshake(path, TRANSPORT, &headers);
+        let mut init_message = json!({"type": "connection_init"});
+        if let Some(i) = init {
+            init_message["payload"] = i;
+        }
+        Box::new(Subscription {
+            socket,
+            upgrade: Some(upgrade),
+            init: init_message.to_string(),
+            subscribe: json!({"id": ID, "type": "subscribe", "payload": payload}).to_string(),
+            ended: false,
+        })
+    }
+}
+
+/// The id of the one operation on each WebSocket: each subscription has a connection of its own
+/// (ADR 0034).
+const ID: &str = "1";
+
+/// A subscription over `graphql-transport-ws`: upgrade, `connection_init`, and once the service
+/// acknowledges the connection, `subscribe`.
+struct Subscription {
+    socket: WebSocket,
+    upgrade: Option<Vec<u8>>,
+    init: String,
+    subscribe: String,
+    ended: bool,
+}
+
+/// An `errors` list of one error, for an end that is not GraphQL's own.
+fn error(message: &str, code: Option<Json>) -> Value {
+    let mut e = json!({ "message": message });
+    if let Some(code) = code {
+        e["extensions"] = json!({ "code": code });
+    }
+    Value::Text(Json::Array(vec![e]).to_string())
+}
+
+impl Subscription {
+    fn end(&mut self, errors: Value) -> Message {
+        self.ended = true;
+        Message::End(vec![("errors".into(), errors)])
+    }
+
+    /// What a message of `graphql-transport-ws` means.
+    fn message(&mut self, text: &str) -> Option<Message> {
+        let Ok(Json::Object(m)) = serde_json::from_str::<Json>(text) else {
+            return Some(self.end(error(
+                &format!("the service sent a message that is not graphql-transport-ws: {text}"),
+                None,
+            )));
+        };
+        let kind = m.get("type").and_then(Json::as_str).unwrap_or("");
+        let ours = m.get("id").and_then(Json::as_str) == Some(ID);
+        let payload = m.get("payload").cloned().unwrap_or(Json::Null);
+        match kind {
+            "connection_ack" => Some(Message::Send(self.socket.text(&self.subscribe))),
+            "ping" => Some(Message::Send(
+                self.socket.text(&json!({"type": "pong"}).to_string()),
+            )),
+            "pong" => None,
+            "next" if ours => {
+                let data = payload.get("data").cloned().unwrap_or(Json::Null);
+                let errors = payload.get("errors").cloned().unwrap_or(json!([]));
+                Some(Message::Event(vec![
+                    ("data".into(), Value::Text(data.to_string())),
+                    ("errors".into(), Value::Text(errors.to_string())),
+                ]))
+            }
+            "error" if ours => Some(self.end(Value::Text(payload.to_string()))),
+            "complete" if ours => Some(self.end(Value::Text("[]".into()))),
+            _ => Some(self.end(error(
+                &format!("the service sent a message the subscription does not expect: {text}"),
+                None,
+            ))),
+        }
+    }
+}
+
+impl Session for Subscription {
+    fn start(&mut self) -> Vec<u8> {
+        self.upgrade.take().unwrap_or_default()
+    }
+
+    fn read(&mut self, bytes: &[u8]) -> Vec<Message> {
+        let mut out = Vec::new();
+        for frame in self.socket.read(bytes) {
+            if self.ended {
+                break;
+            }
+            let m = match frame {
+                Frame::Upgraded => Some(Message::Send(self.socket.text(&self.init))),
+                Frame::Refused { status } => Some(self.end(error(
+                    &format!("the service refused the WebSocket with HTTP {status}"),
+                    Some(json!(status)),
+                ))),
+                Frame::Text(text) => self.message(&text),
+                Frame::Binary(_) => Some(self.end(error(
+                    "the service sent a binary message, which graphql-transport-ws does not have",
+                    None,
+                ))),
+                Frame::Close { code, reason } => Some(self.end(error(
+                    &format!("the service closed the WebSocket: {reason}"),
+                    code.map(|c| json!(c)),
+                ))),
+                Frame::Send(bytes) => Some(Message::Send(bytes)),
+                Frame::Broken(why) => Some(self.end(error(&why, None))),
+            };
+            out.extend(m);
+        }
+        out
+    }
+
+    fn closed(&mut self) -> Vec<Message> {
+        if self.ended {
+            return Vec::new();
+        }
+        vec![self.end(error("the service closed the connection", None))]
+    }
+
+    fn close(&mut self) -> Vec<u8> {
+        if self.ended {
+            return Vec::new();
+        }
+        self.socket
+            .text(&json!({"id": ID, "type": "complete"}).to_string())
+    }
+
+    fn opened(&self, handle: Value) -> Vec<(String, Value)> {
+        vec![
+            ("subscription".into(), handle),
+            ("errors".into(), Value::Text("[]".into())),
+        ]
+    }
+
+    fn refused(
+        &self,
+        events: &[Vec<(String, Value)>],
+        end: &[(String, Value)],
+    ) -> Vec<(String, Value)> {
+        // A server that resolves a subscription's root field to an error sends it as an event and then
+        // completes, as Apollo Server does; one that refuses before it runs sends `error`. Either way the
+        // errors are the refusal's.
+        let mut errors = Vec::new();
+        for fields in events.iter().map(Vec::as_slice).chain([end]) {
+            if let Some((_, Value::Text(t))) = fields.iter().find(|(n, _)| n == "errors")
+                && let Ok(Json::Array(list)) = serde_json::from_str::<Json>(t)
+            {
+                errors.extend(list);
+            }
+        }
+        vec![
+            ("subscription".into(), Value::Null),
+            (
+                "errors".into(),
+                Value::Text(Json::Array(errors).to_string()),
+            ),
+        ]
     }
 }
 
@@ -533,24 +766,182 @@ mod tests {
     }
 
     #[test]
-    fn one_operation_and_no_subscriptions() {
+    fn one_operation_and_a_subscription_opens_one() {
         assert!(
             !check("query A { me { name } } query B { me { name } }", None)
                 .problems
                 .is_empty()
         );
-        let no_schema = |doc: &str| {
+        let no_schema = |doc: &str, fields: Vec<(&'static str, Option<Vec<&'static str>>)>| {
             Graphql::new().check(
                 &CheckRequest {
                     constants: vec![("document", doc)],
-                    fields: Vec::new(),
+                    fields,
                 },
                 &Settings::default(),
             )
         };
-        assert!(no_schema("query { a }").problems.is_empty());
-        assert!(!no_schema("subscription { a }").problems.is_empty());
-        assert!(!no_schema("query { a ").problems.is_empty());
+        let query = no_schema("query { a }", Vec::new());
+        assert!(query.problems.is_empty() && !query.opens);
+        let subscription = no_schema("subscription { a }", vec![("init", None)]);
+        assert!(subscription.problems.is_empty() && subscription.opens);
+        let init = no_schema("query { a }", vec![("init", None)]);
+        assert_eq!(
+            init.problems[0].place,
+            Place::Field {
+                name: "init".into(),
+                key: None
+            }
+        );
+        assert!(!no_schema("query { a ", Vec::new()).problems.is_empty());
+    }
+
+    /// A message of `graphql-transport-ws`, in a frame as a service sends it.
+    fn from_service(message: Json) -> Vec<u8> {
+        let text = message.to_string();
+        let mut out = vec![0x81];
+        if text.len() < 126 {
+            out.push(text.len() as u8);
+        } else {
+            out.push(126);
+            out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(text.as_bytes());
+        out
+    }
+
+    /// The text of a frame the client sent.
+    fn sent(frame: &[u8]) -> Json {
+        let (len, at) = match frame[1] & 0x7f {
+            126 => (u16::from_be_bytes([frame[2], frame[3]]) as usize, 8),
+            n => (n as usize, 6),
+        };
+        let mask = &frame[at - 4..at];
+        let text: Vec<u8> = frame[at..at + len]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        serde_json::from_slice(&text).unwrap()
+    }
+
+    fn subscription() -> Box<dyn Session> {
+        let mut settings = Settings::default();
+        settings.0.insert("endpoint".into(), "/api".into());
+        Graphql::new().open(
+            &[
+                ("document".into(), Arg::Text("subscription { a }".into())),
+                ("variables".into(), Arg::Json(json!({"room": "r"}))),
+                (
+                    "init".into(),
+                    Arg::Json(json!({"authorization": "Bearer ada"})),
+                ),
+            ],
+            &settings,
+        )
+    }
+
+    const UPGRADED: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+
+    #[test]
+    fn a_subscription_initialises_then_subscribes() {
+        let mut s = subscription();
+        let upgrade = String::from_utf8(s.start()).unwrap();
+        assert!(upgrade.starts_with("GET /api HTTP/1.1\r\n"));
+        assert!(upgrade.contains("Sec-WebSocket-Protocol: graphql-transport-ws\r\n"));
+
+        let Message::Send(init) = &s.read(UPGRADED)[0] else {
+            panic!("connection_init")
+        };
+        assert_eq!(
+            sent(init),
+            json!({"type": "connection_init", "payload": {"authorization": "Bearer ada"}})
+        );
+        let Message::Send(subscribe) = &s.read(&from_service(json!({"type": "connection_ack"})))[0]
+        else {
+            panic!("subscribe")
+        };
+        assert_eq!(
+            sent(subscribe),
+            json!({"id": "1", "type": "subscribe", "payload": {"query": "subscription { a }", "variables": {"room": "r"}}})
+        );
+        let Message::Send(pong) = &s.read(&from_service(json!({"type": "ping"})))[0] else {
+            panic!("pong")
+        };
+        assert_eq!(sent(pong), json!({"type": "pong"}));
+
+        let next = json!({"id": "1", "type": "next", "payload": {"data": {"a": 1}}});
+        assert_eq!(
+            s.read(&from_service(next)),
+            [Message::Event(vec![
+                ("data".into(), Value::Text("{\"a\":1}".into())),
+                ("errors".into(), Value::Text("[]".into())),
+            ])]
+        );
+        assert_eq!(sent(&s.close()), json!({"id": "1", "type": "complete"}));
+        assert_eq!(
+            s.read(&from_service(json!({"id": "1", "type": "complete"}))),
+            [Message::End(vec![(
+                "errors".into(),
+                Value::Text("[]".into())
+            )])]
+        );
+        assert!(s.close().is_empty());
+        assert!(s.closed().is_empty());
+    }
+
+    #[test]
+    fn a_refusal_gathers_the_errors_sent_before_the_end() {
+        let mut s = subscription();
+        s.start();
+        s.read(UPGRADED);
+        s.read(&from_service(json!({"type": "connection_ack"})));
+        let error = json!({"message": "no", "extensions": {"code": "FORBIDDEN"}});
+        let next = json!({"id": "1", "type": "next", "payload": {"data": null, "errors": [error]}});
+        let Message::Event(event) = &s.read(&from_service(next))[0] else {
+            panic!("an event")
+        };
+        let Message::End(end) = &s.read(&from_service(json!({"id": "1", "type": "complete"})))[0]
+        else {
+            panic!("the end")
+        };
+        let fields = s.refused(std::slice::from_ref(event), end);
+        assert_eq!(fields[0], ("subscription".into(), Value::Null));
+        assert_eq!(
+            fields[1],
+            ("errors".into(), Value::Text(json!([error]).to_string()))
+        );
+        assert_eq!(
+            s.opened(Value::Handle("subscription".into(), 0))[0].1,
+            Value::Handle("subscription".into(), 0)
+        );
+    }
+
+    #[test]
+    fn a_closed_websocket_ends_the_subscription() {
+        let mut s = subscription();
+        s.start();
+        s.read(UPGRADED);
+        let mut close = vec![0x88, 11];
+        close.extend_from_slice(&4403u16.to_be_bytes());
+        close.extend_from_slice(b"Forbidden");
+        let Message::End(end) = &s.read(&close)[0] else {
+            panic!("the end")
+        };
+        let errors: Json = match &end[0].1 {
+            Value::Text(t) => serde_json::from_str(t).unwrap(),
+            other => panic!("{other}"),
+        };
+        assert_eq!(errors[0]["extensions"]["code"], json!(4403));
+
+        let mut refused = subscription();
+        refused.start();
+        let Message::End(end) =
+            &refused.read(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")[0]
+        else {
+            panic!("the end")
+        };
+        assert!(matches!(&end[0].1, Value::Text(t) if t.contains("401")));
     }
 
     #[test]

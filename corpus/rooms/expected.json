@@ -1,0 +1,421 @@
+{
+  "service": "rooms",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "foreign-subscribe": {
+      "description": "`messageChanged` checks that the room exists, not that the viewer owns it, so anyone can listen to another user's room.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create_room",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "subscribe",
+          "viewer": "bob",
+          "room": "room#0"
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "response": {
+            "refused": [
+              {
+                "path": [
+                  "messageChanged"
+                ],
+                "extensions": {
+                  "code": "NOT_FOUND"
+                }
+              }
+            ]
+          },
+          "events": {}
+        },
+        "observed": {
+          "response": {
+            "subscription": "subscription#0"
+          },
+          "events": {}
+        }
+      }
+    },
+    "first-missing": {
+      "description": "A subscription drops the first message it should deliver.",
+      "violation": "timeout",
+      "minimal_case": [
+        {
+          "op": "create_room",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "subscribe",
+          "viewer": "ada",
+          "room": "room#0"
+        },
+        {
+          "op": "post",
+          "viewer": "ada",
+          "room": "room#0",
+          "text": "a"
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "post": {
+                  "id": "m1",
+                  "text": "a"
+                }
+              }
+            }
+          },
+          "events": {
+            "subscription#0": [
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "a"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "observed": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "post": {
+                  "id": "m1",
+                  "text": "a"
+                }
+              }
+            }
+          },
+          "events": {}
+        }
+      }
+    },
+    "heard-after-close": {
+      "description": "Completing a subscription does not stop it, so the client still hears of later messages.",
+      "violation": "effect",
+      "minimal_case": [
+        {
+          "op": "create_room",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "subscribe",
+          "viewer": "ada",
+          "room": "room#0"
+        },
+        {
+          "op": "unsubscribe",
+          "subscription": "subscription#0"
+        },
+        {
+          "op": "post",
+          "viewer": "ada",
+          "room": "room#0",
+          "text": "a"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "post": {
+                  "id": "m1",
+                  "text": "a"
+                }
+              }
+            }
+          },
+          "events": {}
+        },
+        "observed": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "post": {
+                  "id": "m1",
+                  "text": "a"
+                }
+              }
+            }
+          },
+          "events": {
+            "subscription#0": [
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "a"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "double-delivery": {
+      "description": "A viewer's second subscription to a room registers their first one again, so the first hears of every message twice.",
+      "violation": "effect",
+      "minimal_case": [
+        {
+          "op": "create_room",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "subscribe",
+          "viewer": "ada",
+          "room": "room#0"
+        },
+        {
+          "op": "subscribe",
+          "viewer": "ada",
+          "room": "room#0"
+        },
+        {
+          "op": "post",
+          "viewer": "ada",
+          "room": "room#0",
+          "text": "a"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "post": {
+                  "id": "m1",
+                  "text": "a"
+                }
+              }
+            }
+          },
+          "events": {
+            "subscription#0": [
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "a"
+                  }
+                }
+              }
+            ],
+            "subscription#1": [
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "a"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "observed": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "post": {
+                  "id": "m1",
+                  "text": "a"
+                }
+              }
+            }
+          },
+          "events": {
+            "subscription#0": [
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "a"
+                  }
+                }
+              },
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "a"
+                  }
+                }
+              }
+            ],
+            "subscription#1": [
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "a"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "stale-edit": {
+      "description": "`edit` tells subscriptions about the message before it changes its text, so they hear the old text.",
+      "violation": "effect",
+      "minimal_case": [
+        {
+          "op": "create_room",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "post",
+          "viewer": "ada",
+          "room": "room#0",
+          "text": "a"
+        },
+        {
+          "op": "subscribe",
+          "viewer": "ada",
+          "room": "room#0"
+        },
+        {
+          "op": "edit",
+          "viewer": "ada",
+          "message": "message#0",
+          "text": "b"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "edit": {
+                  "id": "m1",
+                  "text": "b"
+                }
+              }
+            }
+          },
+          "events": {
+            "subscription#0": [
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "b"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "observed": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "edit": {
+                  "id": "m1",
+                  "text": "b"
+                }
+              }
+            }
+          },
+          "events": {
+            "subscription#0": [
+              {
+                "data": {
+                  "messageChanged": {
+                    "id": "m1",
+                    "text": "a"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "delete-keeps-open": {
+      "description": "`deleteRoom` leaves the room's subscriptions open, so they never end.",
+      "violation": "timeout",
+      "minimal_case": [
+        {
+          "op": "create_room",
+          "viewer": "ada",
+          "name": "a"
+        },
+        {
+          "op": "subscribe",
+          "viewer": "ada",
+          "room": "room#0"
+        },
+        {
+          "op": "delete_room",
+          "viewer": "ada",
+          "room": "room#0"
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "deleteRoom": true
+              }
+            }
+          },
+          "events": {
+            "subscription#0": [
+              "complete"
+            ]
+          }
+        },
+        "observed": {
+          "response": {
+            "status": 200,
+            "body": {
+              "data": {
+                "deleteRoom": true
+              }
+            }
+          },
+          "events": {}
+        }
+      }
+    }
+  }
+}

@@ -37,6 +37,49 @@ pub fn encode_request(
     out
 }
 
+/// The bytes of a request that asks to upgrade the connection to `protocol`, such as `websocket`, keeping
+/// it open (ADR 0034). `headers` are sent as given, after the ones the upgrade needs.
+pub fn encode_upgrade(path: &str, protocol: &str, headers: &[(String, String)]) -> Vec<u8> {
+    let mut head = format!(
+        "GET {path} HTTP/1.1\r\nHost: sut\r\nConnection: Upgrade\r\nUpgrade: {protocol}\r\n"
+    );
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    head.into_bytes()
+}
+
+/// A response's status line and headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    /// How many bytes they take, up to and including the empty line after them.
+    pub len: usize,
+    pub status: u16,
+    /// Each header as it was sent, in order.
+    pub headers: Vec<(String, String)>,
+}
+
+/// A response's status line and headers, once all of them have been read. What follows is not read, as
+/// after a switch of protocols.
+pub fn response_head(raw: &[u8]) -> Option<Head> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let mut lines = head.split("\r\n");
+    let status = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let headers = lines
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_string(), value.trim().to_string()))
+        })
+        .collect();
+    Some(Head {
+        len: split + 4,
+        status,
+        headers,
+    })
+}
+
 /// A request a SUT sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -287,6 +330,23 @@ mod tests {
             encode_response(204, "No Content", &[], b""),
             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn an_upgrade_keeps_the_connection() {
+        let raw = encode_upgrade("/ws", "websocket", &[("A".into(), "b".into())]);
+        assert_eq!(
+            String::from_utf8(raw).unwrap(),
+            "GET /ws HTTP/1.1\r\nHost: sut\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nA: b\r\n\r\n"
+        );
+        let answer = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n\x81\x00";
+        let head = response_head(answer).unwrap();
+        assert_eq!((head.len, head.status), (answer.len() - 2, 101));
+        assert_eq!(
+            head.headers,
+            [("Upgrade".to_string(), "websocket".to_string())]
+        );
+        assert_eq!(response_head(b"HTTP/1.1 101 Switching"), None);
     }
 
     #[test]

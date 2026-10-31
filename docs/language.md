@@ -8,12 +8,13 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 [0020](adr/0020-time-in-the-dsl.md) (time), [0021](adr/0021-effects-in-the-dsl.md) (effects),
 [0028](adr/0028-generate-structured-and-invalid-input.md) (structured and invalid input),
 [0030](adr/0030-resources-in-the-dsl.md) (resources),
-[0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) (protocols) and
-[0033](adr/0033-graphql-in-the-dsl.md) (GraphQL). The examples come from the corpus:
+[0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) (protocols),
+[0033](adr/0033-graphql-in-the-dsl.md) (GraphQL) and [0034](adr/0034-graphql-subscriptions-in-the-dsl.md)
+(subscriptions). The examples come from the corpus:
 [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt),
 [`sessions.pbt`](../corpus/sessions/sessions.pbt), [`attachments.pbt`](../corpus/attachments/attachments.pbt),
-[`orders.pbt`](../corpus/orders/orders.pbt), [`canvases.pbt`](../corpus/canvases/canvases.pbt) and
-[`projects.pbt`](../corpus/projects/projects.pbt).
+[`orders.pbt`](../corpus/orders/orders.pbt), [`canvases.pbt`](../corpus/canvases/canvases.pbt),
+[`projects.pbt`](../corpus/projects/projects.pbt) and [`rooms.pbt`](../corpus/rooms/rooms.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
@@ -394,8 +395,8 @@ action get_task(viewer from viewers, task from task_ids) {
 | `status` | response | HTTP's | not checked |
 | `headers` | response | HTTP's | not checked |
 
-- **A document** holds exactly one operation, a query or a mutation, and any fragments it uses.
-  Subscriptions are not supported. It is a constant: written out, without `{…}`.
+- **A document** holds exactly one operation and any fragments it uses. It is a constant: written out,
+  without `{…}`. A `subscription` opens a subscription (see [Subscriptions](#subscriptions)).
 - **`errors` is `[]` unless the line says otherwise**, so `expect data {"task": null}` also says that
   nothing went wrong. To allow errors, state them, such as
   `errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]`, or `errors [...]` for any. An
@@ -404,7 +405,9 @@ action get_task(viewer from viewers, task from task_ids) {
   application/graphql-response+json, application/json`, the headers given, and the body
   `{"query": …, "variables": …}`. A response that is not JSON with `data` or `errors` is a `response`
   violation.
-- **Settings**: `endpoint`, the path, by default `"/graphql"`; `schema`, an SDL file. With a schema, `pbt
+- **Settings**: `endpoint`, the path, by default `"/graphql"`; `schema`, an SDL file; `subscriptions`, the
+  transport for subscriptions, `"graphql-transport-ws"` and for now only that; `subscription_endpoint`,
+  the path of its WebSocket, by default `endpoint`. With a schema, `pbt
   check` validates each document against it and reports mistakes at their place in the document; checks
   that the variables written are the document's, and that its required ones are given; and checks `data`
   patterns against the selection: a field the document does not select, `null` where the schema does not
@@ -412,6 +415,95 @@ action get_task(viewer from viewers, task from task_ids) {
   match.
 - **Invalid variables** are sent as drawn. Apollo Server, for one, refuses a value of the wrong type with
   `400` and `BAD_USER_INPUT` before the service sees it, so a rule for invalid input states that.
+
+### Subscriptions
+
+A GraphQL `subscription` stays open across actions, and other actions cause its events
+([ADR 0034](adr/0034-graphql-subscriptions-in-the-dsl.md)). An action opens one, and its `expect` line binds
+a handle for it, which the model keeps like an id. The actions that cause events state them as effect
+lines, one for each subscription that should hear of them, and an action with `close` ends one.
+
+```text
+action subscribe(viewer from viewers, room from room_ids) {
+  request graphql """
+    subscription($room: ID!) {
+      messageChanged(room: $room) { id text }
+    }
+  """ on api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
+  when room not in owner -> {
+    expect errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}],
+      within 100ms
+  }
+  otherwise              -> {
+    expect subscription any s, within 100ms
+    afterwards listening[s] becomes room
+  }
+}
+
+action post(viewer from viewers, room from room_ids, body from texts) {
+  request graphql """…""" on api with variables {"room": room, "text": body}, headers {…}
+  …
+  otherwise -> {
+    expect data {"post": {"id": any id, "text": body}} where id not in room_of
+    expect event on s, data {"messageChanged": {"id": id, "text": body}}, within 100ms
+      for each s in listening where listening[s] = room
+    afterwards room_of[id] becomes room
+  }
+}
+
+action unsubscribe(s from subscriptions) {
+  close s
+  afterwards s not in listening
+}
+```
+
+| Field | Of | Meaning | Left out |
+|---|---|---|---|
+| `init` | the opening's request | a JSON object, sent as the `connection_init` payload | none is sent |
+| `subscription` | the opening | the handle, bound with `any <name>` | |
+| `errors` | the opening | the errors of a refusal | `[]`: not refused |
+| `data`, `errors` | an event | as in a response | `errors []` |
+| `errors` | an end | the errors it ended with | `[]` |
+
+- **The opening** has `subscription` and `errors` in place of a response's fields, and the lines outside
+  the actions do not apply to it. Nothing acknowledges a subscription, so the line that binds the handle
+  says with `within` how long it may take to come into effect, and the framework waits that long before
+  the next action. If the service ends the subscription first, it is refused, with the errors it sent,
+  whether in an `error` message or in events before `complete`.
+- **A handle** is a value of its own kind: it can be compared, kept in the state and drawn with `one of`,
+  and reports show it as `subscription#0`, `subscription#1`, in the order they were opened. It is never
+  sent.
+- **Events are effects** (see [Effects](#effects)), checked while later actions run
+  ([ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)). The framework reads
+  every open subscription for the whole test case. An action does not wait for its events: each event line
+  is open from the start of its action until its bound, and an event can satisfy a line of any action whose
+  window was open when it arrived. A line still unmatched when its window closes is a `timeout` violation of
+  its action. An event or an end that no line takes, once every window it could have joined has closed, is
+  an `effect` violation; the report says during which step it arrived, and the check is named after the
+  action that opened its subscription, so that shrinking keeps it however it was revealed. Such a violation
+  may be found while a later step runs. At the end of a test case, the framework waits until the last
+  window has closed; nothing that arrives after that is checked.
+
+  | Line | Matches one |
+  |---|---|
+  | `expect event on <handle>[, data <pattern>][, errors <pattern>]` | event on that subscription |
+  | `expect end on <handle>[, errors <pattern>]` | end of that subscription by the service: `complete`, or `error` with its errors |
+
+  Event lines take `within` as other effect lines do; without it, the event must have arrived by the time
+  the response has, which an event rarely has. `data` patterns are checked against the subscription's
+  selection. An event line cannot bind a value with `any`, since the model has moved on by the time its
+  event is checked; write the value the event must have.
+- **`close <handle>`** takes the place of an action's `request`. It sends `complete`, and gets no
+  response, so the action has only effect lines and `afterwards` lines. The subscription's connection stays
+  open, so that anything the service still sends on it is seen. Closing a subscription that has ended does
+  nothing.
+- **On the wire**: each subscription has a connection of its own: an HTTP upgrade to a WebSocket with the
+  subprotocol `graphql-transport-ws`, with the request's `headers`, then `connection_init` with `init`,
+  then, once the service acknowledges the connection, `subscribe` with the document and `variables`. A
+  `ping` is answered with a `pong`. An upgrade the service refuses, or a WebSocket it closes, ends the
+  subscription with one error that says so, with the HTTP status or the close code as its `code`.
+- **Shrinking.** When the step that opened a subscription is deleted, its handle never enters the state,
+  so later lines do not expect its events and an action that would draw it is not chosen.
 
 ## Time
 
@@ -454,7 +546,8 @@ action create(ttl from ttls) {
 
 A request can do more than answer: write files and send requests of its own. `expect` lines state those
 effects too, one line each, after the line for the response. The service runs in a VM that observes them,
-so this needs isolation: `pbt run --no-isolation` refuses a specification with an effect line.
+so this needs isolation: `pbt run --no-isolation` refuses a specification with an effect line, other than
+an event line (see [Subscriptions](#subscriptions)), which the framework reads itself.
 
 ```text
 action put(key from keys, value from values) {
@@ -504,7 +597,12 @@ action put(key from keys, value from values) {
   is HTTP or not in the whole specification.
 - **The framework's answers.** To an HTTP request it answers `204 No Content`; on any other connection it
   reads until the service closes its side, and answers nothing.
-- **`where`** after an effect line adds conditions on what it and the response bound.
+- **`where`** after an effect line adds conditions on what it and the response bound. Effect lines see
+  what the response bound, too.
+- **`for each <name> in <collection> [where <condition>]`** at the end of an effect line makes it one line
+  for each element that meets the condition, with the element as `name`, such as one event for each
+  subscription to a room (see [Subscriptions](#subscriptions)). Such a line binds nothing, and so has no
+  `where` of its own.
 - **What counts.** The net change of the request: a temporary file created and renamed while the request
   was handled is not seen. Directories are not effects. What the service does while it starts is not an
   effect of any request.
@@ -598,6 +696,9 @@ steps back it is.
 | Every element | `<condition> for each k in x`: the condition holds for every key of the map `x`, element of the set `x`, or element of the list `x` |
 | Sum | `sum of <integer> for each k in x`: the integers added up, one for each key or element |
 
+`for each k in x where <condition>` counts only the keys or elements for which the condition holds, in
+every form above: `sum of balances[k] for each k in balances where k != id`.
+
 `for each` binds most loosely: `a and b for each k in x` states both conditions for every `k`; use
 parentheses for a narrower scope. After `in` comes a name, possibly indexed, so in
 `sum of m[k] for each k in m = n` the sum is compared with `n`. The name `k` can be used only in that
@@ -606,8 +707,8 @@ expression, and must not already be defined.
 Over a state, `for each` goes through its keys or elements in the order they entered it, and over a list in
 its order.
 
-There are no type annotations: text, integers, durations, times, conditions, maps, sets, lists and objects
-are inferred,
+There are no type annotations: text, integers, durations, times, conditions, maps, sets, lists, objects and
+subscriptions are inferred,
 and mixing them is an error before anything runs. Values are never converted, except that interpolation
 writes an integer in decimal, and `as` writes a time or a duration as an integer. Looking up a map entry that does not exist is a mistake in the specification.
 

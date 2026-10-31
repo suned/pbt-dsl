@@ -14,6 +14,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`canvases`](canvases/SPEC.md) | time per request, a fixed memory limit with a capacity in the model, an outbound call made in the background within a time | Python (stdlib) |
 | [`deposits`](deposits/SPEC.md) | a third-party dependency imitated from its contract: answers that matter, idempotency, faults, signed webhooks delivered at least once and in any order, a destination that is only allowed | Python (stdlib) |
 | [`projects`](projects/SPEC.md) | a GraphQL API: aliases, partial data with errors at a path, errors that leave `data` unchanged, nested fields of a mutation's result, error codes, HTTP status and an `Authorization` header | Node, Apollo Server |
+| [`rooms`](rooms/SPEC.md) | GraphQL subscriptions held open across actions: who may subscribe, events caused by other actions, delivery to exactly the right subscriptions, closing and ending | Node, Apollo Server, graphql-ws |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -49,6 +50,13 @@ production do, so that the adapter is checked against what a real GraphQL server
 installed from `package-lock.json` into `node_modules/`, which is not committed, by `npm ci`, which
 `devbox run test-corpus` and `devbox run test-pbt` run first. Two of its bugs, `orphan-tasks` and
 `assignee-email-leak`, return the same `data` as the correct service and differ only in `errors`.
+
+`rooms` subscribes to GraphQL subscriptions over WebSocket
+([ADR 0034](../docs/adr/0034-graphql-subscriptions-in-the-dsl.md)). Every one of its bugs answers every query
+and mutation correctly, and shows only in a subscription: one that should have been refused, an event
+missing, sent twice, sent after closing, or with stale data, or a subscription that never ends. Its
+packages are installed as `projects`' are. The framework reads subscriptions itself, so its bugs are
+caught with plain processes too.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

@@ -150,6 +150,8 @@ pub struct Stmt {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StmtKind {
     Request(Request),
+    /// `close <handle>`: ends a subscription from the client's side, in place of a request (ADR 0034).
+    Close(Expr),
     Expect(Expect),
     /// An `expect` line for an effect (ADR 0021).
     Effect(Effect),
@@ -202,12 +204,22 @@ pub struct Expect {
 }
 
 /// An `expect` line for something the service does outside its response (ADR 0021), with an optional
-/// bound on when it happens (ADR 0030) and an optional `where` on what its patterns bind.
+/// bound on when it happens (ADR 0030), an optional `where` on what its patterns bind, and an optional
+/// `for each … [where …]`, which makes it one line for each element (ADR 0034).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
     pub kind: EffectKind,
     pub within: Option<Expr>,
     pub where_: Option<Expr>,
+    pub each: Option<Box<Each>>,
+}
+
+/// `for each <name> in <collection> [where <condition>]` after an effect line (ADR 0034).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Each {
+    pub name: Ident,
+    pub collection: Expr,
+    pub filter: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -229,6 +241,16 @@ pub enum EffectKind {
     Connection {
         destination: Expr,
         contents: Option<Expr>,
+    },
+    /// `expect event on <handle>[, <field> <pattern>, …]`: an event on an open subscription (ADR 0034).
+    Event {
+        handle: Expr,
+        fields: Vec<(Ident, Expr)>,
+    },
+    /// `expect end on <handle>[, <field> <pattern>, …]`: the service ended a subscription (ADR 0034).
+    End {
+        handle: Expr,
+        fields: Vec<(Ident, Expr)>,
     },
 }
 
@@ -345,12 +367,14 @@ pub enum ExprKind {
     Each(Box<Binder>),
 }
 
-/// The body of `for each` or `sum of`, with the name it binds and what the name ranges over.
+/// The body of `for each` or `sum of`, with the name it binds, what the name ranges over, and the condition
+/// after `where` that elements must meet to count (ADR 0034).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Binder {
     pub body: Expr,
     pub name: Ident,
     pub collection: Expr,
+    pub filter: Option<Expr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

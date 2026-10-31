@@ -1,0 +1,143 @@
+// Chat rooms over GraphQL, with a subscription to a room's messages, served by Apollo Server and graphql-ws
+// (SPEC.md).
+service rooms {
+  image = "node:22-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914"
+  layer "." at "/sut"
+  workdir = "/sut"
+  command = ["node", "server.js", "--port", "{api}"]
+  port api = 4000
+  ready_timeout = 20s
+}
+
+protocol graphql {
+  schema = "schema.graphql"
+}
+
+// Each room's owner, while it exists; every message's room; and the room each open subscription listens to.
+state owner = empty map
+state room_of = empty map
+state listening = empty map
+
+// Two users are enough: a room's owner and someone else.
+random viewers = "ada" or "bob"
+random room_names = text with length between 1 and 50
+random texts = text with length between 1 and 100
+random room_ids = one of owner or "none"
+random message_ids = one of room_of or "none"
+random subscriptions = one of listening
+
+// Nothing makes the service fail.
+expect status any code where code < 500
+
+action create_room(viewer from viewers, name from room_names) {
+  request graphql """
+    mutation($name: String!) {
+      createRoom(name: $name) { id name }
+    }
+  """ on api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
+  expect data {"createRoom": {"id": any id, "name": name}} where id not in owner
+  afterwards owner[id] becomes viewer
+}
+
+// A room is visible to its owner only.
+action get_room(viewer from viewers, room from room_ids) {
+  request graphql """
+    query($room: ID!) {
+      room(id: $room) { id }
+    }
+  """ on api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
+  when room not in owner     -> expect data {"room": null}
+  when owner[room] != viewer -> expect data {"room": null}
+  otherwise                  -> expect data {"room": {"id": room}}
+}
+
+// A viewer may listen to their own rooms only. A subscription is in effect within 100ms.
+action subscribe(viewer from viewers, room from room_ids) {
+  request graphql """
+    subscription($room: ID!) {
+      messageChanged(room: $room) { id text }
+    }
+  """ on api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
+  when room not in owner     -> {
+    expect errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}],
+      within 100ms
+  }
+  when owner[room] != viewer -> {
+    expect errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}],
+      within 100ms
+  }
+  otherwise                  -> {
+    expect subscription any s, within 100ms
+    afterwards listening[s] becomes room
+  }
+}
+
+// Every subscription to the room hears of a message, and no other.
+action post(viewer from viewers, room from room_ids, body from texts) {
+  request graphql """
+    mutation($room: ID!, $text: String!) {
+      post(room: $room, text: $text) { id text }
+    }
+  """ on api with variables {"room": room, "text": body}, headers {
+    "Authorization": "Bearer {viewer}",
+  }
+  when room not in owner     -> {
+    expect data null, errors [{"path": ["post"], "extensions": {"code": "NOT_FOUND"}, ...}]
+  }
+  when owner[room] != viewer -> {
+    expect data null, errors [{"path": ["post"], "extensions": {"code": "NOT_FOUND"}, ...}]
+  }
+  otherwise                  -> {
+    expect data {"post": {"id": any id, "text": body}} where id not in room_of
+    expect event on s, data {"messageChanged": {"id": id, "text": body}}, within 100ms
+      for each s in listening where listening[s] = room
+    afterwards room_of[id] becomes room
+  }
+}
+
+// Every subscription to the message's room hears of an edit, with the text after it.
+action edit(viewer from viewers, message from message_ids, body from texts) {
+  request graphql """
+    mutation($message: ID!, $text: String!) {
+      edit(message: $message, text: $text) { id text }
+    }
+  """ on api with variables {"message": message, "text": body}, headers {
+    "Authorization": "Bearer {viewer}",
+  }
+  when message not in room_of            -> {
+    expect data null, errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
+  }
+  when room_of[message] not in owner     -> {
+    expect data null, errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
+  }
+  when owner[room_of[message]] != viewer -> {
+    expect data null, errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
+  }
+  otherwise                              -> {
+    expect data {"edit": {"id": message, "text": body}}
+    expect event on s, data {"messageChanged": {"id": message, "text": body}}, within 100ms
+      for each s in listening where listening[s] = room_of[message]
+  }
+}
+
+// Deleting a room ends every subscription to it.
+action delete_room(viewer from viewers, room from room_ids) {
+  request graphql """
+    mutation($room: ID!) {
+      deleteRoom(room: $room)
+    }
+  """ on api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
+  when room not in owner     -> expect data {"deleteRoom": false}
+  when owner[room] != viewer -> expect data {"deleteRoom": false}
+  otherwise                  -> {
+    expect data {"deleteRoom": true}
+    expect end on s, within 100ms for each s in listening where listening[s] = room
+    afterwards room not in owner
+  }
+}
+
+// After `close`, the subscription hears nothing more.
+action unsubscribe(s from subscriptions) {
+  close s
+  afterwards s not in listening
+}
