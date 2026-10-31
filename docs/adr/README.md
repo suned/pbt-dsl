@@ -72,3 +72,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0033](0033-graphql-in-the-dsl.md) | GraphQL in the DSL | Accepted |
 | [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted |
 | [0035](0035-give-a-protocol-s-settings-in-the-service-block-for-a-port.md) | Give a protocol's settings in the service block, for a port | Proposed |
+| [0036](0036-check-events-after-their-action-while-later-actions-run.md) | Check events after their action, while later actions run | Proposed |
