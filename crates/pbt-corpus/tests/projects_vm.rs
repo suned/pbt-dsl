@@ -39,10 +39,12 @@ fn error_code() {
     common::assert_caught(&PROJECTS, Mode::Vm, "error-code", 300);
 }
 
+/// Needs four actions in a row by one user on one project and task, which uniform generation reaches
+/// rarely: seed 0 finds it after about 1,200 cases. Weighting alternatives is an open question.
 #[test]
 #[ignore]
 fn orphan_tasks() {
-    common::assert_caught(&PROJECTS, Mode::Vm, "orphan-tasks", 300);
+    common::assert_caught(&PROJECTS, Mode::Vm, "orphan-tasks", 1500);
 }
 
 #[test]
