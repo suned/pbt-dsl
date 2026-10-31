@@ -70,6 +70,6 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Proposed |
 | [0032](0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) | Declare a protocol's request form, fields and settings as data | Accepted |
 | [0033](0033-graphql-in-the-dsl.md) | GraphQL in the DSL | Accepted |
-| [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted |
+| [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md) |
 | [0035](0035-give-a-protocol-s-settings-in-the-service-block-for-a-port.md) | Give a protocol's settings in the service block, for a port | Proposed |
-| [0036](0036-check-events-after-their-action-while-later-actions-run.md) | Check events after their action, while later actions run | Proposed |
+| [0036](0036-check-events-after-their-action-while-later-actions-run.md) | Check events after their action, while later actions run | Accepted |
