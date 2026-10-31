@@ -1,0 +1,24 @@
+type Query {
+  room(id: ID!): Room
+}
+
+type Mutation {
+  createRoom(name: String!): Room!
+  post(room: ID!, text: String!): Message!
+  edit(message: ID!, text: String!): Message!
+  deleteRoom(room: ID!): Boolean!
+}
+
+type Subscription {
+  messageChanged(room: ID!): Message!
+}
+
+type Room {
+  id: ID!
+  name: String!
+}
+
+type Message {
+  id: ID!
+  text: String!
+}

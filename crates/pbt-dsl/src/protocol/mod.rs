@@ -3,6 +3,10 @@
 //! when the specification is loaded; and encoding and decoding, without I/O of its own. The framework keeps
 //! the parser, the connections and the timeouts. A layered adapter, such as GraphQL on HTTP, turns its
 //! fields into the fields of the adapter beneath it and never sees bytes.
+//!
+//! A request may instead open a session that stays open across actions, such as a GraphQL subscription
+//! (ADR 0034). The adapter then gives a codec with state, which the framework keeps and feeds the bytes it
+//! reads; the codec says what they hold and what to send back, and still does no I/O.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -14,6 +18,7 @@ use crate::value::Value;
 
 pub mod graphql;
 pub mod http;
+pub mod websocket;
 
 /// The type of a slot in a request's head, or of a request's or a response's field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +33,8 @@ pub enum FieldType {
     Json,
     /// Header names to text. A pattern lists headers that must be present, names compared without case.
     Headers,
+    /// An open session, such as a subscription (ADR 0034): bound with `any`, never sent.
+    Handle,
 }
 
 /// A part of a request's head: what follows `request <protocol>` up to `on`.
@@ -75,6 +82,25 @@ pub struct Declaration {
     pub settings: Vec<Setting>,
     /// The adapter this one is carried by, if any.
     pub beneath: Option<String>,
+    /// What a request that opens a session has, for a protocol whose requests can (ADR 0034).
+    pub session: Option<SessionDeclaration>,
+}
+
+/// What an adapter declares of the sessions its requests can open (ADR 0034).
+#[derive(Debug, Clone)]
+pub struct SessionDeclaration {
+    /// What a session is called, such as `subscription`: the opening's field that holds its handle, and
+    /// how reports show handles.
+    pub handle: String,
+    /// The fields of an opening's response, in place of the protocol's response fields: the handle, of type
+    /// `Handle`, and what a refusal has.
+    pub opening_fields: Vec<ResponseField>,
+    /// The fields of an event, and of the end of a session by the service.
+    pub event_fields: Vec<ResponseField>,
+    pub end_fields: Vec<ResponseField>,
+    /// Whether the service acknowledges an opening. When it does not, the line that binds the handle states
+    /// with `within` how long the session may take to come into effect.
+    pub acknowledged: bool,
 }
 
 impl Declaration {
@@ -202,6 +228,51 @@ pub enum Shape {
 pub struct Checked {
     pub problems: Vec<Problem>,
     pub shapes: Vec<(String, Shape)>,
+    /// Whether the request opens a session (ADR 0034). `shapes` are then those of its events' fields.
+    pub opens: bool,
+}
+
+/// What a session's codec found in the bytes it was given (ADR 0034).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    /// Bytes to send to the service, such as the next step of a handshake or a reply to a ping.
+    Send(Vec<u8>),
+    /// The service acknowledged the opening, for a protocol that does. No built-in protocol does yet; it is
+    /// part of the interface for those that will.
+    #[allow(dead_code)]
+    Opened,
+    /// An event, as the declared event fields.
+    Event(Vec<(String, Value)>),
+    /// The service ended the session, as the declared end fields. Nothing more is read from it.
+    End(Vec<(String, Value)>),
+}
+
+/// The codec of one open session (ADR 0034): it holds the protocol's state, such as a handshake's step or a
+/// message split across reads. The framework keeps it with the connection, sends what it gives, and feeds
+/// it everything it reads, in order. It does no I/O, reads no clock and draws nothing at random.
+pub trait Session: Send {
+    /// The bytes to send once the connection is open.
+    fn start(&mut self) -> Vec<u8>;
+
+    /// What the bytes read hold, given in the order they were read.
+    fn read(&mut self, bytes: &[u8]) -> Vec<Message>;
+
+    /// The service closed the connection: how the session ends, unless it has already.
+    fn closed(&mut self) -> Vec<Message>;
+
+    /// The bytes that end the session from the client's side, as `close` does.
+    fn close(&mut self) -> Vec<u8>;
+
+    /// The opening's response fields when the session came into effect, with `handle` for it.
+    fn opened(&self, handle: Value) -> Vec<(String, Value)>;
+
+    /// The opening's response fields when the service ended the session before it came into effect: from
+    /// the events it sent first, if any, and the end.
+    fn refused(
+        &self,
+        events: &[Vec<(String, Value)>],
+        end: &[(String, Value)],
+    ) -> Vec<(String, Value)>;
 }
 
 /// What encoding a request gives: bytes to send, or the request fields of the adapter beneath.
@@ -265,6 +336,12 @@ pub trait Adapter: Send + Sync {
     fn encode_answer(&self, fields: &[(String, Arg)]) -> Vec<u8> {
         let _ = fields;
         Vec::new()
+    }
+
+    /// The codec of a session opened by a request that the check found opens one (ADR 0034).
+    fn open(&self, args: &[(String, Arg)], settings: &Settings) -> Box<dyn Session> {
+        let _ = (args, settings);
+        unreachable!("`{}` opens no sessions", self.declaration().name)
     }
 }
 

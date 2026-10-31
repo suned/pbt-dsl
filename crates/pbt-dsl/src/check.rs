@@ -147,8 +147,10 @@ pub struct ActionDef {
     pub name: String,
     /// Each argument's name and the index of the `random` definition it is drawn from.
     pub params: Vec<(String, usize)>,
-    /// `None` for an action that only sets `now` (ADR 0020).
+    /// `None` for an action that only sets `now` (ADR 0020), or that closes a subscription.
     pub request: Option<RequestDef>,
+    /// The handle after `close`, for an action that ends a subscription from the client's side (ADR 0034).
+    pub close: Option<Expr>,
     pub rules: Vec<Rule>,
     pub updates: Vec<Update>,
     /// Effect lines outside the rules of an action with `when` rules, which apply whatever rule matched.
@@ -167,6 +169,9 @@ pub struct RequestDef {
     /// The fields sent as JSON: a JSON value as written, or an object or a list.
     pub json: Vec<String>,
     pub port: String,
+    /// Whether the request opens a session, such as a subscription, rather than getting a response
+    /// (ADR 0034).
+    pub opens: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +208,16 @@ pub struct EffectDef {
     /// state and the response's bindings, never its own line's.
     pub within: Option<Expr>,
     pub where_: Option<Expr>,
+    /// `for each <name> in <collection> [where <condition>]`: the line stands for one line for each element
+    /// that meets the condition, with the element as `name` (ADR 0034).
+    pub each: Option<EachDef>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EachDef {
+    pub name: String,
+    pub collection: Expr,
+    pub filter: Option<Expr>,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +236,13 @@ pub enum EffectDefKind {
     Connection {
         destination: String,
         contents: Option<Expr>,
+    },
+    /// An event on an open subscription, or its end by the service (ADR 0034), with the fields to match,
+    /// those left out with the value their protocol declares.
+    Event {
+        handle: Expr,
+        end: bool,
+        fields: Vec<(String, Expr)>,
     },
 }
 
@@ -287,6 +309,8 @@ enum Ty {
     /// An object, by its index in `Checker::records`, whose fields are known as far as checked so far.
     Record(usize),
     List(Box<Ty>),
+    /// An open session, such as a subscription (ADR 0034).
+    Handle,
     Var(usize),
 }
 
@@ -341,6 +365,15 @@ struct Checker {
     uses_effects: bool,
     /// The destinations effect lines name, and where.
     destinations: Vec<(Destination, Span)>,
+    /// The protocols of the specification's requests that can open sessions (ADR 0034), whose event fields
+    /// event lines have.
+    session_protocols: Vec<String>,
+    /// Whether a request opens a session, and the shapes of each opening's event fields.
+    session_shapes: Vec<Vec<(String, Shape)>>,
+    /// Event lines' patterns of fields whose shape the opening determines, checked once every opening is
+    /// known; and where the first event line is.
+    event_patterns: Vec<(String, Expr)>,
+    first_event_line: Option<Span>,
 }
 
 /// A check that waits until the types it needs are known.
@@ -357,7 +390,7 @@ enum Deferred {
     },
     /// A value that must be an integer, a duration or a time: compared with `<`, or negated.
     Ordered { ty: Ty, negated: bool, span: Span },
-    /// A value sent or matched on the wire, which cannot be a time or a duration without `as`.
+    /// A value sent or matched on the wire, which cannot be a time or a duration without `as`, nor a handle.
     Wire { ty: Ty, expr: Expr },
     /// A response's body compared with a value: text, an object or a list.
     Body { ty: Ty, span: Span },
@@ -520,7 +553,9 @@ fn mentions(e: &Expr, names: &BTreeMap<String, Ty>) -> bool {
         ExprKind::Name(n) => names.contains_key(n),
         ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::As(x, _) => sub(x),
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => sub(a) || sub(b),
-        ExprKind::ForEach(b) | ExprKind::Sum(b) => sub(&b.collection) || sub(&b.body),
+        ExprKind::ForEach(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
+            sub(&b.collection) || sub(&b.body) || b.filter.as_ref().is_some_and(sub)
+        }
         ExprKind::Str(parts) => parts
             .iter()
             .any(|p| matches!(p, StrPart::Interp(x) if sub(x))),
@@ -639,6 +674,7 @@ impl Checker {
             Ty::Set(_) => "a set".into(),
             Ty::Record(_) => "an object".into(),
             Ty::List(_) => "a list".into(),
+            Ty::Handle => "a subscription".into(),
             Ty::Var(_) => "a value".into(),
         }
     }
@@ -660,6 +696,20 @@ impl Checker {
 
         // `now` is a built-in state (ADR 0020).
         self.states.insert(NOW.into(), Ty::Time);
+        // The protocols whose requests can open sessions, for the fields of event lines (ADR 0034).
+        for item in &file.items {
+            if let ItemKind::Action { body, .. } = &item.kind {
+                for stmt in &body.stmts {
+                    if let StmtKind::Request(r) = &stmt.kind
+                        && protocol::adapter(&r.protocol.name)
+                            .is_some_and(|a| a.declaration().session.is_some())
+                        && !self.session_protocols.contains(&r.protocol.name)
+                    {
+                        self.session_protocols.push(r.protocol.name.clone());
+                    }
+                }
+            }
+        }
         // Declarations first, so that order in the file does not matter.
         for item in &file.items {
             match &item.kind {
@@ -799,6 +849,7 @@ impl Checker {
             }
         }
         self.static_definitions(&randoms, &random_spans);
+        self.event_shapes();
         self.solve_deferred();
         self.resolve_bindings(&mut actions);
         for (def, tys) in expects.iter_mut().zip(expect_types) {
@@ -952,6 +1003,13 @@ impl Checker {
                     let form = match self.resolve(&ty) {
                         Ty::Time => Form::UnixSeconds,
                         Ty::Duration => Form::Seconds,
+                        Ty::Handle => {
+                            self.error(
+                                expr.span.clone(),
+                                "this is a subscription, which is never sent or matched: it names a connection the framework holds",
+                            );
+                            continue;
+                        }
                         _ => continue,
                     };
                     let what = self.describe(&ty);
@@ -1120,7 +1178,7 @@ impl Checker {
             Ty::Text => Scalar::Text,
             Ty::Num => Scalar::Integer,
             Ty::Bool => Scalar::Bool,
-            Ty::Var(_) => Scalar::Any,
+            Ty::Var(_) | Ty::Handle => Scalar::Any,
             other => {
                 let found = self.describe(&other);
                 self.error(
@@ -1931,6 +1989,7 @@ impl Checker {
 
         let what = "an action";
         let mut request = None;
+        let mut close: Option<&Expr> = None;
         let mut rules: Vec<RuleSource> = Vec::new();
         let mut single_expect = false;
         let mut otherwise = false;
@@ -1942,8 +2001,31 @@ impl Checker {
         for stmt in &body.stmts {
             let span = stmt.span.clone();
             match &stmt.kind {
+                StmtKind::Close(h) => {
+                    if request.is_some() || close.is_some() {
+                        self.error(span, format!("{what} has exactly one `request` or `close`"));
+                    } else if !rules.is_empty() || in_afterwards {
+                        self.error(span, format!("the `close` comes first in {what}"));
+                    } else {
+                        let request_scope = Scope {
+                            params: &param_types,
+                            bindings: None,
+                            states: false,
+                            context: "`close`, which names a subscription from the action's arguments",
+                        };
+                        let ty = self.infer(h, &request_scope);
+                        if !self.unify(&ty, &Ty::Handle) {
+                            let found = self.describe(&ty);
+                            self.error(
+                                h.span.clone(),
+                                format!("`close` ends a subscription, but this is {found}"),
+                            );
+                        }
+                        close = Some(h);
+                    }
+                }
                 StmtKind::Request(r) => {
-                    if request.is_some() {
+                    if request.is_some() || close.is_some() {
                         self.error(span, format!("{what} has exactly one `request`"));
                     } else if !rules.is_empty() || in_afterwards {
                         self.error(span, format!("the `request` comes first in {what}"));
@@ -2044,7 +2126,11 @@ impl Checker {
         let has_request = body
             .stmts
             .iter()
-            .any(|s| matches!(s.kind, StmtKind::Request(_)));
+            .any(|s| matches!(s.kind, StmtKind::Request(_) | StmtKind::Close(_)));
+        let closes = body
+            .stmts
+            .iter()
+            .any(|s| matches!(s.kind, StmtKind::Close(_)));
         if !has_request && !outside_effects.is_empty() {
             self.error(
                 outside_effects[0].1.clone(),
@@ -2063,7 +2149,25 @@ impl Checker {
                 format!("`{}` has no `request`; {what} starts with one, such as `request http GET \"/\" on api`, or, without one, only sets `now`, such as `afterwards now becomes now + delay`", name.name),
             );
         }
-        if rules.is_empty() {
+        if closes {
+            // `close` gets no response, only effects (ADR 0034).
+            if !rules.is_empty() {
+                let span = body
+                    .stmts
+                    .iter()
+                    .find(|s| {
+                        matches!(
+                            s.kind,
+                            StmtKind::Expect(_) | StmtKind::When(..) | StmtKind::Otherwise(_)
+                        )
+                    })
+                    .map_or(name.span.clone(), |s| s.span.clone());
+                self.error(
+                    span,
+                    "`close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+                );
+            }
+        } else if rules.is_empty() {
             if !body.stmts.iter().any(|s| {
                 matches!(
                     s.kind,
@@ -2119,11 +2223,13 @@ impl Checker {
                         "an effect line outside the `when` rules applies to every rule, so it cannot bind a value with `any`; move it into the rules that use the value",
                     );
                 }
-                if let Some(w) = &e.where_ {
-                    self.condition(w, &scope, "`where`");
-                }
-                if let Some(d) = &e.within {
-                    self.duration(d, &scope);
+                if e.each.is_none() {
+                    if let Some(w) = &e.where_ {
+                        self.condition(w, &scope, "`where`");
+                    }
+                    if let Some(d) = &e.within {
+                        self.duration(d, &scope);
+                    }
                 }
             }
         }
@@ -2140,10 +2246,27 @@ impl Checker {
         let decl = protocol::adapter(protocol)
             .expect("parsed: a known protocol")
             .declaration();
-        let shapes: Vec<(String, Shape)> = request
+        // A request that opens a session has the opening's fields instead of a response, and its shapes are
+        // those of its events (ADR 0034).
+        let opens = request.as_ref().is_some_and(|(r, _)| r.opens);
+        let opening;
+        let decl = match &decl.session {
+            Some(session) if opens => {
+                opening = Declaration {
+                    response_fields: session.opening_fields.clone(),
+                    ..decl.clone()
+                };
+                &opening
+            }
+            _ => decl,
+        };
+        let mut shapes: Vec<(String, Shape)> = request
             .as_ref()
             .map(|(_, shapes): &(RequestDef, Vec<(String, Shape)>)| shapes.clone())
             .unwrap_or_default();
+        if opens {
+            self.session_shapes.push(std::mem::take(&mut shapes));
+        }
         let mut checked_rules = Vec::new();
         for r in &rules {
             if let Some(cond) = r.when {
@@ -2171,15 +2294,53 @@ impl Checker {
                     fields.push((f.name.clone(), json_expr(v)));
                 }
             }
+            // Without an acknowledgement, the line that binds a session's handle says how long it may take to
+            // come into effect, which is how long the framework waits for it (ADR 0034).
+            if let Some(session) = protocol::adapter(protocol)
+                .expect("parsed: a known protocol")
+                .declaration()
+                .session
+                .as_ref()
+                && opens
+                && !session.acknowledged
+                && r.expect.within.is_none()
+                && let Some((field, _)) = r
+                    .expect
+                    .fields
+                    .iter()
+                    .find(|(f, _)| f.name == session.handle)
+            {
+                self.error(
+                    field.span.clone(),
+                    format!(
+                        "nothing acknowledges a {0}, so this line says how long it may take to come into effect, such as `expect {0} any s, within 100ms`",
+                        session.handle
+                    ),
+                );
+            }
             let response_bindings = bound.len();
+            let response_types: BTreeMap<String, Ty> = bound
+                .iter()
+                .map(|(n, t, _)| (n.clone(), t.clone()))
+                .collect();
+            let effect_scope = Scope {
+                params: &param_types,
+                bindings: Some(&response_types),
+                states: true,
+                context: "",
+            };
+            // Uses of the response's bindings in effect lines count.
+            self.used.clear();
             let mut effects = Vec::new();
             let mut effect_wheres = Vec::new();
             for e in &r.effects {
                 let start = bound.len();
-                if let Some(def) = self.effect(e, &scope, &param_types, &mut bound) {
+                if let Some(def) = self.effect(e, &effect_scope, &param_types, &mut bound) {
                     effects.push(def);
                 }
-                if let Some(w) = &e.where_ {
+                if let Some(w) = &e.where_
+                    && e.each.is_none()
+                {
                     effect_wheres.push((w, start..bound.len()));
                 }
             }
@@ -2190,7 +2351,6 @@ impl Checker {
                     .map(|(n, t, _)| (n.clone(), t.clone()))
                     .collect()
             };
-            self.used.clear();
             // A `where` sees the response's bindings and its own line's, which are what has been matched when
             // it is evaluated.
             let response_names = names(0..0);
@@ -2225,7 +2385,9 @@ impl Checker {
                 self.duration(d, &response_scope);
             }
             for e in &r.effects {
-                if let Some(d) = &e.within {
+                if let Some(d) = &e.within
+                    && e.each.is_none()
+                {
                     self.duration(d, &response_scope);
                 }
             }
@@ -2234,6 +2396,15 @@ impl Checker {
                 .within
                 .as_ref()
                 .is_some_and(|d| mentions(d, &response_names));
+            if opens
+                && within_reads_response
+                && let Some(d) = &r.expect.within
+            {
+                self.error(
+                    d.span.clone(),
+                    "this bound is how long to wait for the subscription, so it cannot read what the opening binds",
+                );
+            }
             let bindings: BTreeMap<String, Ty> = bound
                 .iter()
                 .map(|(n, t, _)| (n.clone(), t.clone()))
@@ -2299,10 +2470,32 @@ impl Checker {
         if self.errors.len() > errors_before {
             return None;
         }
+        if let Some(handle) = close {
+            return Some(ActionDef {
+                name: name.name.clone(),
+                params: checked_params,
+                request: None,
+                close: Some(handle.clone()),
+                rules: vec![Rule {
+                    when: None,
+                    fields: Vec::new(),
+                    within: None,
+                    within_reads_response: false,
+                    where_: None,
+                    bindings: Vec::new(),
+                    updates: Vec::new(),
+                    effects: Vec::new(),
+                    response_bindings: 0,
+                }],
+                updates: action_updates.into_iter().map(|(u, _)| u).collect(),
+                effects: action_effects,
+            });
+        }
         Some(ActionDef {
             name: name.name.clone(),
             params: checked_params,
             request: Some(request?.0),
+            close: None,
             rules: checked_rules,
             updates: action_updates.into_iter().map(|(u, _)| u).collect(),
             effects: action_effects,
@@ -2343,6 +2536,7 @@ impl Checker {
             name: name.name.clone(),
             params,
             request: None,
+            close: None,
             rules: vec![Rule {
                 when: None,
                 fields: Vec::new(),
@@ -2707,6 +2901,7 @@ impl Checker {
                 fields,
                 json,
                 port: r.port.name.clone(),
+                opens: checked.opens,
             },
             checked.shapes,
         ))
@@ -2715,6 +2910,7 @@ impl Checker {
     /// Checks a value sent in a request, of a field or a slot of type `ty`.
     fn typed(&mut self, e: &Expr, ty: FieldType, scope: &Scope, action: &str, field: &str) {
         match ty {
+            FieldType::Handle => unreachable!("no protocol sends a handle"),
             FieldType::Body if is_json(e) => self.json(e, scope, None),
             FieldType::Body => {
                 let t = self.infer(e, scope);
@@ -2893,6 +3089,7 @@ impl Checker {
                     let ty = match field_ty {
                         FieldType::Integer => Ty::Num,
                         FieldType::Json => self.fresh(),
+                        FieldType::Handle => Ty::Handle,
                         FieldType::Headers => {
                             self.error(
                                 id.span.clone(),
@@ -2908,6 +3105,17 @@ impl Checker {
                 continue;
             }
             match field_ty {
+                FieldType::Handle => {
+                    self.infer(value, scope);
+                    self.error(
+                        value.span.clone(),
+                        format!(
+                            "a {0} is named by the framework, so it is bound rather than written, such as `expect {0} any s`",
+                            field.name
+                        ),
+                    );
+                    out.pop();
+                }
                 FieldType::Body | FieldType::Json if is_json(value) => {
                     let before = bound.len();
                     self.json(value, scope, Some(bound));
@@ -2999,10 +3207,76 @@ impl Checker {
         params: &BTreeMap<String, Ty>,
         bound: &mut Vec<(String, Ty, Span)>,
     ) -> Option<EffectDef> {
-        self.uses_effects = true;
+        // Events are read from connections the framework holds, so they need no observing (ADR 0034).
+        if !matches!(e.kind, EffectKind::Event { .. } | EffectKind::End { .. }) {
+            self.uses_effects = true;
+        }
         let start = bound.len();
         let errors = self.errors.len();
+        // With `for each`, the line's values see each element by its name, and the line binds nothing.
+        let mut each_params;
+        let each_scope;
+        let (scope, each) = match &e.each {
+            None => (scope, None),
+            Some(each) => {
+                let collection = self.infer(&each.collection, scope);
+                let element = match self.element(&collection) {
+                    Some(t) => t,
+                    None => {
+                        let found = self.describe(&collection);
+                        self.error(
+                            each.collection.span.clone(),
+                            format!("`for each` needs a map, a set or a list after `in`, but this is {found}"),
+                        );
+                        self.fresh()
+                    }
+                };
+                let n = &each.name.name;
+                if scope.params.contains_key(n)
+                    || scope.bindings.is_some_and(|b| b.contains_key(n))
+                    || self.states.contains_key(n)
+                    || self.randoms.contains_key(n)
+                {
+                    self.error(
+                        each.name.span.clone(),
+                        format!("`{n}` is already defined; choose another name for each element"),
+                    );
+                }
+                each_params = scope.params.clone();
+                each_params.insert(n.clone(), element);
+                each_scope = Scope {
+                    params: &each_params,
+                    bindings: scope.bindings,
+                    states: scope.states,
+                    context: scope.context,
+                };
+                if let Some(f) = &each.filter {
+                    self.condition(f, &each_scope, "`where`");
+                }
+                if let Some(d) = &e.within {
+                    self.duration(d, &each_scope);
+                }
+                if let Some(w) = &e.where_ {
+                    self.error(
+                        w.span.clone(),
+                        "a line with `for each` binds nothing, so it has no `where` of its own; put the condition on the elements after `for each … where`",
+                    );
+                }
+                (
+                    &each_scope,
+                    Some(EachDef {
+                        name: n.clone(),
+                        collection: each.collection.clone(),
+                        filter: each.filter.clone(),
+                    }),
+                )
+            }
+        };
         let kind = match &e.kind {
+            EffectKind::Event { handle, fields } | EffectKind::End { handle, fields } => {
+                let end = matches!(e.kind, EffectKind::End { .. });
+                self.event(handle, fields, end, scope, bound)?
+            }
             EffectKind::File {
                 change,
                 path,
@@ -3051,6 +3325,26 @@ impl Checker {
             }
         };
         self.no_shadowing(&bound[start..], params);
+        if each.is_some()
+            && let Some((n, _, span)) = bound.get(start)
+        {
+            self.error(
+                span.clone(),
+                format!(
+                    "a line with `for each` stands for several lines, so it cannot bind `{n}` with `any`; write the value each must have"
+                ),
+            );
+        } else if matches!(e.kind, EffectKind::Event { .. } | EffectKind::End { .. })
+            && let Some((n, _, span)) = bound.get(start)
+        {
+            // Events are judged after later actions have run, so the model cannot wait for them (ADR 0036).
+            self.error(
+                span.clone(),
+                format!(
+                    "events are checked while later actions run, so an event line cannot bind `{n}` with `any`; write the value the event must have"
+                ),
+            );
+        }
         if self.errors.len() > errors {
             return None;
         }
@@ -3058,7 +3352,145 @@ impl Checker {
             kind,
             within: e.within.clone(),
             where_: e.where_.clone(),
+            each,
         })
+    }
+
+    /// Checks an event line or an end line (ADR 0034): its handle, and its fields against those the
+    /// protocols that open sessions declare. Patterns whose shape an opening determines are checked once
+    /// every opening is known.
+    fn event(
+        &mut self,
+        handle: &Expr,
+        fields: &[(Ident, Expr)],
+        end: bool,
+        scope: &Scope,
+        bound: &mut Vec<(String, Ty, Span)>,
+    ) -> Option<EffectDefKind> {
+        let span = handle.span.clone();
+        self.first_event_line.get_or_insert(span.clone());
+        let ty = self.infer(handle, scope);
+        if !self.unify(&ty, &Ty::Handle) {
+            let found = self.describe(&ty);
+            self.error(
+                span.clone(),
+                format!("an event is on a subscription, but this is {found}"),
+            );
+        }
+        let Some(session) = self.session_protocols.first().map(|p| {
+            protocol::adapter(p)
+                .expect("a known protocol")
+                .declaration()
+                .session
+                .clone()
+                .expect("a protocol with sessions")
+        }) else {
+            self.error(
+                span,
+                "no request in this specification can open a subscription, so there are no events to expect",
+            );
+            return None;
+        };
+        let (declared, what) = if end {
+            (&session.end_fields, "the end of a subscription")
+        } else {
+            (&session.event_fields, "an event")
+        };
+        let mut out: Vec<(String, Expr)> = Vec::new();
+        for (field, value) in fields {
+            if out.iter().any(|(f, _)| *f == field.name) {
+                self.error(
+                    field.span.clone(),
+                    format!("`{}` is expected twice", field.name),
+                );
+                continue;
+            }
+            if !declared.iter().any(|f| f.name == field.name) {
+                self.infer(value, scope);
+                self.error(
+                    field.span.clone(),
+                    format!(
+                        "`{}` is not a field of {what}; its fields are {}",
+                        field.name,
+                        protocol::names(declared.iter().map(|f| f.name.as_str()))
+                    ),
+                );
+                continue;
+            }
+            if is_json(value) {
+                self.json(value, scope, Some(bound));
+            } else if let ExprKind::Any(id) = &value.kind {
+                if bound.iter().any(|(n, _, _)| *n == id.name) {
+                    self.error(
+                        id.span.clone(),
+                        format!("`{}` is bound twice in this rule", id.name),
+                    );
+                } else {
+                    let t = self.fresh();
+                    bound.push((id.name.clone(), t, id.span.clone()));
+                }
+            } else {
+                let t = self.infer(value, scope);
+                self.wire(t, value);
+            }
+            self.event_patterns
+                .push((field.name.clone(), value.clone()));
+            out.push((field.name.clone(), value.clone()));
+        }
+        for f in declared {
+            if let Some(v) = &f.left_out
+                && !out.iter().any(|(n, _)| *n == f.name)
+            {
+                out.push((f.name.clone(), json_expr(v)));
+            }
+        }
+        Some(EffectDefKind::Event {
+            handle: handle.clone(),
+            end,
+            fields: out,
+        })
+    }
+
+    /// Checks event lines' patterns against the shapes the openings give their fields (ADR 0034): a pattern
+    /// must fit one opening's. Without an opening, there are no events to expect.
+    fn event_shapes(&mut self) {
+        if self.session_shapes.is_empty() {
+            if let Some(span) = self.first_event_line.take() {
+                self.error(
+                    span,
+                    "no action opens a subscription, so there are no events to expect",
+                );
+            }
+            return;
+        }
+        for (field, pattern) in std::mem::take(&mut self.event_patterns) {
+            let candidates: Vec<Shape> = self
+                .session_shapes
+                .iter()
+                .filter_map(|shapes| shapes.iter().find(|(f, _)| *f == field))
+                .map(|(_, s)| s.clone())
+                .collect();
+            if candidates.len() < self.session_shapes.len() {
+                // An opening whose shape is not known allows anything.
+                continue;
+            }
+            let before = self.errors.len();
+            let mut first = None;
+            for shape in &candidates {
+                let at = self.errors.len();
+                self.shape(&pattern, shape, &field);
+                if self.errors.len() == at {
+                    first = None;
+                    break;
+                }
+                let found: Vec<Diagnostic> = self.errors.drain(at..).collect();
+                first.get_or_insert(found);
+            }
+            self.errors.truncate(before);
+            if let Some(found) = first {
+                self.errors.extend(found);
+            }
+        }
     }
 
     /// Reports names bound in a pattern that are already arguments, states or `random` definitions.
@@ -3836,6 +4268,9 @@ impl Checker {
             states: scope.states,
             context: scope.context,
         };
+        if let Some(f) = &b.filter {
+            self.condition(f, &inner, "`where`");
+        }
         self.infer(&b.body, &inner)
     }
 

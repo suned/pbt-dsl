@@ -15,11 +15,13 @@
     "scripts": {
       "test-pbt": [
         "npm ci --prefix corpus/projects --no-audit --no-fund",
+        "npm ci --prefix corpus/rooms --no-audit --no-fund",
         "cargo test --workspace",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
       "test-corpus": [
         "npm ci --prefix corpus/projects --no-audit --no-fund",
+        "npm ci --prefix corpus/rooms --no-audit --no-fund",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
       "test-virt": [
@@ -32,7 +34,7 @@
         "guest/build.sh",
         "cargo build -p pbt-vmm",
         "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
-        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm -- --ignored --nocapture --test-threads=3"
+        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm -- --ignored --nocapture --test-threads=3"
       ],
       "lint": [
         "cargo fmt --check",

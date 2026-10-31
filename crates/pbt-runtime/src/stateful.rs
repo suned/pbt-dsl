@@ -33,6 +33,12 @@ pub trait StateMachine {
         command: &Self::Command,
         response: &Self::Response,
     ) -> Result<(), Violation>;
+
+    /// Checks what can only be checked once the test case has run its last command, such as effects that
+    /// may still come after it (ADR 0036). It runs after every test case that no command has failed.
+    fn finish(&self, _sut: &mut Self::Sut, _model: &mut Self::Model) -> Result<(), Violation> {
+        Ok(())
+    }
 }
 
 /// The result of a stateful run, with the commands of the shrunk case when it failed.
@@ -96,5 +102,8 @@ fn run_case<M: StateMachine>(
             return Outcome::Fail(v);
         }
     }
-    Outcome::Pass
+    match machine.finish(&mut sut, &mut model) {
+        Ok(()) => Outcome::Pass,
+        Err(v) => Outcome::Fail(v),
+    }
 }

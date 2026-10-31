@@ -24,6 +24,9 @@ pub enum Value {
     /// The number `n + 0.5`: a number with a fraction, which only `invalid` draws, to send where an integer
     /// belongs (ADR 0028).
     Fraction(i64),
+    /// An open subscription, or one that was, by what its protocol calls it and the order it was opened in
+    /// within the test case (ADR 0034). It has no form on the wire.
+    Handle(String, u32),
 }
 
 impl Value {
@@ -70,6 +73,10 @@ impl Value {
             Value::Set(_) => "set",
             Value::Duration(_) => "duration",
             Value::Time(_) => "time",
+            Value::Handle(kind, _) => match kind.as_str() {
+                "subscription" => "subscription",
+                _ => "handle",
+            },
         }
     }
 }
@@ -103,6 +110,7 @@ impl fmt::Display for Value {
             }
             Value::Duration(ms) => write!(f, "{}", duration(*ms)),
             Value::Time(ms) => write!(f, "{}", time(*ms)),
+            Value::Handle(kind, n) => write!(f, "{kind}#{n}"),
             Value::List(_) | Value::Object(_) | Value::Null | Value::Fraction(_) => {
                 write!(f, "{}", self.to_json())
             }

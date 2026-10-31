@@ -281,6 +281,7 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
         out.push_str(&pad);
         match &stmt.kind {
             StmtKind::Request(r) => out.push_str(&request(r, indent)),
+            StmtKind::Close(h) => out.push_str(&format!("close {}", expr(h))),
             StmtKind::Expect(e) => out.push_str(&expectation("expect ", e, indent)),
             StmtKind::Effect(e) => out.push_str(&effect(e, indent)),
             StmtKind::When(_, outcome) | StmtKind::Otherwise(outcome) => {
@@ -537,9 +538,40 @@ fn effect(e: &Effect, indent: usize) -> String {
                 }
                 s
             }
+            EffectKind::Event { handle, fields } | EffectKind::End { handle, fields } => {
+                let word = if matches!(e.kind, EffectKind::Event { .. }) {
+                    "event"
+                } else {
+                    "end"
+                };
+                let mut s = format!("expect {word} on {}", expr(handle));
+                for (name, v) in fields {
+                    s.push_str(&format!(", {} {}", name.name, value(v)));
+                }
+                s
+            }
         }
     };
-    lay_out(&line, ", ", e.within.as_ref(), e.where_.as_ref(), indent)
+    let line = lay_out(&line, ", ", e.within.as_ref(), e.where_.as_ref(), indent);
+    let Some(each) = &e.each else {
+        return line;
+    };
+    // `for each` goes at the end of the line, or on a line of its own when it does not fit.
+    let mut clause = format!(
+        "for each {} in {}",
+        each.name.name,
+        prec_expr(&each.collection, POSTFIX)
+    );
+    if let Some(f) = &each.filter {
+        clause.push_str(&format!(" where {}", prec_expr(f, 1)));
+    }
+    let last = line.rsplit('\n').next().unwrap_or(&line);
+    let at = if line.contains('\n') { 0 } else { indent };
+    if fits(at, &format!("{last} {clause}")) {
+        format!("{line} {clause}")
+    } else {
+        format!("{line}\n{}{clause}", " ".repeat(indent + 2))
+    }
 }
 
 /// A JSON object with one field per line, the closing brace at `indent`.
@@ -718,11 +750,15 @@ fn prec_expr(e: &Expr, min: u8) -> String {
 
 /// `for each <name> in <collection>`.
 fn binder(b: &Binder) -> String {
-    format!(
+    let mut s = format!(
         "for each {} in {}",
         b.name.name,
         prec_expr(&b.collection, POSTFIX)
-    )
+    );
+    if let Some(f) = &b.filter {
+        s.push_str(&format!(" where {}", prec_expr(f, 1)));
+    }
+    s
 }
 
 #[cfg(test)]
@@ -815,5 +851,16 @@ mod tests {
         );
         let src = "state x = a > 0 and b > 0 for each k in m\n";
         assert_eq!(fmt(src), src);
+        let src = "state x = sum of m[k] for each k in m where k != 0 and m[k] > 1\n";
+        assert_eq!(fmt(src), src);
+    }
+
+    #[test]
+    fn events_close_and_for_each_lines() {
+        let src = "action a(s from subs) {\n  close  s\n  afterwards s not in listening\n}\n\naction b() {\n  request http GET \"/\" on api\n  expect status 200\n  expect event on s, data {\"a\": 1}, within 100ms for each s in listening where listening[s] = 1\n  expect end on s for each s in listening\n}\n";
+        assert_eq!(
+            fmt(src),
+            "action a(s from subs) {\n  close s\n  afterwards s not in listening\n}\n\naction b() {\n  request http GET \"/\" on api\n  expect status 200\n  expect event on s, data {\"a\": 1}, within 100ms for each s in listening where listening[s] = 1\n  expect end on s for each s in listening\n}\n"
+        );
     }
 }

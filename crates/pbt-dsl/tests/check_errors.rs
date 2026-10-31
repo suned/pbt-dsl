@@ -656,7 +656,7 @@ fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
         (
             r#"with variables {"name": name}, headers"#,
             r#"with varibles {"name": name}, headers"#,
-            "projects.pbt:80:19: error: `varibles` is not a field of the `graphql` request; its fields are `variables` and `headers`",
+            "projects.pbt:80:19: error: `varibles` is not a field of the `graphql` request; its fields are `variables`, `headers` and `init`",
         ),
         (
             r#"expect data {"deleteProject": project}"#,
@@ -676,12 +676,12 @@ fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
         (
             "  schema = \"schema.graphql\"",
             "  schema = \"schema.graphql\"\n  endpont = \"/gql\"",
-            "projects.pbt:13:3: error: `endpont` is not a setting of `graphql`; its settings are `endpoint` and `schema`",
+            "projects.pbt:13:3: error: `endpont` is not a setting of `graphql`; its settings are `endpoint`, `schema`, `subscriptions` and `subscription_endpoint`",
         ),
         (
             "request graphql",
             "request grpc",
-            "projects.pbt:46:11: error: unknown protocol `grpc`; the protocols are `request http <METHOD> <path> on <port> [with headers …, body …]`, `request graphql <document> on <port> [with variables …, headers …]`",
+            "projects.pbt:46:11: error: unknown protocol `grpc`; the protocols are `request http <METHOD> <path> on <port> [with headers …, body …]`, `request graphql <document> on <port> [with variables …, headers …, init …]`",
         ),
     ] {
         let lines = projects_first_lines(from, to);
@@ -702,6 +702,106 @@ fn a_list_ending_in_dots_is_only_a_pattern() {
     assert!(
         lines[0].ends_with(
             "`...` in a list is for patterns; a value sent has all its elements written out"
+        ),
+        "{lines:#?}"
+    );
+}
+
+const ROOMS: &str = include_str!("../../../corpus/rooms/rooms.pbt");
+
+/// The first line of each error after replacing `from` with `to` in rooms.pbt (ADR 0034).
+fn rooms_first_lines(from: &str, to: &str) -> Vec<String> {
+    assert!(ROOMS.contains(from), "{from:?} is not in rooms.pbt");
+    let src = ROOMS.replacen(from, to, 1);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/rooms");
+    Spec::parse_in("rooms.pbt", &src, &dir)
+        .expect_err("the specification has a mistake")
+        .lines()
+        .filter(|l| l.starts_with("rooms.pbt:"))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn rooms_specification_is_correct() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/rooms");
+    Spec::parse_in("rooms.pbt", ROOMS, &dir).unwrap();
+}
+
+#[test]
+fn subscription_mistakes() {
+    for (from, to, first_line) in [
+        (
+            "expect subscription any s, within 100ms",
+            "expect subscription any s",
+            "rooms.pbt:70:12: error: nothing acknowledges a subscription, so this line says how long it may take to come into effect, such as `expect subscription any s, within 100ms`",
+        ),
+        (
+            "expect subscription any s, within 100ms",
+            "expect subscription \"s\", within 100ms",
+            "rooms.pbt:70:25: error: a subscription is named by the framework, so it is bound rather than written, such as `expect subscription any s`",
+        ),
+        (
+            "  close s\n",
+            "  close s\n  expect data null\n",
+            "rooms.pbt:142:3: error: `close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+        ),
+        (
+            "action unsubscribe(s from subscriptions) {\n  close s",
+            "action unsubscribe(s from room_ids) {\n  close s",
+            "rooms.pbt:141:9: error: `close` ends a subscription, but this is text",
+        ),
+        (
+            r#"expect event on s, data {"messageChanged": {"id": id, "text": body}}"#,
+            r#"expect event on s, dta {"messageChanged": {"id": id, "text": body}}"#,
+            "rooms.pbt:92:24: error: `dta` is not a field of an event; its fields are `data` and `errors`",
+        ),
+        (
+            r#"expect event on s, data {"messageChanged": {"id": id, "text": body}}"#,
+            r#"expect event on s, data {"messageChanged": {"id": id, "txt": body}}"#,
+            "rooms.pbt:92:48: error: the document also selects `text` in `data.messageChanged`, so this object never matches; add it, or end it with `...`",
+        ),
+        (
+            r#"expect event on s, data {"messageChanged": {"id": id, "text": body}}"#,
+            r#"expect event on s, data {"messageChanged": {"id": any other, "text": body}}"#,
+            "rooms.pbt:92:59: error: a line with `for each` stands for several lines, so it cannot bind `other` with `any`; write the value each must have",
+        ),
+        (
+            "    expect subscription any s, within 100ms\n",
+            "    expect subscription any s, within 100ms\n    expect event on s, data {\"messageChanged\": {\"id\": any other, \"text\": \"x\"}}, within 100ms\n",
+            "rooms.pbt:71:59: error: events are checked while later actions run, so an event line cannot bind `other` with `any`; write the value the event must have",
+        ),
+        (
+            "expect end on s, within 100ms for each s in listening",
+            "expect end on room, within 100ms for each s in listening",
+            "rooms.pbt:134:19: error: an event is on a subscription, but this is text",
+        ),
+        (
+            r#"""" on api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
+  when room not in owner     -> expect data {"room": null}"#,
+            r#"""" on api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
+  when room not in owner     -> expect data {"room": null}"#,
+            "rooms.pbt:48:45: error: `init` is sent when a subscription opens; this document is not a subscription",
+        ),
+    ] {
+        let lines = rooms_first_lines(from, to);
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some(first_line),
+            "{lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn events_need_a_subscription() {
+    let lines = rooms_first_lines(
+        "subscription($room: ID!) {\n      messageChanged(room: $room) { id text }\n    }",
+        "query($room: ID!) {\n      room(id: $room) { id }\n    }",
+    );
+    assert!(
+        lines.iter().any(
+            |l| l.ends_with("no action opens a subscription, so there are no events to expect")
         ),
         "{lines:#?}"
     );

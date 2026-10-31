@@ -16,8 +16,9 @@ use crate::check::{
 };
 use crate::diag::{self, Diagnostic};
 use crate::parser;
-use crate::protocol::{self, Adapter, Arg, Encoded, FieldType, http};
+use crate::protocol::{self, Adapter, Arg, Encoded, FieldType, ResponseField, http};
 use crate::random;
+use crate::sessions::{Event, Opening, Sessions};
 use crate::syntax::{BinOp, Binder, Expr, ExprKind, Form, NOW, StrPart};
 use crate::value::{self, Value};
 
@@ -66,12 +67,71 @@ pub struct Model {
     /// `one of`. Generation state too: the order does not depend on the values, which may be ones the
     /// service chose at random, so a choice means the same member whatever the service returned.
     members: BTreeMap<String, Vec<Value>>,
+    /// The number of actions run so far, and when each started, by step: an event belongs to the action
+    /// during which it arrived (ADR 0036).
+    step: usize,
+    starts: Vec<(String, Instant)>,
+    /// The event lines of earlier actions that have not been judged yet, and the events not yet judged
+    /// (ADR 0036).
+    windows: Vec<Window>,
+    unjudged: Vec<Event>,
+    /// The action that opened each session, which names the check an event no line takes fails: the same
+    /// failure, whichever later action it arrived during (ADR 0036).
+    opened_by: Vec<(Value, String)>,
 }
 
-/// The running service, by port name. Version 1 has one port, so this is built from one SUT; keeping the
-/// step that connects a port name to an address separate lets a run configuration replace it (ADR 0012).
+/// An action's event lines, open while later actions run (ADR 0036), with the names they see as the action
+/// saw them.
+#[derive(Debug, Clone)]
+struct Window {
+    /// The action's step, counted from 1, and its name.
+    step: usize,
+    action: String,
+    start: Instant,
+    /// When the last of its lines closes, including a `for each` line that stands for none.
+    close: Instant,
+    args: Vec<(String, Value)>,
+    bindings: Vec<(String, Value)>,
+    state: BTreeMap<String, Value>,
+    members: BTreeMap<String, Vec<Value>>,
+    /// The kinds of the values the rule binds, for patterns that read them.
+    kinds: Vec<(String, Scalar)>,
+    lines: Vec<WindowLine>,
+}
+
+/// One line of a window: an event line, or one of the lines a `for each` line stands for.
+#[derive(Debug, Clone)]
+struct WindowLine {
+    def: EffectDef,
+    each: Vec<(String, Value)>,
+    /// Its bound, if it has one, and when it closes.
+    within: Option<Duration>,
+    close: Instant,
+}
+
+impl Window {
+    fn env<'a>(&'a self, defs: &'a [RandomDef]) -> Env<'a> {
+        Env {
+            args: &self.args,
+            bindings: &self.bindings,
+            state: &self.state,
+            defs,
+            members: Some(&self.members),
+        }
+    }
+}
+
+/// Whether a line is about a session's events, which are judged in windows (ADR 0036).
+fn is_event(def: &EffectDef) -> bool {
+    matches!(def.kind, EffectDefKind::Event { .. })
+}
+
+/// The running service, by port name, and the sessions held open on it (ADR 0034). Version 1 has one
+/// port, so this is built from one SUT; keeping the step that connects a port name to an address separate
+/// lets a run configuration replace it (ADR 0012).
 pub struct Ports {
     by_name: BTreeMap<String, Box<dyn Sut>>,
+    sessions: Sessions,
 }
 
 /// What a request did: the response's fields, or why there is no response; how long it took; the effects
@@ -82,13 +142,18 @@ pub struct Response {
     pub fields: Result<Vec<(String, Value)>, NoResponse>,
     /// From the first byte of the request sent to the last byte of the response read.
     pub elapsed: Duration,
-    pub effects: Option<Result<Vec<Effect>, String>>,
+    pub effects: Option<Result<Vec<Observed>, String>>,
     /// When each effect line with a bound first matched an effect, from the start of the request: one entry
     /// for each line of the rule that applied, then for each of the action's, `None` for a line without a
     /// bound or that nothing matched (ADR 0030).
     pub matched: Vec<Option<Duration>>,
     /// Whether the kernel killed the service for needing more memory than its limit.
     pub out_of_memory: bool,
+    /// When the action started, and the events and ends read on the sessions until `taken`, which are
+    /// judged in windows (ADR 0036).
+    pub start: Instant,
+    pub events: Vec<Event>,
+    pub taken: Instant,
 }
 
 /// Why a request has no response.
@@ -100,13 +165,17 @@ pub enum NoResponse {
 }
 
 impl Response {
-    fn without_request() -> Response {
+    fn without_request(events: Vec<Event>) -> Response {
+        let now = Instant::now();
         Response {
             fields: Ok(Vec::new()),
             elapsed: Duration::ZERO,
             effects: None,
             matched: Vec::new(),
             out_of_memory: false,
+            start: now,
+            events,
+            taken: now,
         }
     }
 }
@@ -208,12 +277,128 @@ impl Spec {
     pub fn ports(&self, sut: Box<dyn Sut>) -> Ports {
         Ports {
             by_name: BTreeMap::from([(self.program.port.clone(), sut)]),
+            sessions: Sessions::default(),
         }
     }
 
     fn action(&self, call: &Call) -> &ActionDef {
         &self.program.actions[call.index]
     }
+
+    /// The fields an action's `expect` lines name: its protocol's response fields, or an opening's
+    /// (ADR 0034).
+    fn fields_of(&self, action: &ActionDef) -> &'static [ResponseField] {
+        let Some(req) = &action.request else {
+            return &[];
+        };
+        let decl = protocol::adapter(&req.protocol)
+            .expect("a known protocol")
+            .declaration();
+        match &decl.session {
+            Some(session) if req.opens => &session.opening_fields,
+            _ => &decl.response_fields,
+        }
+    }
+
+    /// Opens the session a request asks for, on `stream`, waiting until `deadline` for it to come into
+    /// effect (ADR 0034).
+    fn open(
+        &self,
+        sessions: &mut Sessions,
+        stream: Box<dyn pbt_runner::Stream>,
+        req: &RequestDef,
+        args: &[(String, Arg)],
+        deadline: Instant,
+    ) -> Result<Vec<(String, Value)>, NoResponse> {
+        let adapter = protocol::adapter(&req.protocol).expect("a known protocol");
+        let session = adapter
+            .declaration()
+            .session
+            .as_ref()
+            .expect("checked: the request opens a session");
+        let settings = self
+            .program
+            .settings
+            .get(&req.protocol)
+            .cloned()
+            .unwrap_or_default();
+        let codec = adapter.open(args, &settings);
+        match sessions.open(
+            stream,
+            codec,
+            &session.handle,
+            session.acknowledged,
+            deadline,
+        ) {
+            Opening::Opened(fields) | Opening::Refused(fields) => Ok(fields),
+            Opening::Failed(e) => Err(NoResponse::Failed(e)),
+        }
+    }
+}
+
+/// Something the service did outside its responses: an effect (ADR 0021), or an event or an end on a
+/// session (ADR 0034).
+#[derive(Debug, Clone)]
+pub enum Observed {
+    Effect(Effect),
+    Event(Event),
+}
+
+impl Observed {
+    /// When it happened, if the framework knows it as it happened.
+    fn at(&self) -> Option<Instant> {
+        match self {
+            Observed::Effect(Effect::Connection { at, .. }) => *at,
+            Observed::Effect(_) => None,
+            Observed::Event(e) => Some(e.at),
+        }
+    }
+}
+
+fn observed(effects: Vec<Effect>) -> Vec<Observed> {
+    effects.into_iter().map(Observed::Effect).collect()
+}
+
+/// An effect line, or one of the lines a `for each` line stands for, with the element's name and value
+/// (ADR 0034).
+struct Line<'a> {
+    def: &'a EffectDef,
+    each: Vec<(String, Value)>,
+}
+
+impl Line<'_> {
+    /// Evaluates `f` with the element's name bound, as the line sees it.
+    fn with<T>(&self, env: &Env, f: impl FnOnce(&Env) -> T) -> T {
+        if self.each.is_empty() {
+            return f(env);
+        }
+        let mut bindings = env.bindings.to_vec();
+        bindings.extend(self.each.iter().cloned());
+        f(&env.with(&bindings))
+    }
+}
+
+/// The lines `defs` stand for: each line, and for a `for each` line, one for each element that meets its
+/// condition, in the order the elements entered the state.
+fn expand<'a>(defs: &[&'a EffectDef], env: &Env) -> Result<Vec<Line<'a>>, EvalError> {
+    let mut out = Vec::new();
+    for def in defs {
+        match &def.each {
+            None => out.push(Line {
+                def,
+                each: Vec::new(),
+            }),
+            Some(each) => {
+                for v in range(&each.name, &each.collection, each.filter.as_ref(), env)? {
+                    out.push(Line {
+                        def,
+                        each: vec![(each.name.clone(), v)],
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The names an expression can see: an action's arguments, the values its response pattern bound, then the
@@ -466,20 +651,43 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
 }
 
 /// What a binder's name ranges over: a map's keys or a set's elements, in the order they entered a state
-/// when it is one (ADR 0028), or a list's elements in order.
+/// when it is one (ADR 0028), or a list's elements in order; only those that meet its `where` (ADR 0034).
 fn elements(b: &Binder, env: &Env) -> Result<Vec<Value>, EvalError> {
-    if let ExprKind::Name(n) = &b.collection.kind
+    range(&b.name.name, &b.collection, b.filter.as_ref(), env)
+}
+
+/// The elements of `collection`, as `elements` gives them, that meet `filter` with `name` standing for each.
+fn range(
+    name: &str,
+    collection: &Expr,
+    filter: Option<&Expr>,
+    env: &Env,
+) -> Result<Vec<Value>, EvalError> {
+    let all = if let ExprKind::Name(n) = &collection.kind
         && !env.args.iter().chain(env.bindings).any(|(a, _)| a == n)
         && let Some(order) = env.members.and_then(|m| m.get(n))
     {
-        return Ok(order.clone());
+        order.clone()
+    } else {
+        match eval(collection, env)? {
+            Value::Map(m) => m.into_keys().collect(),
+            Value::Set(s) => s.into_iter().collect(),
+            Value::List(items) => items,
+            other => unreachable!("checked: `for each` over {other}"),
+        }
+    };
+    let Some(filter) = filter else {
+        return Ok(all);
+    };
+    let mut kept = Vec::new();
+    for v in all {
+        let mut bindings = env.bindings.to_vec();
+        bindings.push((name.to_string(), v.clone()));
+        if truth(filter, &env.with(&bindings))? {
+            kept.push(v);
+        }
     }
-    Ok(match eval(&b.collection, env)? {
-        Value::Map(m) => m.into_keys().collect(),
-        Value::Set(s) => s.into_iter().collect(),
-        Value::List(items) => items,
-        other => unreachable!("checked: `for each` over {other}"),
-    })
+    Ok(kept)
 }
 
 /// Evaluates `f` with the binder's name standing for `value`.
@@ -494,40 +702,43 @@ fn each<T>(
     f(&env.with(&bindings))
 }
 
+/// The names an expression reads, in the order it first reads them.
+fn names(e: &Expr, out: &mut Vec<String>) {
+    let mut sub = |e: &Expr| names(e, out);
+    match &e.kind {
+        ExprKind::Name(n) => {
+            if !out.contains(n) {
+                out.push(n.clone())
+            }
+        }
+        ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::As(x, _) => sub(x),
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+            sub(a);
+            sub(b);
+        }
+        ExprKind::ForEach(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
+            sub(&b.collection);
+            sub(&b.body);
+            b.filter.iter().for_each(&mut sub);
+        }
+        ExprKind::List { items, .. } => items.iter().for_each(sub),
+        ExprKind::Object { spread, fields, .. } => {
+            spread.iter().for_each(|x| sub(x));
+            fields.iter().for_each(|f| sub(&f.value));
+        }
+        ExprKind::Str(parts) => {
+            for p in parts {
+                if let StrPart::Interp(x) = p {
+                    sub(x);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The states an expression reads, with their values, as a report shows them: `balances is {1: 5}`.
 fn read(e: &Expr, state: &BTreeMap<String, Value>) -> String {
-    fn names(e: &Expr, out: &mut Vec<String>) {
-        let mut sub = |e: &Expr| names(e, out);
-        match &e.kind {
-            ExprKind::Name(n) => {
-                if !out.contains(n) {
-                    out.push(n.clone())
-                }
-            }
-            ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::As(x, _) => sub(x),
-            ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
-                sub(a);
-                sub(b);
-            }
-            ExprKind::ForEach(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
-                sub(&b.collection);
-                sub(&b.body);
-            }
-            ExprKind::List { items, .. } => items.iter().for_each(sub),
-            ExprKind::Object { spread, fields, .. } => {
-                spread.iter().for_each(|x| sub(x));
-                fields.iter().for_each(|f| sub(&f.value));
-            }
-            ExprKind::Str(parts) => {
-                for p in parts {
-                    if let StrPart::Interp(x) = p {
-                        sub(x);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     let mut found = Vec::new();
     names(e, &mut found);
     found
@@ -758,12 +969,9 @@ fn match_fields(
     expected: &[(String, Expr)],
     kinds: &[(String, Scalar)],
     fields: &[(String, Value)],
-    protocol: &str,
+    declared: &[ResponseField],
     env: &Env,
 ) -> Result<(bool, String, Vec<(String, Value)>), EvalError> {
-    let decl = protocol::adapter(protocol)
-        .expect("a known protocol")
-        .declaration();
     let mut observed = Vec::new();
     let mut bound = Vec::new();
     let mut agrees = true;
@@ -773,7 +981,18 @@ fn match_fields(
             .find(|(n, _)| n == f)
             .map(|(_, v)| v)
             .expect("the protocol returns every field it defines");
-        let ty = decl.response_field(f).map(|d| d.ty);
+        let ty = declared.iter().find(|d| d.name == *f).map(|d| d.ty);
+        if ty == Some(FieldType::Handle) {
+            // A handle binds only when there is one: a refused opening has none (ADR 0034).
+            match (&e.kind, actual) {
+                (ExprKind::Any(id), Value::Handle(..)) => {
+                    bound.push((id.name.clone(), actual.clone()))
+                }
+                _ => agrees = false,
+            }
+            observed.push(format!("{f} {actual}"));
+            continue;
+        }
         if ty == Some(FieldType::Json) {
             // A JSON field is matched as a pattern, whatever it is written as (ADR 0033).
             let Value::Text(text) = actual else {
@@ -966,13 +1185,50 @@ fn value_matches(
     Ok((eval(e, env)?.to_text() == text).then(Vec::new))
 }
 
-/// What an effect line binds when it matches `effect`, or `None` when it does not (ADR 0021).
+/// What an effect line binds when it matches what was observed, or `None` when it does not (ADR 0021,
+/// 0034).
 fn effect_matches(
-    line: &EffectDef,
-    effect: &Effect,
+    line: &Line,
+    observed: &Observed,
     env: &Env,
     kinds: &[(String, Scalar)],
 ) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+    line.with(env, |env| line_matches(line.def, observed, env, kinds))
+}
+
+fn line_matches(
+    line: &EffectDef,
+    observed: &Observed,
+    env: &Env,
+    kinds: &[(String, Scalar)],
+) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+    if let (
+        EffectDefKind::Event {
+            handle,
+            end,
+            fields,
+        },
+        Observed::Event(event),
+    ) = (&line.kind, observed)
+    {
+        if *end != event.end || eval(handle, env)? != event.handle {
+            return Ok(None);
+        }
+        let mut bound = Vec::new();
+        for (name, pattern) in fields {
+            let Some((_, Value::Text(text))) = event.fields.iter().find(|(n, _)| n == name) else {
+                return Ok(None);
+            };
+            let json: Json = serde_json::from_str(text).unwrap_or(Json::Null);
+            if !matches(pattern, &json, env, kinds, &mut bound)? {
+                return Ok(None);
+            }
+        }
+        return where_holds(line, bound, env);
+    }
+    let Observed::Effect(effect) = observed else {
+        return Ok(None);
+    };
     let mut bound = Vec::new();
     let mut part = |m: Option<Vec<(String, Value)>>| match m {
         Some(b) => {
@@ -1052,6 +1308,15 @@ fn effect_matches(
     if !matched {
         return Ok(None);
     }
+    where_holds(line, bound, env)
+}
+
+/// `bound`, if the line's `where` holds with it.
+fn where_holds(
+    line: &EffectDef,
+    bound: Vec<(String, Value)>,
+    env: &Env,
+) -> Result<Option<Vec<(String, Value)>>, EvalError> {
     if let Some(w) = &line.where_ {
         let mut bindings = env.bindings.to_vec();
         bindings.extend(bound.iter().cloned());
@@ -1086,8 +1351,8 @@ struct Unpaired {
 /// success, what the lines bound; otherwise what to report.
 #[allow(clippy::type_complexity)]
 fn match_effects(
-    lines: &[&EffectDef],
-    effects: &[Effect],
+    lines: &[Line],
+    effects: &[Observed],
     env: &Env,
     kinds: &[(String, Scalar)],
 ) -> Result<Result<Vec<(String, Value)>, Unpaired>, EvalError> {
@@ -1140,8 +1405,8 @@ fn match_effects(
     );
     let used: Vec<usize> = best.iter().flatten().copied().collect();
     let unmatched_lines: Vec<usize> = (0..lines.len()).filter(|&i| best[i].is_none()).collect();
-    let unmatched: Vec<&EffectDef> = unmatched_lines.iter().map(|&i| lines[i]).collect();
-    let unaccounted: Vec<&Effect> = effects
+    let unmatched: Vec<&Line> = unmatched_lines.iter().map(|&i| &lines[i]).collect();
+    let unaccounted: Vec<&Observed> = effects
         .iter()
         .enumerate()
         .filter(|(j, _)| !used.contains(j))
@@ -1181,7 +1446,11 @@ fn match_effects(
 }
 
 /// An effect line as a report shows it: its values evaluated, and `{any name}` where a value is bound.
-fn show_line(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
+fn show_line(line: &Line, env: &Env) -> Result<String, EvalError> {
+    line.with(env, |env| show_def(line.def, env))
+}
+
+fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
     let text = |parts: &[StrPart], encode: &dyn Fn(&str) -> String| -> Result<String, EvalError> {
         let mut s = String::new();
         for part in parts {
@@ -1255,11 +1524,41 @@ fn show_line(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
             }
             s
         }
+        EffectDefKind::Event {
+            handle,
+            end,
+            fields,
+        } => {
+            let word = if *end { "end" } else { "event" };
+            let mut s = format!("{word} on {}", eval(handle, env)?);
+            for (name, pattern) in fields {
+                s.push_str(&format!(", {name} {}", show_pattern(pattern, env)?));
+            }
+            s
+        }
     })
 }
 
-/// An observed effect as a report shows it.
-fn show_effect(effect: &Effect) -> String {
+/// What was observed, as a report shows it.
+fn show_effect(observed: &Observed) -> String {
+    let effect = match observed {
+        Observed::Effect(e) => e,
+        Observed::Event(event) => {
+            let word = if event.end { "end" } else { "event" };
+            let mut s = format!("{word} on {}", event.handle);
+            for (name, v) in &event.fields {
+                let shown = match v {
+                    Value::Text(t) => t.clone(),
+                    other => other.to_string(),
+                };
+                // `errors []` is what a line leaves out, so it is not shown.
+                if !(name == "errors" && shown == "[]") {
+                    s.push_str(&format!(", {name} {shown}"));
+                }
+            }
+            return s;
+        }
+    };
     let bytes = |b: &[u8]| match std::str::from_utf8(b) {
         Ok(text) => match serde_json::from_str::<Json>(text) {
             Ok(json) if text.trim_start().starts_with(['{', '[']) => json.to_string(),
@@ -1346,6 +1645,11 @@ impl StateMachine for Spec {
             state,
             drawn: vec![Vec::new(); self.program.randoms.len()],
             members,
+            step: 0,
+            starts: Vec::new(),
+            windows: Vec::new(),
+            unjudged: Vec::new(),
+            opened_by: Vec::new(),
         }
     }
 
@@ -1394,23 +1698,23 @@ impl StateMachine for Spec {
     fn run(&self, ports: &mut Ports, model: &Model, call: &Call) -> Response {
         let action = self.action(call);
         // An action without a request changes only the model's `now`.
-        let Some(req) = &action.request else {
-            return Response::without_request();
-        };
+        if action.request.is_none() && action.close.is_none() {
+            return Response::without_request(ports.sessions.take());
+        }
         // Requests are built from the arguments only; the checker rejects state in a request.
-        let state = BTreeMap::new();
-        let env = Env {
+        let no_state = BTreeMap::new();
+        let args_env = Env {
             args: &call.args,
             bindings: &[],
-            state: &state,
+            state: &no_state,
             defs: &self.program.randoms,
             members: None,
         };
-        let args = request_args(req, &env).unwrap_or_else(|e| spec_error(&action.name, e));
 
         // The rule that applies is known before the request is sent, and so is its bound, unless the bound
-        // reads the response. The framework waits that long and no longer (ADR 0030). A mistake in the
-        // specification found here is reported by `check`, which finds it again.
+        // reads the response. The framework waits that long and no longer (ADR 0030); for an opening, that
+        // long for the session to come into effect (ADR 0034). A mistake in the specification found here is
+        // reported by `check`, which finds it again.
         let env = Env {
             args: &call.args,
             bindings: &[],
@@ -1425,121 +1729,171 @@ impl StateMachine for Spec {
             .and_then(|d| positive(d, &env).ok())
             .unwrap_or(IO_TIMEOUT);
 
-        let sut = ports.by_name.get_mut(&req.port).expect("checked: a port");
+        let port = action
+            .request
+            .as_ref()
+            .map_or(&self.program.port, |r| &r.port);
+        let Ports { by_name, sessions } = ports;
+        let sut = by_name.get_mut(port).expect("checked: a port");
         let mut start = Instant::now();
-        let fields = match sut.set_clock(call.now) {
-            Err(e) => Err(NoResponse::Failed(format!(
-                "the service's clock could not be set: {e}"
-            ))),
-            Ok(()) => match sut.connect() {
-                Err(e) => Err(NoResponse::Failed(e.to_string())),
-                Ok(mut stream) => {
-                    start = Instant::now();
-                    exchange(
-                        &mut *stream,
-                        &req.protocol,
-                        &args,
-                        &self.program.settings,
-                        start + limit,
-                    )
-                    .map_err(|e| {
-                        if start.elapsed() >= limit {
-                            NoResponse::TimedOut(limit)
-                        } else {
-                            NoResponse::Failed(e)
+        let fields = match (&action.request, &action.close) {
+            (_, Some(h)) => {
+                let handle = eval(h, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
+                sessions.close(&handle);
+                Ok(Vec::new())
+            }
+            (Some(req), None) => {
+                let args =
+                    request_args(req, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
+                match sut.set_clock(call.now) {
+                    Err(e) => Err(NoResponse::Failed(format!(
+                        "the service's clock could not be set: {e}"
+                    ))),
+                    Ok(()) => match sut.connect() {
+                        Err(e) => Err(NoResponse::Failed(e.to_string())),
+                        Ok(stream) if req.opens => {
+                            start = Instant::now();
+                            self.open(sessions, stream, req, &args, start + limit)
                         }
-                    })
+                        Ok(mut stream) => {
+                            start = Instant::now();
+                            exchange(
+                                &mut *stream,
+                                &req.protocol,
+                                &args,
+                                &self.program.settings,
+                                start + limit,
+                            )
+                            .map_err(|e| {
+                                if start.elapsed() >= limit {
+                                    NoResponse::TimedOut(limit)
+                                } else {
+                                    NoResponse::Failed(e)
+                                }
+                            })
+                        }
+                    },
                 }
-            },
+            }
+            (None, None) => unreachable!("an action with a request or a `close`"),
         };
         let elapsed = start.elapsed();
 
-        let lines: Vec<&EffectDef> = rule
-            .map(|r| r.effects.iter().chain(&action.effects).collect())
+        // Event lines are judged in windows, while later actions run, so the action does not wait for them
+        // (ADR 0036).
+        let defs: Vec<&EffectDef> = rule
+            .map(|r| {
+                r.effects
+                    .iter()
+                    .chain(&action.effects)
+                    .filter(|d| !is_event(d))
+                    .collect()
+            })
             .unwrap_or_default();
+        // The effect lines with a bound may be matched after the response, until their bound has passed.
+        // Their bounds, and what they match, may read the response's bindings. A wrong response is reported
+        // before any effect, so there is nothing to wait for then.
+        let bound = match (rule, &fields) {
+            (Some(r), Ok(f)) => {
+                match match_fields(&r.fields, &r.bindings, f, self.fields_of(action), &env) {
+                    Ok((true, _, bound)) => Some(bound),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let lines = match &bound {
+            Some(b) => expand(&defs, &env.with(b)).unwrap_or_default(),
+            None => Vec::new(),
+        };
         let mut matched = vec![None; lines.len()];
         let effects = (|| {
-            // The effect lines with a bound may be matched after the response, until their bound has passed.
-            // Their bounds, and what they match, may read the response's bindings.
-            let (rule, response) = match (rule, &fields) {
-                (Some(r), Ok(f)) if lines.iter().any(|l| l.within.is_some()) => (r, f),
-                _ => return sut.effects(),
-            };
-            // A wrong response is reported before any effect, so there is nothing to wait for.
-            let bound =
-                match match_fields(&rule.fields, &rule.bindings, response, &req.protocol, &env) {
-                    Ok((true, _, bound)) => bound,
-                    _ => return sut.effects(),
-                };
-            let env = env.with(&bound);
+            let waits = lines.iter().any(|l| l.def.within.is_some());
+            let bound = bound.as_deref().unwrap_or_default();
+            let env = env.with(bound);
             let deadlines: Vec<Option<Instant>> = lines
                 .iter()
                 .map(|l| {
-                    let d = positive(l.within.as_ref()?, &env).ok()?;
+                    let d = l.with(&env, |env| positive(l.def.within.as_ref()?, env).ok())?;
                     Some(start + d)
                 })
                 .collect();
-            // When each line first matched: an outbound request's own time, or the time of the check
-            // that saw a file so.
-            let note = |seen: &[Effect], checked: Instant, matched: &mut [Option<Duration>]| {
+            // When each line first matched: an outbound request's or an event's own time, or the time of the
+            // check that saw a file so.
+            let note = |seen: &[Observed], checked: Instant, matched: &mut [Option<Duration>]| {
                 for (i, line) in lines.iter().enumerate() {
                     if deadlines[i].is_none() || matched[i].is_some() {
                         continue;
                     }
-                    for effect in seen {
-                        if effect_matches(line, effect, &env, &rule.bindings)
+                    for o in seen {
+                        if effect_matches(line, o, &env, &rule.expect("bound").bindings)
                             .ok()
                             .flatten()
                             .is_some()
                         {
-                            let at = match effect {
-                                Effect::Connection { at: Some(at), .. } => *at,
-                                _ => checked,
-                            };
-                            let t = at.saturating_duration_since(start);
+                            let t = o.at().unwrap_or(checked).saturating_duration_since(start);
                             matched[i] = Some(matched[i].map_or(t, |m: Duration| m.min(t)));
                         }
                     }
                 }
             };
-            loop {
-                let checked = Instant::now();
-                // A runner that cannot look without taking is checked once, below.
-                let Some(seen) = sut.peek_effects()? else {
-                    break;
-                };
-                note(&seen, checked, &mut matched);
-                let now = Instant::now();
-                let waiting = deadlines
-                    .iter()
-                    .zip(&matched)
-                    .any(|(d, m)| m.is_none() && d.is_some_and(|d| now < d));
-                if !waiting {
-                    break;
+            // A runner that cannot look without taking is checked once, below, unless events can come.
+            if waits {
+                loop {
+                    let checked = Instant::now();
+                    let Some(effects) = sut.peek_effects()? else {
+                        break;
+                    };
+                    let seen = observed(effects);
+                    note(&seen, checked, &mut matched);
+                    let now = Instant::now();
+                    let waiting = deadlines
+                        .iter()
+                        .zip(matched.iter())
+                        .any(|(d, m)| m.is_none() && d.is_some_and(|d| now < d));
+                    if !waiting {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
                 }
-                std::thread::sleep(Duration::from_millis(1));
             }
             let checked = Instant::now();
-            let effects = sut.effects()?;
-            if let Some(seen) = &effects {
-                note(seen, checked, &mut matched);
+            let Some(effects) = sut.effects()? else {
+                return Ok(None);
+            };
+            let seen = observed(effects);
+            if waits {
+                note(&seen, checked, &mut matched);
             }
-            Ok(effects)
+            Ok::<_, std::io::Error>(Some(seen))
         })()
         .map_err(|e| e.to_string())
         .transpose();
         let out_of_memory = sut.out_of_memory().unwrap_or(false);
+        let events = sessions.take();
         Response {
             fields,
             elapsed,
             effects,
             matched,
             out_of_memory,
+            start,
+            events,
+            taken: Instant::now(),
         }
     }
 
     fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
         let action = self.action(call);
+        model.step += 1;
+        model.starts.push((action.name.clone(), response.start));
+        if let Ok(fields) = &response.fields {
+            for (_, v) in fields {
+                if matches!(v, Value::Handle(..)) {
+                    model.opened_by.push((v.clone(), action.name.clone()));
+                }
+            }
+        }
         for ((_, value), (_, random)) in call.args.iter().zip(&action.params) {
             if !model.drawn[*random].contains(value) {
                 model.drawn[*random].push(value.clone());
@@ -1604,14 +1958,14 @@ impl StateMachine for Spec {
                 ));
             }
         };
-        let protocol = action
-            .request
-            .as_ref()
-            .map_or("http", |r| r.protocol.as_str());
+        let declared = self.fields_of(action);
+        // An opening and a `close` get no response, so the lines about every response are not about them
+        // (ADR 0034).
+        let responds = action.request.as_ref().is_some_and(|r| !r.opens);
         // The `expect` lines outside the actions come first (ADR 0028).
-        for global in &self.program.expects {
+        for global in self.program.expects.iter().filter(|_| responds) {
             let (agrees, observed, bound) =
-                match_fields(&global.fields, &global.bindings, fields, protocol, &env)
+                match_fields(&global.fields, &global.bindings, fields, declared, &env)
                     .map_err(mistake)?;
             let holds = agrees
                 && match &global.where_ {
@@ -1628,7 +1982,7 @@ impl StateMachine for Spec {
         }
         let expected = show_fields(&rule.fields, &env).map_err(mistake)?;
         let (agrees, observed, mut bound) =
-            match_fields(&rule.fields, &rule.bindings, fields, protocol, &env).map_err(mistake)?;
+            match_fields(&rule.fields, &rule.bindings, fields, declared, &env).map_err(mistake)?;
         let env = env.with(&bound);
         // The postconditions are evaluated before the response is judged, so that a specification that
         // contradicts itself is reported as such rather than as a violation by the service. A rule's
@@ -1647,7 +2001,9 @@ impl StateMachine for Spec {
             return Err(out_of_memory());
         }
 
+        // An opening's bound is how long the framework waited for it, not how long it took (ADR 0034).
         if let Some(d) = &rule.within
+            && responds
             && let bound = positive(d, &env).map_err(mistake)?
             && response.elapsed > bound
         {
@@ -1683,14 +2039,22 @@ impl StateMachine for Spec {
                 expected: "the request's effects".into(),
                 observed: format!("they could not be observed: {e}"),
             })?;
-            let lines: Vec<&EffectDef> = rule.effects.iter().chain(&action.effects).collect();
+            let defs: Vec<&EffectDef> = rule
+                .effects
+                .iter()
+                .chain(&action.effects)
+                .filter(|d| !is_event(d))
+                .collect();
+            let lines = expand(&defs, &env).map_err(mistake)?;
             // A line with a bound that nothing matched did not happen in time, when everything that did
             // happen is accounted for. When something else happened instead, that is what is wrong.
             let late = |i: usize| -> Result<Option<Violation>, Violation> {
-                let Some(d) = &lines[i].within else {
+                let Some(d) = &lines[i].def.within else {
                     return Ok(None);
                 };
-                let bound = positive(d, &env).map_err(mistake)?;
+                let bound = lines[i]
+                    .with(&env, |env| positive(d, env))
+                    .map_err(mistake)?;
                 let shown = value::duration(bound.as_millis() as i64);
                 let observed = match response.matched.get(i).copied().flatten() {
                     Some(t) if t <= bound => return Ok(None),
@@ -1701,7 +2065,7 @@ impl StateMachine for Spec {
                     Kind::Timeout,
                     format!(
                         "{} within {shown}",
-                        show_line(lines[i], &env).map_err(mistake)?
+                        show_line(&lines[i], &env).map_err(mistake)?
                     ),
                     observed,
                 )))
@@ -1717,7 +2081,10 @@ impl StateMachine for Spec {
                 }
                 Err(unpaired) => {
                     if !unpaired.unaccounted
-                        && unpaired.lines.iter().all(|&i| lines[i].within.is_some())
+                        && unpaired
+                            .lines
+                            .iter()
+                            .all(|&i| lines[i].def.within.is_some())
                         && let Some(v) = late(unpaired.lines[0])?
                     {
                         return Err(v);
@@ -1742,6 +2109,11 @@ impl StateMachine for Spec {
             Some(changes) => changes,
             None => self.changes(model, action, rule, &env).map_err(mistake)?,
         };
+        let window = self
+            .window(model, action, rule, &env, response)
+            .map_err(mistake)?;
+        model.windows.extend(window);
+        self.judge(model, response.events.clone(), response.taken)?;
         for change in changes {
             change.apply(&mut model.state, &mut model.members);
         }
@@ -1749,6 +2121,24 @@ impl StateMachine for Spec {
             check_invariant(inv, &action.name, model, &self.program.randoms)?;
         }
         Ok(())
+    }
+
+    /// Waits until the last window has closed, and judges what is left (ADR 0036). What arrives after that
+    /// is not checked.
+    fn finish(&self, ports: &mut Ports, model: &mut Model) -> Result<(), Violation> {
+        let Some(last) = model.windows.iter().map(|w| w.close).max() else {
+            return Ok(());
+        };
+        // A little longer than the last window, so that what arrived in it has been read.
+        let read = last + Duration::from_millis(20);
+        std::thread::sleep(read.saturating_duration_since(Instant::now()));
+        let events = ports
+            .sessions
+            .take()
+            .into_iter()
+            .filter(|e| e.at <= last)
+            .collect();
+        self.judge(model, events, last)
     }
 }
 
@@ -1962,6 +2352,288 @@ fn check_invariant(
 }
 
 impl Spec {
+    /// The window of an action's event lines, if it has any (ADR 0036). The lines see the names as the
+    /// action saw them, since the model will have moved on when they are judged.
+    fn window(
+        &self,
+        model: &Model,
+        action: &ActionDef,
+        rule: &check::Rule,
+        env: &Env,
+        response: &Response,
+    ) -> Result<Option<Window>, EvalError> {
+        let defs: Vec<&EffectDef> = rule
+            .effects
+            .iter()
+            .chain(&action.effects)
+            .filter(|d| is_event(d))
+            .collect();
+        if defs.is_empty() {
+            return Ok(None);
+        }
+        // A line without a bound closes once the response has been read.
+        let read = response.start + response.elapsed;
+        let mut close = read;
+        let mut lines = Vec::new();
+        for line in expand(&defs, env)? {
+            let within = match &line.def.within {
+                None => None,
+                Some(d) => Some(line.with(env, |env| positive(d, env))?),
+            };
+            let at = within.map_or(read, |d| response.start + d);
+            close = close.max(at);
+            lines.push(WindowLine {
+                def: line.def.clone(),
+                each: line.each,
+                within,
+                close: at,
+            });
+        }
+        // A `for each` line that stands for no line still keeps the window open for its bound, when the
+        // bound is the same for every element, so that an event none of its lines would take is judged
+        // after it has had the time to come.
+        for def in &defs {
+            if let (Some(each), Some(d)) = (&def.each, &def.within) {
+                let mut read = Vec::new();
+                names(d, &mut read);
+                if !read.contains(&each.name) {
+                    close = close.max(response.start + positive(d, env)?);
+                }
+            }
+        }
+        Ok(Some(Window {
+            step: model.step,
+            action: action.name.clone(),
+            start: response.start,
+            close,
+            args: env.args.to_vec(),
+            bindings: env.bindings.to_vec(),
+            state: model.state.clone(),
+            members: model.members.clone(),
+            kinds: rule.bindings.clone(),
+            lines,
+        }))
+    }
+
+    /// Pairs the open windows' lines with the events not yet judged, as one matching, and reports what can
+    /// no longer change by `now` (ADR 0036): a line that nothing took once it has closed, and an event that
+    /// no line took once every window it could have joined has closed. What is settled is then dropped.
+    fn judge(&self, model: &mut Model, events: Vec<Event>, now: Instant) -> Result<(), Violation> {
+        model.unjudged.extend(events);
+        let defs = &self.program.randoms;
+        let mistake = |w: &Window, e: EvalError| Violation {
+            kind: Kind::Specification,
+            check: w.action.clone(),
+            expected: String::new(),
+            observed: e.0,
+        };
+        // Every line of every window, the lines that close first first, so that a line about to be judged
+        // keeps an event that a later line could also take.
+        let mut slots: Vec<(usize, usize)> = model
+            .windows
+            .iter()
+            .enumerate()
+            .flat_map(|(w, window)| (0..window.lines.len()).map(move |l| (w, l)))
+            .collect();
+        slots.sort_by_key(|&(w, l)| model.windows[w].lines[l].close);
+        let fits = |w: &Window, l: &WindowLine, e: &Event| -> Result<bool, EvalError> {
+            let env = w.env(defs);
+            let line = Line {
+                def: &l.def,
+                each: l.each.clone(),
+            };
+            let observed = Observed::Event(e.clone());
+            Ok(effect_matches(&line, &observed, &env, &w.kinds)?.is_some())
+        };
+        let mut candidates = Vec::new();
+        for &(w, l) in &slots {
+            let (window, line) = (&model.windows[w], &model.windows[w].lines[l]);
+            let mut row = Vec::new();
+            for (j, e) in model.unjudged.iter().enumerate() {
+                if window.start <= e.at
+                    && e.at <= line.close
+                    && fits(window, line, e).map_err(|e| mistake(window, e))?
+                {
+                    row.push(j);
+                }
+            }
+            candidates.push(row);
+        }
+        // A maximum matching, by augmenting paths: there are few lines and few events.
+        fn augment(
+            k: usize,
+            candidates: &[Vec<usize>],
+            seen: &mut [bool],
+            owner: &mut [Option<usize>],
+        ) -> bool {
+            for &j in &candidates[k] {
+                if !seen[j] {
+                    seen[j] = true;
+                    if owner[j].is_none_or(|o| augment(o, candidates, seen, owner)) {
+                        owner[j] = Some(k);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        let mut owner = vec![None; model.unjudged.len()];
+        for k in 0..slots.len() {
+            augment(k, &candidates, &mut vec![false; owner.len()], &mut owner);
+        }
+        let mut paired = vec![None; slots.len()];
+        for (j, o) in owner.iter().enumerate() {
+            if let Some(k) = o {
+                paired[*k] = Some(j);
+            }
+        }
+
+        // What is settled and wrong, by the step it belongs to: an event belongs to the action during which
+        // it arrived, or the last one that started before it.
+        let mut lines_of: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for (k, &(w, l)) in slots.iter().enumerate() {
+            if paired[k].is_none() && model.windows[w].lines[l].close <= now {
+                lines_of
+                    .entry(model.windows[w].step)
+                    .or_default()
+                    .push((w, l));
+            }
+        }
+        let mut events_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (j, e) in model.unjudged.iter().enumerate() {
+            let settled = model
+                .windows
+                .iter()
+                .filter(|w| w.start <= e.at && e.at <= w.close)
+                .all(|w| w.close <= now);
+            if owner[j].is_none() && settled {
+                let step = model
+                    .starts
+                    .iter()
+                    .rposition(|(_, start)| *start <= e.at)
+                    .map_or(1, |i| i + 1);
+                events_of.entry(step).or_default().push(j);
+            }
+        }
+        let first = lines_of.keys().chain(events_of.keys()).min().copied();
+        if let Some(step) = first {
+            let name = model.starts[step - 1].0.clone();
+            let lines = lines_of.remove(&step).unwrap_or_default();
+            let events = events_of.remove(&step).unwrap_or_default();
+            let show = |(w, l): (usize, usize)| -> Result<String, Violation> {
+                let window = &model.windows[w];
+                let line = &window.lines[l];
+                let env = window.env(defs);
+                let shown = Line {
+                    def: &line.def,
+                    each: line.each.clone(),
+                };
+                show_line(&shown, &env).map_err(|e| mistake(window, e))
+            };
+            // The step is named when it is not the one being checked.
+            let found = if step == model.step {
+                String::new()
+            } else {
+                format!(", in step {step}")
+            };
+            let violation = if events.is_empty()
+                && lines
+                    .iter()
+                    .all(|&(w, l)| model.windows[w].lines[l].within.is_some())
+            {
+                let (w, l) = lines[0];
+                let window = &model.windows[w];
+                let line = &window.lines[l];
+                let bound = line.within.expect("a bound");
+                let shown = value::duration(bound.as_millis() as i64);
+                // An event that would have matched, had it come in time.
+                let mut late = None;
+                for e in &model.unjudged {
+                    if e.at > line.close && fits(window, line, e).map_err(|e| mistake(window, e))? {
+                        late = Some(e.at.saturating_duration_since(window.start));
+                        break;
+                    }
+                }
+                Violation {
+                    kind: Kind::Timeout,
+                    check: name,
+                    expected: format!("{} within {shown}{found}", show((w, l))?),
+                    observed: match late {
+                        Some(t) => format!("it happened after {}", elapsed(t)),
+                        None => format!("none within {shown}"),
+                    },
+                }
+            } else {
+                let expected = if lines.is_empty() {
+                    "no other effects".to_string()
+                } else {
+                    lines
+                        .iter()
+                        .map(|&s| show(s))
+                        .collect::<Result<Vec<_>, _>>()?
+                        .join("; ")
+                };
+                let observed = if events.is_empty() {
+                    "no such effect".to_string()
+                } else {
+                    let shown = events
+                        .iter()
+                        .map(|&j| show_effect(&Observed::Event(model.unjudged[j].clone())))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    format!("{shown}, during step {step}, `{name}`")
+                };
+                // An event no line takes is the same failure whichever action it arrived during, so the
+                // check is named after the action that opened its session, for shrinking to keep it.
+                let opener = events.first().and_then(|&j| {
+                    let handle = &model.unjudged[j].handle;
+                    model
+                        .opened_by
+                        .iter()
+                        .find(|(h, _)| h == handle)
+                        .map(|(_, a)| a.clone())
+                });
+                Violation {
+                    kind: Kind::Effect,
+                    check: opener.unwrap_or(name),
+                    expected: if events.is_empty() {
+                        format!("{expected}{found}")
+                    } else {
+                        expected
+                    },
+                    observed,
+                }
+            };
+            return Err(violation);
+        }
+
+        // Every closed line took an event: both are settled.
+        let mut taken = vec![false; model.unjudged.len()];
+        let mut done: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (k, &(w, l)) in slots.iter().enumerate() {
+            if model.windows[w].lines[l].close <= now {
+                taken[paired[k].expect("a closed line took an event")] = true;
+                done.insert((w, l));
+            }
+        }
+        let mut j = 0;
+        model.unjudged.retain(|_| {
+            j += 1;
+            !taken[j - 1]
+        });
+        for (w, window) in model.windows.iter_mut().enumerate() {
+            let mut l = 0;
+            window.lines.retain(|_| {
+                l += 1;
+                !done.contains(&(w, l - 1))
+            });
+        }
+        model
+            .windows
+            .retain(|w| !w.lines.is_empty() || w.close > now);
+        Ok(())
+    }
+
     /// The changes a rule's postconditions and the action's make, evaluated in the state before the action.
     fn changes(
         &self,

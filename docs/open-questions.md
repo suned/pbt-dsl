@@ -239,6 +239,12 @@ starting points, not recommendations.
   action, unless the specification can allow such effects once for the service (`/var/log/...`). For
   requests the service sends, ADR 0017 proposes declaring a destination as ignored (analytics, logging):
   answered and never checked. Files are still open.
+- **Late effects other than events.** [ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)
+  checks a subscription's events in windows that stay open while later actions run, so an extra event that
+  comes just after its action is still caught at that action. Other effect lines with a bound keep
+  [ADR 0030](adr/0030-resources-in-the-dsl.md)'s rule: the action ends once they have matched, so an
+  outbound call made, or a file written, just after the action is judged by the next action, or not at all
+  after the last. Whether they should get windows too, and how a file's window would be polled, is open.
 - **CPU time.** [ADR 0030](adr/0030-resources-in-the-dsl.md) bounds the time a request takes and the
   memory a service may hold, not the CPU time it uses, totals over a run, or the number of CPUs it is
   given.

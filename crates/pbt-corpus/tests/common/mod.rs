@@ -141,6 +141,27 @@ pub const PROJECTS: Entry = Entry {
     },
 };
 
+/// rooms: rooms, messages and subscriptions are references.
+#[allow(dead_code)]
+pub const ROOMS: Entry = Entry {
+    name: "rooms",
+    references: &["room", "message", "subscription"],
+    to_step: |call| {
+        step(
+            &call.action,
+            call,
+            &[
+                ("viewer", "viewer"),
+                ("name", "name"),
+                ("room", "room"),
+                ("message", "message"),
+                ("body", "text"),
+                ("s", "subscription"),
+            ],
+        )
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names
@@ -150,6 +171,8 @@ fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
                 Value::Text(s) => serde_json::Value::from(s.clone()),
                 Value::Num(n) => serde_json::Value::from(*n),
                 Value::Duration(ms) => serde_json::Value::from(ms / 1000),
+                // A subscription is shown as reports show it, `subscription#0` (ADR 0034).
+                h @ Value::Handle(..) => serde_json::Value::from(h.to_string()),
                 other => other.to_json(),
             };
             Some((to.to_string(), json))

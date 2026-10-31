@@ -10,6 +10,7 @@ pub mod parser;
 mod pattern;
 mod protocol;
 mod random;
+mod sessions;
 pub mod syntax;
 mod value;
 

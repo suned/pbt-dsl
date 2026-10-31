@@ -614,6 +614,9 @@ impl<'a> Parser<'a> {
                 port,
                 with,
             }))
+        } else if self.eat_word("close") {
+            // `close` starts a statement only here, so it stays usable as a name (ADR 0034).
+            Ok(StmtKind::Close(self.line_value()?))
         } else if self.eat_word("expect") {
             if self.effect_follows() {
                 Ok(StmtKind::Effect(self.effect()?))
@@ -635,7 +638,9 @@ impl<'a> Parser<'a> {
                 Ok(StmtKind::Afterwards(Post::Fact(e)))
             }
         } else {
-            Err(self.unexpected("`request`, `expect`, `when`, `otherwise`, `afterwards` or `}`"))
+            Err(self.unexpected(
+                "`request`, `close`, `expect`, `when`, `otherwise`, `afterwards` or `}`",
+            ))
         }
     }
 
@@ -663,6 +668,25 @@ impl<'a> Parser<'a> {
         ["file", "connection", "http"]
             .iter()
             .any(|w| self.is_word(w))
+            || (["event", "end"].iter().any(|w| self.is_word(w))
+                && *self.peek_at(1) == Tok::Ident("on".into()))
+    }
+
+    /// A value in a line that may end with `for each`: an expression without a `for each` of its own, so that
+    /// one after it belongs to the line (ADR 0034).
+    fn line_value(&mut self) -> Result<Expr> {
+        self.binary(BinOp::Or.precedence())
+    }
+
+    /// `, <field> <pattern>` after an event or an end, up to `, within`.
+    fn event_fields(&mut self) -> Result<Vec<(Ident, Expr)>> {
+        let mut out = Vec::new();
+        while self.peek().tok == Tok::Comma && *self.peek_at(1) != Tok::Ident("within".into()) {
+            self.next();
+            let name = self.ident("a field of the event")?;
+            out.push((name, self.line_value()?));
+        }
+        Ok(out)
     }
 
     /// An effect line, after `expect`.
@@ -681,7 +705,7 @@ impl<'a> Parser<'a> {
                 }
             };
             self.expect_word("at")?;
-            let path = self.expr()?;
+            let path = self.line_value()?;
             let contents = self.contents()?;
             if let (pbt_runner::FileChange::Deleted, Some(c)) = (change, &contents) {
                 return Err(Diagnostic::new(
@@ -696,10 +720,24 @@ impl<'a> Parser<'a> {
             }
         } else if self.eat_word("connection") {
             self.expect_word("on")?;
-            let destination = self.expr()?;
+            let destination = self.line_value()?;
             EffectKind::Connection {
                 destination,
                 contents: self.contents()?,
+            }
+        } else if self.eat_word("event") {
+            self.expect_word("on")?;
+            let handle = self.line_value()?;
+            EffectKind::Event {
+                handle,
+                fields: self.event_fields()?,
+            }
+        } else if self.eat_word("end") {
+            self.expect_word("on")?;
+            let handle = self.line_value()?;
+            EffectKind::End {
+                handle,
+                fields: self.event_fields()?,
             }
         } else {
             self.expect_word("http")?;
@@ -711,9 +749,9 @@ impl<'a> Parser<'a> {
                 unreachable!("http's head is a method and a path")
             };
             self.expect_word("on")?;
-            let destination = self.expr()?;
+            let destination = self.line_value()?;
             let mut body = None;
-            for (field, value) in self.with_fields()? {
+            for (field, value) in self.with_fields_of_line(true)? {
                 if field.name != "body" {
                     return Err(Diagnostic::new(
                         field.span,
@@ -742,7 +780,26 @@ impl<'a> Parser<'a> {
             None
         };
         let where_ = if self.eat_word("where") {
-            Some(self.expr()?)
+            Some(self.line_value()?)
+        } else {
+            None
+        };
+        let each = if self.is_word("for") {
+            self.next();
+            self.expect_word("each")?;
+            let name = self.ident("a name for each element")?;
+            self.expect_word("in")?;
+            let collection = self.postfix()?;
+            let filter = if self.eat_word("where") {
+                Some(self.line_value()?)
+            } else {
+                None
+            };
+            Some(Box::new(Each {
+                name,
+                collection,
+                filter,
+            }))
         } else {
             None
         };
@@ -750,6 +807,7 @@ impl<'a> Parser<'a> {
             kind,
             within,
             where_,
+            each,
         })
     }
 
@@ -784,13 +842,23 @@ impl<'a> Parser<'a> {
 
     /// `with <field> <value>, …` after a request's destination, if it is there. A `,` before `within` ends it.
     fn with_fields(&mut self) -> Result<Vec<(Ident, Expr)>> {
+        self.with_fields_of_line(false)
+    }
+
+    /// `with <field> <value>, …`, in an effect line when `effect`, whose values leave a `for each` after them
+    /// to the line.
+    fn with_fields_of_line(&mut self, effect: bool) -> Result<Vec<(Ident, Expr)>> {
         let mut out = Vec::new();
         if !self.eat_word("with") {
             return Ok(out);
         }
         loop {
             let name = self.ident("a request field")?;
-            let value = self.expr()?;
+            let value = if effect {
+                self.line_value()?
+            } else {
+                self.expr()?
+            };
             out.push((name, value));
             if self.peek().tok != Tok::Comma || *self.peek_at(1) == Tok::Ident("within".into()) {
                 return Ok(out);
@@ -806,13 +874,13 @@ impl<'a> Parser<'a> {
         }
         self.next();
         self.next();
-        Ok(Some(self.expr()?))
+        Ok(Some(self.line_value()?))
     }
 
     /// `within <duration>`, the last field of an `expect` line (ADR 0030).
     fn within(&mut self) -> Result<Expr> {
         self.expect_word("within")?;
-        let e = self.expr()?;
+        let e = self.line_value()?;
         if self.peek().tok == Tok::Comma {
             return Err(Diagnostic::new(
                 self.peek().span.clone(),
@@ -872,10 +940,16 @@ impl<'a> Parser<'a> {
         let name = self.ident("a name for each element")?;
         self.expect_word("in")?;
         let collection = self.postfix()?;
+        let filter = if self.eat_word("where") {
+            Some(self.line_value()?)
+        } else {
+            None
+        };
         Ok(Binder {
             body,
             name,
             collection,
+            filter,
         })
     }
 
