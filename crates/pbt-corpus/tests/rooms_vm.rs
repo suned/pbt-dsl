@@ -40,10 +40,11 @@ fn foreign_subscribe() {
     common::assert_caught(&ROOMS, Mode::Vm, "foreign-subscribe", 300);
 }
 
+// It needs a room, a subscription to it, its `close`, then a post to the room, in that order.
 #[test]
 #[ignore]
 fn heard_after_close() {
-    common::assert_caught(&ROOMS, Mode::Vm, "heard-after-close", 300);
+    common::assert_caught(&ROOMS, Mode::Vm, "heard-after-close", 1500);
 }
 
 #[test]
