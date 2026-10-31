@@ -145,6 +145,8 @@ starting points, not recommendations.
 ## DSL
 
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
+  [ADR 0033](adr/0033-graphql-in-the-dsl.md) proposes reading a GraphQL schema only to check documents,
+  variables and `data` patterns, not to draw values.
 - **Functions for providers' protocols.** A specification of a third-party API used as a fake
   ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)) needs computations the model
   language does not have, such as an HMAC signature over a webhook's body. Which functions, and whether
@@ -223,6 +225,11 @@ starting points, not recommendations.
   [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md) proposes the syntax: a `dependency` block that
   imitates a specification of its own, the dependency's actions as effect lines with the status the
   service got, `fault` lines, and a `headers` field.
+- **Values that depend on the state.** The language has no conditional expression, so a value that is
+  `null` or an object depending on the state needs a rule for each case, and several such values need a
+  rule for each combination: two aliased GraphQL fields that may each be `null` need four
+  ([ADR 0033](adr/0033-graphql-in-the-dsl.md)). Whether to add one, and in what form, when a
+  specification shows the rules are too many to read.
 - **Invariants over the environment.** Conditions on the files the service holds, checked after every
   action, such as "the data directory holds one file for each stored key". ADR 0021 states effects per
   request instead; whether invariants over the environment are also needed is open until a service needs
@@ -281,6 +288,9 @@ starting points, not recommendations.
   HTTP's request line as HTTP's template. Undecided: exactly which parts a template may have, whether an
   adapter without a template gets a protocol-neutral form over its fields, and how a reader of a
   specification finds out a protocol's form. Public syntax, so it needs an ADR the user accepts.
+  [ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) proposes a head of
+  the protocol's own followed by the framework's `on` and `with <field> <value>, …`, constants the adapter
+  checks at load time, a `protocol` block for settings, and the declaration as data.
 - **Loading adapters the framework does not ship.** Built into a custom `pbt` from a crate, a separate
   process speaking a message protocol (as language servers do), or a WebAssembly component. A process
   allows any language and survives an adapter crashing; WebAssembly is sandboxed and deterministic but
@@ -301,7 +311,9 @@ starting points, not recommendations.
   and when, is still open. Packaging is part of the same question: so far every entry adds its source to a
   published interpreter image, and none is a binary built on the host and added with `layer`, or an image
   built for the service. Testing several toolchains and packaging styles side by side, as one effort, may
-  serve better than spreading them over entries chosen for other reasons.
+  serve better than spreading them over entries chosen for other reasons. `projects` is the first entry in another runtime: Node, with Apollo Server installed
+  from npm by `npm ci` into a `node_modules/` that is not committed; its image will add that directory with
+  the source.
 - **Services that act on the random values they choose.** Since
   [ADR 0023](adr/0023-draw-one-of-in-the-order-values-entered-the-state.md) a run is reproducible from its
   seed when the service's behaviour does not depend on the random values it chooses. One whose behaviour
