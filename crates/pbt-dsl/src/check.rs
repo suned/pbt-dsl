@@ -5,11 +5,12 @@
 //! updates (ADR 0012, "State after an action").
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::diag::Diagnostic;
 use crate::format;
 use crate::pattern;
-use crate::protocol::{self, FieldType};
+use crate::protocol::{self, Declaration, FieldType, HeadPart, Place, Settings, Shape};
 use crate::random::Alt;
 use crate::syntax::*;
 use crate::value::Value;
@@ -32,6 +33,8 @@ pub struct Program {
     pub uses_effects: bool,
     /// Every destination an `expect http` or `expect connection` line names.
     pub destinations: Vec<Destination>,
+    /// The settings of every protocol, as the `protocol` blocks give them or by default (ADR 0032).
+    pub settings: BTreeMap<String, Settings>,
 }
 
 /// A destination the service may connect to (ADR 0021).
@@ -145,7 +148,7 @@ pub struct ActionDef {
     /// Each argument's name and the index of the `random` definition it is drawn from.
     pub params: Vec<(String, usize)>,
     /// `None` for an action that only sets `now` (ADR 0020).
-    pub request: Option<HttpRequest>,
+    pub request: Option<RequestDef>,
     pub rules: Vec<Rule>,
     pub updates: Vec<Update>,
     /// Effect lines outside the rules of an action with `when` rules, which apply whatever rule matched.
@@ -153,14 +156,23 @@ pub struct ActionDef {
     pub effects: Vec<EffectDef>,
 }
 
+/// A request, checked against its protocol's declaration (ADR 0032).
 #[derive(Debug, Clone)]
-pub struct HttpRequest {
-    pub method: String,
-    pub path: Expr,
-    pub body: Option<Expr>,
-    /// Whether the body is sent as JSON: a JSON value as written, or an object or a list.
-    pub json: bool,
+pub struct RequestDef {
+    pub protocol: String,
+    /// The head's words and values, by the names the protocol gives them.
+    pub head: Vec<(String, HeadValue)>,
+    /// The fields given, by name, with their types.
+    pub fields: Vec<(String, FieldType, Expr)>,
+    /// The fields sent as JSON: a JSON value as written, or an object or a list.
+    pub json: Vec<String>,
     pub port: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum HeadValue {
+    Word(String),
+    Value(Expr, FieldType),
 }
 
 /// One expectation, with the condition that selects it (`None` for `otherwise` or a single `expect`).
@@ -248,8 +260,12 @@ pub enum Update {
 /// How long a service may take to accept connections when `ready_timeout` is not set (ADR 0013).
 pub const DEFAULT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub fn check(file: &File) -> Result<Program, Vec<Diagnostic>> {
-    let mut c = Checker::default();
+/// Checks a specification. Files that settings name are read relative to `base` (ADR 0032).
+pub fn check(file: &File, base: &Path) -> Result<Program, Vec<Diagnostic>> {
+    let mut c = Checker {
+        base: base.to_path_buf(),
+        ..Checker::default()
+    };
     let program = c.file(file);
     if c.errors.is_empty() {
         Ok(program)
@@ -292,8 +308,13 @@ struct Checker {
     static_uses: Vec<(usize, Span, &'static str)>,
     /// Lists with `unique by`: the element's type, the field, and where.
     unique_fields: Vec<(Ty, String, Span)>,
-    /// Each action's request body type, to decide after checking whether it is sent as JSON.
-    body_types: Vec<(String, Ty)>,
+    /// Each action's request body type, with the field, to decide after checking whether it is sent as JSON.
+    body_types: Vec<(String, String, Ty)>,
+    /// Where files that settings name are, relative to.
+    base: PathBuf,
+    /// The settings each `protocol` block gives, with the defaults, and where each value is written.
+    settings: BTreeMap<String, Settings>,
+    setting_spans: BTreeMap<(String, String), Span>,
     states: BTreeMap<String, Ty>,
     randoms: BTreeMap<String, usize>,
     /// The type each `random` definition draws, by index.
@@ -406,6 +427,67 @@ fn inline(p: &Param) -> Option<&[Source]> {
     }
 }
 
+/// A protocol's settings, with the defaults for those `values` does not give.
+fn with_defaults(decl: &Declaration, mut values: BTreeMap<String, String>) -> Settings {
+    for s in &decl.settings {
+        if let Some(d) = &s.default {
+            values.entry(s.name.clone()).or_insert_with(|| d.clone());
+        }
+    }
+    Settings(values)
+}
+
+/// A JSON value as a pattern, for the value a field has when an `expect` line leaves it out.
+fn json_expr(v: &serde_json::Value) -> Expr {
+    use serde_json::Value as J;
+    let kind = match v {
+        J::Null => ExprKind::Null,
+        J::Bool(b) => ExprKind::Bool(*b),
+        J::Number(n) => ExprKind::Num(n.as_i64().unwrap_or_default()),
+        J::String(s) => ExprKind::Str(vec![StrPart::Lit(s.clone())]),
+        J::Array(items) => ExprKind::List {
+            items: items.iter().map(json_expr).collect(),
+            rest: false,
+        },
+        J::Object(fields) => ExprKind::Object {
+            spread: None,
+            fields: fields
+                .iter()
+                .map(|(k, v)| Field {
+                    key: k.clone(),
+                    key_span: 0..0,
+                    value: json_expr(v),
+                })
+                .collect(),
+            rest: false,
+        },
+    };
+    Expr { kind, span: 0..0 }
+}
+
+/// Where a range of bytes of a constant's text is in the source: in a `"""…"""` literal, through the
+/// lines it was taken from; in a string, from its opening quote.
+fn constant_span(e: &Expr, at: std::ops::Range<usize>) -> Span {
+    match &e.kind {
+        ExprKind::Raw { text, lines } => {
+            let place = |offset: usize| {
+                let mut start = 0;
+                for (i, line) in text.split('\n').enumerate() {
+                    let end = start + line.len();
+                    if offset <= end {
+                        return lines[i] + (offset - start);
+                    }
+                    start = end + 1;
+                }
+                lines.last().copied().unwrap_or(e.span.start)
+            };
+            let (start, end) = (place(at.start), place(at.end));
+            start..end.max(start + 1)
+        }
+        _ => e.span.start + 1 + at.start..e.span.start + 1 + at.end.max(at.start + 1),
+    }
+}
+
 /// Whether an alternative can produce a value, given which definitions can.
 fn alt_produces(a: &Alt, produces: &[bool]) -> bool {
     match a {
@@ -423,7 +505,7 @@ const ANY_ONLY_IN_PATTERNS: &str =
 
 /// Whether an expression is a JSON object or array, as a request's body or a response pattern.
 fn is_json(e: &Expr) -> bool {
-    matches!(e.kind, ExprKind::Object { .. } | ExprKind::List(_))
+    matches!(e.kind, ExprKind::Object { .. } | ExprKind::List { .. })
 }
 
 /// Whether an expression is a string that binds a value with `{any name}`: a text pattern.
@@ -442,7 +524,7 @@ fn mentions(e: &Expr, names: &BTreeMap<String, Ty>) -> bool {
         ExprKind::Str(parts) => parts
             .iter()
             .any(|p| matches!(p, StrPart::Interp(x) if sub(x))),
-        ExprKind::List(items) => items.iter().any(sub),
+        ExprKind::List { items, .. } => items.iter().any(sub),
         ExprKind::Object { fields, .. } => fields.iter().any(|f| sub(&f.value)),
         _ => false,
     }
@@ -626,6 +708,7 @@ impl Checker {
                     }
                 }
                 ItemKind::Invariant { name, .. } => declare(self, name, "an invariant"),
+                ItemKind::Protocol { name, settings, .. } => self.protocol_block(name, settings),
                 ItemKind::Expect(_) => {}
             }
         }
@@ -696,9 +779,21 @@ impl Checker {
         }
         let mut expects = Vec::new();
         let mut expect_types = Vec::new();
+        let mut used: Vec<&str> = Vec::new();
+        for a in &actions {
+            if let Some(r) = &a.request
+                && !used.contains(&r.protocol.as_str())
+            {
+                used.push(&r.protocol);
+            }
+        }
+        if used.is_empty() {
+            used.push("http");
+        }
+        let used: Vec<String> = used.into_iter().map(String::from).collect();
         for item in &file.items {
             if let ItemKind::Expect(e) = &item.kind {
-                let (def, tys) = self.global_expect(e);
+                let (def, tys) = self.global_expect(e, &used);
                 expects.push(def);
                 expect_types.push(tys);
             }
@@ -713,14 +808,16 @@ impl Checker {
                 }
             }
         }
-        for (action, ty) in std::mem::take(&mut self.body_types) {
+        for (action, field, ty) in std::mem::take(&mut self.body_types) {
             let json = matches!(self.resolve(&ty), Ty::Record(_) | Ty::List(_));
             if let Some(req) = actions
                 .iter_mut()
                 .find(|a| a.name == action)
                 .and_then(|a| a.request.as_mut())
+                && json
+                && !req.json.contains(&field)
             {
-                req.json |= json;
+                req.json.push(field);
             }
         }
         if self.errors.is_empty() && !actions.is_empty() {
@@ -790,6 +887,13 @@ impl Checker {
                 None => destinations.push(d),
             }
         }
+        let settings = protocol::adapters()
+            .map(|a| {
+                let name = a.declaration().name.clone();
+                let s = self.settings_of(&name);
+                (name, s)
+            })
+            .collect();
         Program {
             service,
             port,
@@ -801,6 +905,7 @@ impl Checker {
             uses_time: self.uses_time,
             uses_effects: self.uses_effects,
             destinations,
+            settings,
         }
     }
 
@@ -1029,7 +1134,7 @@ impl Checker {
 
     /// Checks an `expect` line outside any action (ADR 0028). It sees no arguments and no state, only what
     /// it binds. Returns it with the types of its bindings, whose kinds are known once the file is checked.
-    fn global_expect(&mut self, e: &Expect) -> (GlobalExpect, Vec<(Ty, Span)>) {
+    fn global_expect(&mut self, e: &Expect, used: &[String]) -> (GlobalExpect, Vec<(Ty, Span)>) {
         let no_params = BTreeMap::new();
         let scope = Scope {
             params: &no_params,
@@ -1038,7 +1143,19 @@ impl Checker {
             context: "an `expect` line outside the actions, which applies to every action",
         };
         let mut bound: Vec<(String, Ty, Span)> = Vec::new();
-        let fields = self.expect("http", e, &scope, &no_params, &mut bound);
+        // The line applies to every response, so its fields are those every protocol used has.
+        let decls: Vec<&Declaration> = used
+            .iter()
+            .map(|p| protocol::adapter(p).expect("a known protocol").declaration())
+            .collect();
+        let mut every = decls[0].clone();
+        every.name = protocol::names(used).replace('`', "");
+        every.response_fields.retain(|f| {
+            decls
+                .iter()
+                .all(|d| d.response_field(&f.name).is_some_and(|g| g.ty == f.ty))
+        });
+        let fields = self.expect(&every, e, &scope, &no_params, &mut bound);
         self.used.clear();
         let names: BTreeMap<String, Ty> = bound
             .iter()
@@ -1158,7 +1275,7 @@ impl Checker {
                     config.workdir = self.literal(v, "`workdir`", "\"/app\"");
                 }
                 EntryKind::Command(v) => match &v.kind {
-                    ExprKind::List(items) if !items.is_empty() => {
+                    ExprKind::List { items, rest: false } if !items.is_empty() => {
                         let parts: Vec<Template> =
                             items.iter().filter_map(|i| self.template(i)).collect();
                         if parts.len() == items.len() {
@@ -1217,6 +1334,7 @@ impl Checker {
     /// A plain string, without `{…}`.
     fn literal(&mut self, e: &Expr, what: &str, example: &str) -> Option<String> {
         match &e.kind {
+            ExprKind::Raw { text, .. } => Some(text.clone()),
             ExprKind::Str(parts) if parts.iter().all(|p| matches!(p, StrPart::Lit(_))) => Some(
                 parts
                     .iter()
@@ -1456,6 +1574,7 @@ impl Checker {
                         ),
                         Ty::Text,
                     ),
+                    ExprKind::Raw { text, .. } => (Value::Text(text.clone()), Ty::Text),
                     ExprKind::Num(n) => (Value::Num(*n), Ty::Num),
                     ExprKind::Bool(b) => (Value::Bool(*b), Ty::Bool),
                     ExprKind::Null => (Value::Null, self.fresh()),
@@ -2005,8 +2124,22 @@ impl Checker {
             }
         }
 
-        // Version 1 has only `http`; the parser rejects other protocols.
-        let protocol = "http";
+        // The response's fields are the protocol's (ADR 0032). The parser rejects unknown protocols.
+        let protocol = body
+            .stmts
+            .iter()
+            .find_map(|s| match &s.kind {
+                StmtKind::Request(r) => Some(r.protocol.name.as_str()),
+                _ => None,
+            })
+            .unwrap_or("http");
+        let decl = protocol::adapter(protocol)
+            .expect("parsed: a known protocol")
+            .declaration();
+        let shapes: Vec<(String, Shape)> = request
+            .as_ref()
+            .map(|(_, shapes): &(RequestDef, Vec<(String, Shape)>)| shapes.clone())
+            .unwrap_or_default();
         let mut checked_rules = Vec::new();
         for r in &rules {
             if let Some(cond) = r.when {
@@ -2020,7 +2153,20 @@ impl Checker {
                 }
             }
             let mut bound: Vec<(String, Ty, Span)> = Vec::new();
-            let fields = self.expect(protocol, r.expect, &scope, &param_types, &mut bound);
+            let mut fields = self.expect(decl, r.expect, &scope, &param_types, &mut bound);
+            for (field, value) in &fields {
+                if let Some((_, shape)) = shapes.iter().find(|(f, _)| f == field) {
+                    self.shape(value, shape, field);
+                }
+            }
+            // A field left out is expected to have the value its protocol declares, if it declares one.
+            for f in &decl.response_fields {
+                if let Some(v) = &f.left_out
+                    && !fields.iter().any(|(n, _)| *n == f.name)
+                {
+                    fields.push((f.name.clone(), json_expr(v)));
+                }
+            }
             let response_bindings = bound.len();
             let mut effects = Vec::new();
             let mut effect_wheres = Vec::new();
@@ -2152,7 +2298,7 @@ impl Checker {
         Some(ActionDef {
             name: name.name.clone(),
             params: checked_params,
-            request: Some(request?),
+            request: Some(request?.0),
             rules: checked_rules,
             updates: action_updates.into_iter().map(|(u, _)| u).collect(),
             effects: action_effects,
@@ -2293,7 +2439,102 @@ impl Checker {
         }
     }
 
-    fn request(&mut self, r: &Request, scope: &Scope, action: &str) -> Option<HttpRequest> {
+    /// Checks a `protocol` block (ADR 0032): known settings, each a literal, files read relative to the
+    /// specification, and whatever the adapter checks of them.
+    fn protocol_block(&mut self, name: &Ident, lines: &[SettingLine]) {
+        let Some(adapter) = protocol::adapter(&name.name) else {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "unknown protocol `{}`; the protocols are {}",
+                    name.name,
+                    protocol::names(protocol::adapters().map(|a| a.declaration().name.clone()))
+                ),
+            );
+            return;
+        };
+        if self.settings.contains_key(&name.name) {
+            self.error(
+                name.span.clone(),
+                format!("`{}` already has a `protocol` block", name.name),
+            );
+            return;
+        }
+        let decl = adapter.declaration();
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        for line in lines {
+            let key = line.name.name.clone();
+            let Some(setting) = decl.settings.iter().find(|s| s.name == key) else {
+                self.error(
+                    line.name.span.clone(),
+                    format!(
+                        "`{key}` is not a setting of `{}`; its settings are {}",
+                        decl.name,
+                        protocol::names(decl.settings.iter().map(|s| s.name.as_str()))
+                    ),
+                );
+                continue;
+            };
+            if values.contains_key(&key) {
+                self.error(line.name.span.clone(), format!("`{key}` is set twice"));
+                continue;
+            }
+            let what = format!("`{key}`");
+            let Some(text) = self.literal(&line.value, &what, "\"schema.graphql\"") else {
+                continue;
+            };
+            let value = if setting.file {
+                let path = self.base.join(&text);
+                match std::fs::read_to_string(&path) {
+                    Ok(contents) => contents,
+                    Err(e) => {
+                        self.error(
+                            line.value.span.clone(),
+                            format!("cannot read {}: {e}", path.display()),
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                text
+            };
+            values.insert(key.clone(), value);
+            self.setting_spans
+                .insert((decl.name.clone(), key), line.value.span.clone());
+        }
+        let settings = with_defaults(decl, values);
+        for problem in adapter.check_settings(&settings) {
+            let span = match &problem.place {
+                Place::Setting(s) => self
+                    .setting_spans
+                    .get(&(decl.name.clone(), s.clone()))
+                    .cloned(),
+                _ => None,
+            }
+            .unwrap_or(name.span.clone());
+            self.error(span, problem.message);
+        }
+        self.settings.insert(name.name.clone(), settings);
+    }
+
+    /// A protocol's settings: those its block gives, or the defaults.
+    fn settings_of(&self, protocol: &str) -> Settings {
+        self.settings.get(protocol).cloned().unwrap_or_else(|| {
+            let decl = protocol::adapter(protocol)
+                .expect("a known protocol")
+                .declaration();
+            with_defaults(decl, BTreeMap::new())
+        })
+    }
+
+    /// Checks a request against its protocol's declaration (ADR 0032), and asks the adapter to check its
+    /// constants. Returns it with the shapes the adapter found for response fields.
+    fn request(
+        &mut self,
+        r: &Request,
+        scope: &Scope,
+        action: &str,
+    ) -> Option<(RequestDef, Vec<(String, Shape)>)> {
         if !self.ports.contains(&r.port.name) {
             let known = self
                 .ports
@@ -2311,41 +2552,303 @@ impl Checker {
                 format!("`{}` is not a port of the service; {hint}", r.port.name),
             );
         }
-        let RequestForm::Http { method, path, body } = &r.form;
-        if !matches!(path.kind, ExprKind::Str(_)) {
-            self.error(
-                path.span.clone(),
-                "the path must be a string, such as \"/kv/{key}\"",
-            );
-        }
-        self.infer(path, scope);
-        if let Some(b) = body {
-            if is_json(b) {
-                self.json(b, scope, None);
-            } else {
-                let ty = self.infer(b, scope);
-                self.body_types.push((action.to_string(), ty.clone()));
-                self.wire(ty, b);
+        let adapter = protocol::adapter(&r.protocol.name).expect("parsed: a known protocol");
+        let decl = adapter.declaration();
+        let errors = self.errors.len();
+
+        let mut head = Vec::new();
+        let mut constants: Vec<(String, String, &Expr)> = Vec::new();
+        let parts = decl
+            .head
+            .iter()
+            .filter(|p| !matches!(p, HeadPart::Word(_)));
+        for (part, arg) in parts.zip(&r.head) {
+            match (part, arg) {
+                (HeadPart::Choice { name, .. }, HeadArg::Word(w)) => {
+                    head.push((name.clone(), HeadValue::Word(w.name.clone())));
+                }
+                (HeadPart::Slot { name, ty, constant }, HeadArg::Expr(e)) => {
+                    if *constant {
+                        let literal = match &e.kind {
+                            ExprKind::Raw { text, .. } => Some(text.clone()),
+                            ExprKind::Str(parts)
+                                if parts.iter().all(|p| matches!(p, StrPart::Lit(_))) =>
+                            {
+                                Some(
+                                    parts
+                                        .iter()
+                                        .map(|p| match p {
+                                            StrPart::Lit(s) => s.as_str(),
+                                            StrPart::Interp(_) => unreachable!(),
+                                        })
+                                        .collect(),
+                                )
+                            }
+                            _ => None,
+                        };
+                        match literal {
+                            Some(text) => constants.push((name.clone(), text, e)),
+                            None => self.error(
+                                e.span.clone(),
+                                format!(
+                                    "the {name} is written out, without `{{…}}`, such as \"\"\"…\"\"\", so that it can be checked before anything runs"
+                                ),
+                            ),
+                        }
+                    } else if *ty == FieldType::Path {
+                        if !matches!(e.kind, ExprKind::Str(_)) {
+                            self.error(
+                                e.span.clone(),
+                                "the path must be a string, such as \"/kv/{key}\"",
+                            );
+                        }
+                        self.infer(e, scope);
+                    } else {
+                        self.typed(e, *ty, scope, action, name);
+                    }
+                    head.push((name.clone(), HeadValue::Value(e.clone(), *ty)));
+                }
+                _ => unreachable!("parsed from the declaration"),
             }
         }
-        Some(HttpRequest {
-            method: method.name.clone(),
-            path: path.clone(),
-            body: body.clone(),
-            json: body.as_ref().is_some_and(is_json),
-            port: r.port.name.clone(),
-        })
+
+        let mut fields = Vec::new();
+        let mut json = Vec::new();
+        for (name, value) in &r.with {
+            if fields.iter().any(|(f, _, _): &(String, FieldType, Expr)| *f == name.name) {
+                self.error(name.span.clone(), format!("`{}` is given twice", name.name));
+                continue;
+            }
+            let Some((_, ty)) = decl.request_fields.iter().find(|(f, _)| *f == name.name) else {
+                self.infer(value, scope);
+                self.error(
+                    name.span.clone(),
+                    format!(
+                        "`{}` is not a field of the `{}` request; its fields are {}",
+                        name.name,
+                        decl.name,
+                        decl.request_names()
+                    ),
+                );
+                continue;
+            };
+            if *ty == FieldType::Json || (*ty == FieldType::Body && is_json(value)) {
+                json.push(name.name.clone());
+            }
+            self.typed(value, *ty, scope, action, &name.name);
+            fields.push((name.name.clone(), *ty, value.clone()));
+        }
+        if self.errors.len() > errors {
+            return None;
+        }
+
+        let settings = self.settings_of(&decl.name);
+        fn keys(e: &Expr) -> Option<Vec<&str>> {
+            match &e.kind {
+            ExprKind::Object {
+                spread: None,
+                fields,
+                ..
+            } => Some(fields.iter().map(|f| f.key.as_str()).collect()),
+            _ => None,
+            }
+        }
+        let checked = adapter.check(
+            &protocol::CheckRequest {
+                constants: constants
+                    .iter()
+                    .map(|(n, t, _)| (n.as_str(), t.as_str()))
+                    .collect(),
+                fields: r
+                    .with
+                    .iter()
+                    .map(|(n, v)| (n.name.as_str(), keys(v)))
+                    .collect(),
+            },
+            &settings,
+        );
+        for problem in &checked.problems {
+            let span = match &problem.place {
+                Place::Constant { slot, at } => constants
+                    .iter()
+                    .find(|(n, _, _)| n == slot)
+                    .map(|(_, _, e)| constant_span(e, at.clone())),
+                Place::Field { name, key } => r.with.iter().find(|(n, _)| n.name == *name).map(
+                    |(n, v)| match (&v.kind, key) {
+                        (ExprKind::Object { fields, .. }, Some(key)) => fields
+                            .iter()
+                            .find(|f| f.key == *key)
+                            .map_or(v.span.clone(), |f| f.key_span.clone()),
+                        _ => n.span.start..v.span.end,
+                    },
+                ),
+                Place::Setting(s) => self
+                    .setting_spans
+                    .get(&(decl.name.clone(), s.clone()))
+                    .cloned(),
+                Place::Request => None,
+            }
+            .unwrap_or(r.protocol.span.start..r.port.span.end);
+            self.error(span, problem.message.clone());
+        }
+        if !checked.problems.is_empty() {
+            return None;
+        }
+        Some((
+            RequestDef {
+                protocol: decl.name.clone(),
+                head,
+                fields,
+                json,
+                port: r.port.name.clone(),
+            },
+            checked.shapes,
+        ))
+    }
+
+    /// Checks a value sent in a request, of a field or a slot of type `ty`.
+    fn typed(&mut self, e: &Expr, ty: FieldType, scope: &Scope, action: &str, field: &str) {
+        match ty {
+            FieldType::Body if is_json(e) => self.json(e, scope, None),
+            FieldType::Body => {
+                let t = self.infer(e, scope);
+                self.body_types
+                    .push((action.to_string(), field.to_string(), t.clone()));
+                self.wire(t, e);
+            }
+            FieldType::Json => {
+                if is_json(e) {
+                    self.json(e, scope, None);
+                } else {
+                    let t = self.infer(e, scope);
+                    self.wire(t, e);
+                }
+            }
+            FieldType::Headers => {
+                let ExprKind::Object {
+                    spread: None,
+                    fields,
+                    rest: false,
+                } = &e.kind
+                else {
+                    self.infer(e, scope);
+                    self.error(
+                        e.span.clone(),
+                        "headers are written out as an object of names and text, such as {\"Authorization\": \"Bearer {token}\"}",
+                    );
+                    return;
+                };
+                for f in fields {
+                    let t = self.infer(&f.value, scope);
+                    if !self.unify(&t, &Ty::Text) {
+                        let found = self.describe(&t);
+                        self.error(
+                            f.value.span.clone(),
+                            format!("a header's value is text, but this is {found}"),
+                        );
+                    }
+                }
+            }
+            FieldType::Integer | FieldType::Text | FieldType::Path => {
+                let want = if ty == FieldType::Integer {
+                    Ty::Num
+                } else {
+                    Ty::Text
+                };
+                let t = self.infer(e, scope);
+                if !self.unify(&t, &want) {
+                    let (want, found) = (self.describe(&want), self.describe(&t));
+                    self.error(
+                        e.span.clone(),
+                        format!("`{field}` is {want}, but this is {found}"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Checks a response field's pattern against the shape its request gives it (ADR 0032): fields the
+    /// selection has, `null` only where it may be, lists where there are lists.
+    fn shape(&mut self, e: &Expr, shape: &Shape, path: &str) {
+        let (nullable, kind) = match shape {
+            Shape::Leaf { nullable } => (*nullable, "a value without fields"),
+            Shape::Object { nullable, .. } => (*nullable, "an object"),
+            Shape::List { nullable, .. } => (*nullable, "a list"),
+        };
+        match (&e.kind, shape) {
+            (ExprKind::Null, _) if !nullable => self.error(
+                e.span.clone(),
+                format!("`{path}` is never `null`: the schema makes it non-null"),
+            ),
+            (
+                ExprKind::Object {
+                    spread,
+                    fields,
+                    rest,
+                },
+                Shape::Object {
+                    fields: selected,
+                    exact,
+                    ..
+                },
+            ) => {
+                for f in fields {
+                    match selected.iter().find(|(k, _)| *k == f.key) {
+                        Some((_, inner)) => self.shape(&f.value, inner, &format!("{path}.{}", f.key)),
+                        None => self.error(
+                            f.key_span.clone(),
+                            format!(
+                                "the document selects no \"{}\" in `{path}`; it selects {}",
+                                f.key,
+                                protocol::names(selected.iter().map(|(k, _)| format!("\"{k}\"")))
+                            ),
+                        ),
+                    }
+                }
+                let missing: Vec<&str> = selected
+                    .iter()
+                    .filter(|(k, _)| !fields.iter().any(|f| f.key == *k))
+                    .map(|(k, _)| k.as_str())
+                    .collect();
+                if *exact && !rest && spread.is_none() && !missing.is_empty() {
+                    self.error(
+                        e.span.clone(),
+                        format!(
+                            "the document also selects {} in `{path}`, so this object never matches; add {}, or end it with `...`",
+                            protocol::names(missing.iter().map(|k| format!("\"{k}\""))),
+                            if missing.len() == 1 { "it" } else { "them" }
+                        ),
+                    );
+                }
+            }
+            (ExprKind::List { items, .. }, Shape::List { element, .. }) => {
+                for (i, item) in items.iter().enumerate() {
+                    self.shape(item, element, &format!("{path}[{i}]"));
+                }
+            }
+            (ExprKind::Object { .. }, _) | (ExprKind::List { .. }, _) => {
+                let written = if matches!(e.kind, ExprKind::List { .. }) {
+                    "a list"
+                } else {
+                    "an object"
+                };
+                self.error(
+                    e.span.clone(),
+                    format!("`{path}` is {kind} in the document's selection, but this is {written}"),
+                );
+            }
+            _ => {}
+        }
     }
 
     fn expect(
         &mut self,
-        protocol: &str,
+        decl: &Declaration,
         expect: &Expect,
         scope: &Scope,
         params: &BTreeMap<String, Ty>,
         bound: &mut Vec<(String, Ty, Span)>,
     ) -> Vec<(String, Expr)> {
-        let fields = protocol::fields(protocol);
         let mut out: Vec<(String, Expr)> = Vec::new();
         for (field, value) in &expect.fields {
             if out.iter().any(|(f, _)| *f == field.name) {
@@ -2355,24 +2858,20 @@ impl Checker {
                 );
                 continue;
             }
-            let Some((_, field_ty)) = fields.iter().find(|(f, _)| *f == field.name) else {
+            let Some(field_ty) = decl.response_field(&field.name).map(|f| f.ty) else {
                 self.infer(value, scope);
-                let msg = if protocol::unsupported_fields(protocol).contains(&field.name.as_str()) {
-                    format!("`{}` cannot be checked yet", field.name)
-                } else {
-                    let names = fields
-                        .iter()
-                        .map(|(f, _)| format!("`{f}`"))
-                        .collect::<Vec<_>>()
-                        .join(" and ");
+                self.error(
+                    field.span.clone(),
                     format!(
-                        "`{}` is not a field of an {protocol} response; its fields are {names}",
-                        field.name
-                    )
-                };
-                self.error(field.span.clone(), msg);
+                        "`{}` is not a field of the `{}` response; its fields are {}",
+                        field.name,
+                        decl.name,
+                        decl.response_names()
+                    ),
+                );
                 continue;
             };
+            out.push((field.name.clone(), value.clone()));
             // `any <name>` as a field's whole value binds it, with the field's type (ADR 0028).
             if let ExprKind::Any(id) = &value.kind {
                 if bound.iter().any(|(n, _, _)| *n == id.name) {
@@ -2383,60 +2882,102 @@ impl Checker {
                 } else {
                     let ty = match field_ty {
                         FieldType::Integer => Ty::Num,
-                        FieldType::Body => Ty::Text,
+                        FieldType::Json => self.fresh(),
+                        FieldType::Headers => {
+                            self.error(
+                                id.span.clone(),
+                                "`headers` is matched by the headers it lists, such as headers {\"Content-Type\": any type}",
+                            );
+                            continue;
+                        }
+                        _ => Ty::Text,
                     };
                     bound.push((id.name.clone(), ty, id.span.clone()));
                     self.no_shadowing(&bound[bound.len() - 1..], params);
                 }
-                out.push((field.name.clone(), value.clone()));
                 continue;
             }
-            if *field_ty == FieldType::Body && is_json(value) {
-                let before = bound.len();
-                self.json(value, scope, Some(bound));
-                for (n, _, span) in &bound[before..] {
-                    if params.contains_key(n)
-                        || self.states.contains_key(n)
-                        || self.randoms.contains_key(n)
-                    {
-                        self.errors.push(Diagnostic::new(
-                            span.clone(),
-                            format!("`{n}` is already defined; choose another name for this value"),
-                        ));
+            match field_ty {
+                FieldType::Body | FieldType::Json if is_json(value) => {
+                    let before = bound.len();
+                    self.json(value, scope, Some(bound));
+                    self.no_shadowing(&bound[before..], params);
+                }
+                FieldType::Body | FieldType::Text if binds_in_text(value) => {
+                    let before = bound.len();
+                    self.text_pattern(value, scope, bound);
+                    self.no_shadowing(&bound[before..], params);
+                }
+                FieldType::Body => {
+                    // Text, or an object or a list compared as JSON (ADR 0028); decided once types are known.
+                    let ty = self.infer(value, scope);
+                    self.deferred.push(Deferred::Body {
+                        ty,
+                        span: value.span.clone(),
+                    });
+                }
+                FieldType::Json => {
+                    let ty = self.infer(value, scope);
+                    self.wire(ty, value);
+                }
+                FieldType::Headers => {
+                    let before = bound.len();
+                    self.headers_pattern(value, scope, bound);
+                    self.no_shadowing(&bound[before..], params);
+                }
+                FieldType::Integer | FieldType::Text | FieldType::Path => {
+                    let want = if field_ty == FieldType::Integer {
+                        Ty::Num
+                    } else {
+                        Ty::Text
+                    };
+                    let ty = self.infer(value, scope);
+                    if !self.unify(&ty, &want) {
+                        let (want, found) = (self.describe(&want), self.describe(&ty));
+                        self.error(
+                            value.span.clone(),
+                            format!("`{}` is {want}, but this is {found}", field.name),
+                        );
+                        out.pop();
                     }
                 }
-                out.push((field.name.clone(), value.clone()));
-                continue;
             }
-            if *field_ty == FieldType::Body && binds_in_text(value) {
-                let before = bound.len();
-                self.text_pattern(value, scope, bound);
-                self.no_shadowing(&bound[before..], params);
-                out.push((field.name.clone(), value.clone()));
-                continue;
-            }
-            let ty = self.infer(value, scope);
-            if *field_ty == FieldType::Body {
-                // Text, or an object or a list compared as JSON (ADR 0028); decided once types are known.
-                self.deferred.push(Deferred::Body {
-                    ty,
-                    span: value.span.clone(),
-                });
-                out.push((field.name.clone(), value.clone()));
-                continue;
-            }
-            let want = Ty::Num;
-            if !self.unify(&ty, &want) {
-                let (want, found) = (self.describe(&want), self.describe(&ty));
-                self.error(
-                    value.span.clone(),
-                    format!("`{}` is {want}, but this is {found}", field.name),
-                );
-                continue;
-            }
-            out.push((field.name.clone(), value.clone()));
         }
         out
+    }
+
+    /// Checks a `headers` pattern: an object of header names, each text, possibly with `{any name}`, or
+    /// `any name`. Headers not listed are allowed.
+    fn headers_pattern(&mut self, e: &Expr, scope: &Scope, bound: &mut Vec<(String, Ty, Span)>) {
+        let ExprKind::Object {
+            spread: None,
+            fields,
+            ..
+        } = &e.kind
+        else {
+            self.infer(e, scope);
+            self.error(
+                e.span.clone(),
+                "`headers` is an object of the headers that must be present, such as {\"Content-Type\": \"application/json\"}",
+            );
+            return;
+        };
+        for f in fields {
+            match &f.value.kind {
+                ExprKind::Any(id) => self.bind_text(id, bound),
+                _ if binds_in_text(&f.value) => self.text_pattern(&f.value, scope, bound),
+                _ => {
+                    let t = self.infer(&f.value, scope);
+                    if !self.unify(&t, &Ty::Text) {
+                        let found = self.describe(&t);
+                        self.error(
+                            f.value.span.clone(),
+                            format!("a header's value is text, but this is {found}"),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Checks an effect line (ADR 0021), collecting the names its patterns bind in `bound`. Its `where` is
@@ -2693,7 +3234,13 @@ impl Checker {
                     self.json(&f.value, scope, bound.as_deref_mut());
                 }
             }
-            ExprKind::List(items) => {
+            ExprKind::List { items, rest } => {
+                if *rest && bound.is_none() {
+                    self.error(
+                        e.span.clone(),
+                        "`...` in a list is for patterns; a value sent has all its elements written out",
+                    );
+                }
                 for item in items {
                     self.json(item, scope, bound.as_deref_mut());
                 }
@@ -2862,7 +3409,14 @@ impl Checker {
         match &e.kind {
             ExprKind::Num(_) => Ty::Num,
             ExprKind::Bool(_) => Ty::Bool,
-            ExprKind::List(items) => {
+            ExprKind::Raw { .. } => Ty::Text,
+            ExprKind::List { items, rest } => {
+                if *rest {
+                    self.error(
+                        e.span.clone(),
+                        "`...` in a list is for patterns, such as a response's `errors [{\"path\": [\"a\"], ...}, ...]`",
+                    );
+                }
                 let elem = self.fresh();
                 for item in items {
                     let ty = self.infer(item, scope);

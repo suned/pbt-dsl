@@ -83,11 +83,20 @@ shape of an existing line wherever the new thing is the same kind of thing.
 4. **What the dependency does on its own.**
    - (a) **Changes to its own state**: an action with no request and no `expect`, as an action that
      moves `now` changes the environment (ADR 0020). In a dependency's specification it may change any
-     state. The provider emits events this way. Their arguments are drawn, and a condition on them is
-     written **`where` after the argument list**, as `where` states a condition on bound values
-     elsewhere; the action is chosen only with arguments that meet it, so an event's id is drawn
-     unused. An imitation draws these actions between the service's actions, and shrinking removes them as
-     it removes any.
+     state. The provider emits events this way. An imitation draws these actions between the service's
+     actions, and shrinking removes them as it removes any.
+     - **Values it picks** are written `any <name>` on an `afterwards` line, with `where`, as a response
+       binds a value the service picks: `afterwards events[any e] becomes {…} where e in event_ids and e
+       not in events`. An imitation draws a value that meets the `where`, so an event's id is unused and
+       in no order. Against a real dependency, the `where` is a guarantee the dependency must meet, not a
+       filter on what is drawn.
+     - **Conditions on the arguments** (`action processing(…) where …`, chosen only with arguments that
+       meet it) were considered and are rejected. On an action with a request, such a precondition would
+       let a specification leave out what the service does with a request a client may well send (an
+       overdraft, an unknown id), and the framework would never send it; the language instead makes the
+       rules state a response for every input. A dependency's own actions need none: which intents can be
+       reported is a state the model keeps (`unreported`, as `unsettled`), and an unused id is a value the
+       dependency picks.
    - (b) **Requests it sends**: an action with no request whose line is ADR 0021's
      `expect http <METHOD> "<path>" on client …`, the line that already states a request a service sends.
      The provider delivers events this way. Against a real provider, it is what the provider must do;
@@ -168,12 +177,13 @@ service provider {
 }
 
 // Every intent created, as it was answered; the answer to each idempotency key applied; every event
-// emitted, as it is sent; and the intents that have not yet succeeded or failed.
+// emitted, as it is sent; the intents not yet reported processing; and those that have not yet
+// succeeded or failed.
 state intents = empty map
 state replies = empty map
 state declined = empty set
 state events = empty map
-state reported = empty set
+state unreported = empty set
 state unsettled = empty set
 
 random keys = text matching /[ -~]{1,255}/
@@ -213,6 +223,7 @@ action create_intent(key from keys, amount from amounts, deposit from deposits) 
       "metadata": {"deposit": deposit},
     }
     afterwards replies[key] becomes id
+    afterwards id in unreported
     afterwards id in unsettled
   } or {
     expect status 402, body {"error": {"type": "card_error", "code": "card_declined"}}
@@ -220,28 +231,31 @@ action create_intent(key from keys, amount from amounts, deposit from deposits) 
   }
 }
 
-// Each intent is reported processing once, and later succeeds or fails, once. Event ids are drawn unused,
-// in no order.
-action processing(i from one of intents, e from event_ids) where i not in reported and e not in events {
-  afterwards events[e] becomes {"id": e, "type": "payment_intent.processing", "data": {"object": intents[i]}}
-  afterwards i in reported
+// Each intent is reported processing once, and later succeeds or fails, once. The provider picks each
+// event's id, unused and in no order.
+action processing(i from one of unreported) {
+  afterwards events[any e] becomes {"id": e, "type": "payment_intent.processing", "data": {"object": intents[i]}}
+    where e in event_ids and e not in events
+  afterwards i not in unreported
 }
 
-action succeed(i from one of unsettled, e from event_ids) where e not in events {
-  afterwards events[e] becomes {
+action succeed(i from one of unsettled) {
+  afterwards events[any e] becomes {
     "id": e,
     "type": "payment_intent.succeeded",
     "data": {"object": {...intents[i], "status": "succeeded"}},
   }
+    where e in event_ids and e not in events
   afterwards i not in unsettled
 }
 
-action fail(i from one of unsettled, e from event_ids) where e not in events {
-  afterwards events[e] becomes {
+action fail(i from one of unsettled) {
+  afterwards events[any e] becomes {
     "id": e,
     "type": "payment_intent.payment_failed",
     "data": {"object": {...intents[i], "status": "requires_payment_method"}},
   }
+    where e in event_ids and e not in events
   afterwards i not in unsettled
 }
 
@@ -392,7 +406,8 @@ How each bug is found:
   user gives. `client` is a built-in setting: the port of the user's service that the dependency sends to.
 - **`<dependency>.<name>`** names a dependency's state, `random` or action in the user's specification.
 - **`-> { … } or { … }`**: alternative outcomes of a rule.
-- **`where` after an action's arguments**: a condition the arguments are drawn to meet.
+- **`any <name>` on an `afterwards` line, with `where`**, in a dependency's own actions: a value the
+  dependency picks.
 - **An action with no request and only an `expect http … on client` line**: a request the dependency
   sends on its own. **An action with neither**, in a dependency's specification: a change to its state.
 - **`request <dependency>.<action>(<args>)`**: an action whose request is one the dependency sends.
@@ -415,8 +430,8 @@ How each bug is found:
 
 - The provider's specification is written once and is reviewable on its own; every service that uses the
   provider shares it, and states only what it sends and what it does with the answers and deliveries.
-- The specification of `deposits` grows four constructs that are useful without dependencies: alternative
-  outcomes, conditions on arguments, headers, and the two functions. Alternative outcomes are also
+- The specification of `deposits` grows three constructs that are useful without dependencies: alternative
+  outcomes, headers, and the two functions. Alternative outcomes are also
   ADR 0027's first step.
 - Without a way to name a value (an open question), the deposit's id inside an event is written out in
   full five times in `event`. This is the strongest case for naming values so far.
@@ -425,8 +440,8 @@ How each bug is found:
 - The dependency's own actions (`processing`, `succeed`, `fail`) are steps of the test case. A minimal
   case in the corpus lists only the service's steps, so the acceptance tests count the service's steps.
 - The checker gains checks: a dependency's sending action that no action uses, a setting without a
-  value, an action whose `where` can never hold, and, for each action of a dependency's specification,
-  that its request can be read back into its arguments (ADR 0017).
+  value, `any` on an `afterwards` line outside a dependency's own actions, and, for each action of a
+  dependency's specification, that its request can be read back into its arguments (ADR 0017).
 - The secret is written twice, in `command` and in the `dependency` block, until values can be named.
 - If accepted, the open questions on answers to the service's requests and on functions for providers'
   protocols are settled for HTTP, the part of the open question on allowances that concerns requests is

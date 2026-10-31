@@ -11,12 +11,12 @@ use pbt_runtime::{Choices, Kind, Violation};
 use serde_json::Value as Json;
 
 use crate::check::{
-    self, ActionDef, Destination, EffectDef, EffectDefKind, InvariantDef, PathPattern, Program,
-    RandomDef, Scalar, ServiceConfig, Update,
+    self, ActionDef, Destination, EffectDef, EffectDefKind, HeadValue, InvariantDef, PathPattern,
+    Program, RandomDef, RequestDef, Scalar, ServiceConfig, Update,
 };
 use crate::diag::{self, Diagnostic};
 use crate::parser;
-use crate::protocol::http;
+use crate::protocol::{self, Adapter, Arg, Encoded, FieldType, http};
 use crate::random;
 use crate::syntax::{BinOp, Binder, Expr, ExprKind, Form, NOW, StrPart};
 use crate::value::{self, Value};
@@ -79,7 +79,7 @@ pub struct Ports {
 /// memory (ADR 0030).
 #[derive(Debug, Clone)]
 pub struct Response {
-    pub fields: Result<Vec<(&'static str, Value)>, NoResponse>,
+    pub fields: Result<Vec<(String, Value)>, NoResponse>,
     /// From the first byte of the request sent to the last byte of the response read.
     pub elapsed: Duration,
     pub effects: Option<Result<Vec<Effect>, String>>,
@@ -112,10 +112,16 @@ impl Response {
 }
 
 impl Spec {
-    /// Parses and checks a specification. Errors come back rendered, ready to print.
+    /// Parses and checks a specification. Errors come back rendered, ready to print. Files that settings
+    /// name are read relative to the current directory.
     pub fn parse(name: &str, src: &str) -> Result<Spec, String> {
+        Spec::parse_in(name, src, Path::new("."))
+    }
+
+    /// Parses and checks a specification whose settings name files relative to `base` (ADR 0032).
+    pub fn parse_in(name: &str, src: &str, base: &Path) -> Result<Spec, String> {
         let file = parser::parse(src).map_err(|d| diag::render(name, src, &[d]))?;
-        let program = check::check(&file).map_err(|ds| diag::render(name, src, &ds))?;
+        let program = check::check(&file, base).map_err(|ds| diag::render(name, src, &ds))?;
         let spec = Spec { program };
         spec.initial_invariants()
             .map_err(|d| diag::render(name, src, &[d]))?;
@@ -165,7 +171,8 @@ impl Spec {
 
     pub fn load(path: &Path) -> Result<Spec, String> {
         let src = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Spec::parse(&path.display().to_string(), &src)
+        let base = path.parent().unwrap_or(Path::new("."));
+        Spec::parse_in(&path.display().to_string(), &src, base)
     }
 
     /// Whether the specification uses `now`, and so needs the service's clock (ADR 0020).
@@ -300,7 +307,8 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
         ExprKind::Bool(b) => Value::Bool(*b),
         ExprKind::Any(_) => unreachable!("checked: `any` appears only in patterns"),
         ExprKind::Null => Value::Null,
-        ExprKind::List(items) => Value::List(
+        ExprKind::Raw { text, .. } => Value::Text(text.clone()),
+        ExprKind::List { items, .. } => Value::List(
             items
                 .iter()
                 .map(|i| eval(i, env))
@@ -505,7 +513,7 @@ fn read(e: &Expr, state: &BTreeMap<String, Value>) -> String {
                 sub(&b.collection);
                 sub(&b.body);
             }
-            ExprKind::List(items) => items.iter().for_each(sub),
+            ExprKind::List { items, .. } => items.iter().for_each(sub),
             ExprKind::Object { spread, fields, .. } => {
                 spread.iter().for_each(|x| sub(x));
                 fields.iter().for_each(|f| sub(&f.value));
@@ -554,7 +562,7 @@ fn interpolate(
 
 /// Whether an expression is a JSON object or array.
 fn is_json(e: &Expr) -> bool {
-    matches!(e.kind, ExprKind::Object { .. } | ExprKind::List(_))
+    matches!(e.kind, ExprKind::Object { .. } | ExprKind::List { .. })
 }
 
 /// The JSON value a request body describes.
@@ -570,7 +578,7 @@ fn json_value(e: &Expr, env: &Env) -> Result<Json, EvalError> {
                 .map(|f| Ok((f.key.clone(), json_value(&f.value, env)?)))
                 .collect::<Result<_, EvalError>>()?,
         ),
-        ExprKind::List(items) => Json::Array(
+        ExprKind::List { items, .. } => Json::Array(
             items
                 .iter()
                 .map(|i| json_value(i, env))
@@ -604,11 +612,14 @@ fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
             }
             format!("{{{}}}", parts.join(", "))
         }
-        ExprKind::List(items) => {
-            let parts = items
+        ExprKind::List { items, rest } => {
+            let mut parts = items
                 .iter()
                 .map(|i| show_pattern(i, env))
                 .collect::<Result<Vec<_>, _>>()?;
+            if *rest {
+                parts.push("...".into());
+            }
             format!("[{}]", parts.join(", "))
         }
         ExprKind::Any(_) => "any".into(),
@@ -671,11 +682,12 @@ fn matches(
             }
             true
         }
-        ExprKind::List(items) => {
+        ExprKind::List { items, rest } => {
             let Json::Array(array) = actual else {
                 return Ok(false);
             };
-            if array.len() != items.len() {
+            // With `...`, the list starts with these elements (ADR 0033).
+            if array.len() != items.len() && !(*rest && array.len() > items.len()) {
                 return Ok(false);
             }
             for (item, v) in items.iter().zip(array) {
@@ -715,7 +727,7 @@ fn matches(
 fn show_fields(fields: &[(String, Expr)], env: &Env) -> Result<String, EvalError> {
     let mut expected = Vec::new();
     for (f, e) in fields {
-        let shown = if is_json(e) || matches!(e.kind, ExprKind::Any(_)) {
+        let shown = if is_json(e) || matches!(e.kind, ExprKind::Any(_) | ExprKind::Null) {
             show_pattern(e, env)?
         } else {
             eval(e, env)?.to_string()
@@ -731,9 +743,13 @@ fn show_fields(fields: &[(String, Expr)], env: &Env) -> Result<String, EvalError
 fn match_fields(
     expected: &[(String, Expr)],
     kinds: &[(String, Scalar)],
-    fields: &[(&'static str, Value)],
+    fields: &[(String, Value)],
+    protocol: &str,
     env: &Env,
 ) -> Result<(bool, String, Vec<(String, Value)>), EvalError> {
+    let decl = protocol::adapter(protocol)
+        .expect("a known protocol")
+        .declaration();
     let mut observed = Vec::new();
     let mut bound = Vec::new();
     let mut agrees = true;
@@ -743,6 +759,22 @@ fn match_fields(
             .find(|(n, _)| n == f)
             .map(|(_, v)| v)
             .expect("the protocol returns every field it defines");
+        let ty = decl.response_field(f).map(|d| d.ty);
+        if ty == Some(FieldType::Json) {
+            // A JSON field is matched as a pattern, whatever it is written as (ADR 0033).
+            let Value::Text(text) = actual else {
+                unreachable!("a JSON field is read as its text")
+            };
+            let json: Json = serde_json::from_str(text).unwrap_or(Json::Null);
+            agrees &= matches(e, &json, env, kinds, &mut bound)?;
+            observed.push(format!("{f} {json}"));
+            continue;
+        }
+        if ty == Some(FieldType::Headers) {
+            agrees &= match_headers(e, actual, env, &mut bound)?;
+            observed.push(format!("{f} {actual}"));
+            continue;
+        }
         if let ExprKind::Any(id) = &e.kind {
             bound.push((id.name.clone(), actual.clone()));
             observed.push(format!("{f} {actual}"));
@@ -800,6 +832,39 @@ fn match_fields(
         }
     }
     Ok((agrees, observed.join(", "), bound))
+}
+
+/// Whether the headers `actual` (an object of lowercase names) have every header the pattern lists, with
+/// matching values, collecting what it binds.
+fn match_headers(
+    e: &Expr,
+    actual: &Value,
+    env: &Env,
+    bound: &mut Vec<(String, Value)>,
+) -> Result<bool, EvalError> {
+    let (ExprKind::Object { fields, .. }, Value::Object(headers)) = (&e.kind, actual) else {
+        unreachable!("checked: a headers pattern is an object")
+    };
+    for f in fields {
+        let Some(Value::Text(value)) = headers.get(&f.key.to_ascii_lowercase()) else {
+            return Ok(false);
+        };
+        match &f.value.kind {
+            ExprKind::Any(id) => bound.push((id.name.clone(), Value::Text(value.clone()))),
+            ExprKind::Str(parts) if check::binds_in_text(&f.value) => {
+                match match_text(parts, value, env, &|s| s.to_string(), false, false)? {
+                    Some(b) => bound.extend(b),
+                    None => return Ok(false),
+                }
+            }
+            _ => {
+                if eval(&f.value, env)?.to_text() != *value {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// A string pattern's parts as text to match: literal text, and the names `{any …}` binds.
@@ -1324,20 +1389,7 @@ impl StateMachine for Spec {
             defs: &self.program.randoms,
             members: None,
         };
-        let ExprKind::Str(parts) = &req.path.kind else {
-            unreachable!("checked: the path is a string")
-        };
-        let path = interpolate(parts, &env, http::encode_path_segment)
-            .unwrap_or_else(|e| spec_error(&action.name, e));
-        let body = req.body.as_ref().map(|b| {
-            if req.json {
-                let json = json_value(b, &env).unwrap_or_else(|e| spec_error(&action.name, e));
-                (json.to_string(), Some("application/json"))
-            } else {
-                let text = eval(b, &env).unwrap_or_else(|e| spec_error(&action.name, e));
-                (text.to_text(), None)
-            }
-        });
+        let args = request_args(req, &env).unwrap_or_else(|e| spec_error(&action.name, e));
 
         // The rule that applies is known before the request is sent, and so is its bound, unless the bound
         // reads the response. The framework waits that long and no longer (ADR 0030). A mistake in the
@@ -1366,12 +1418,11 @@ impl StateMachine for Spec {
                 Err(e) => Err(NoResponse::Failed(e.to_string())),
                 Ok(mut stream) => {
                     start = Instant::now();
-                    http::perform(
+                    exchange(
                         &mut *stream,
-                        &req.method,
-                        &path,
-                        body.as_ref().map(|(b, _)| b.as_str()),
-                        body.as_ref().and_then(|(_, t)| *t),
+                        &req.protocol,
+                        &args,
+                        &self.program.settings,
                         start + limit,
                     )
                     .map_err(|e| {
@@ -1398,7 +1449,7 @@ impl StateMachine for Spec {
                 _ => return sut.effects(),
             };
             // A wrong response is reported before any effect, so there is nothing to wait for.
-            let bound = match match_fields(&rule.fields, &rule.bindings, response, &env) {
+            let bound = match match_fields(&rule.fields, &rule.bindings, response, &req.protocol, &env) {
                 Ok((true, _, bound)) => bound,
                 _ => return sut.effects(),
             };
@@ -1535,10 +1586,15 @@ impl StateMachine for Spec {
                 ));
             }
         };
+        let protocol = action
+            .request
+            .as_ref()
+            .map_or("http", |r| r.protocol.as_str());
         // The `expect` lines outside the actions come first (ADR 0028).
         for global in &self.program.expects {
             let (agrees, observed, bound) =
-                match_fields(&global.fields, &global.bindings, fields, &env).map_err(mistake)?;
+                match_fields(&global.fields, &global.bindings, fields, protocol, &env)
+                    .map_err(mistake)?;
             let holds = agrees
                 && match &global.where_ {
                     None => true,
@@ -1554,7 +1610,7 @@ impl StateMachine for Spec {
         }
         let expected = show_fields(&rule.fields, &env).map_err(mistake)?;
         let (agrees, observed, mut bound) =
-            match_fields(&rule.fields, &rule.bindings, fields, &env).map_err(mistake)?;
+            match_fields(&rule.fields, &rule.bindings, fields, protocol, &env).map_err(mistake)?;
         let env = env.with(&bound);
         // The postconditions are evaluated before the response is judged, so that a specification that
         // contradicts itself is reported as such rather than as a violation by the service. A rule's
@@ -1675,6 +1731,136 @@ impl StateMachine for Spec {
             check_invariant(inv, &action.name, model, &self.program.randoms)?;
         }
         Ok(())
+    }
+}
+
+/// A request's values, as its adapter receives them: the head's words and values, then its fields.
+fn request_args(req: &RequestDef, env: &Env) -> Result<Vec<(String, Arg)>, EvalError> {
+    let mut args = Vec::new();
+    for (name, v) in &req.head {
+        let arg = match v {
+            HeadValue::Word(w) => Arg::Word(w.clone()),
+            HeadValue::Value(e, FieldType::Path) => {
+                let ExprKind::Str(parts) = &e.kind else {
+                    unreachable!("checked: a path is a string")
+                };
+                Arg::Text(interpolate(parts, env, http::encode_path_segment)?)
+            }
+            HeadValue::Value(e, _) => Arg::Text(eval(e, env)?.to_text()),
+        };
+        args.push((name.clone(), arg));
+    }
+    for (name, ty, e) in &req.fields {
+        let arg = match ty {
+            FieldType::Headers => {
+                let ExprKind::Object { fields, .. } = &e.kind else {
+                    unreachable!("checked: headers are an object")
+                };
+                Arg::Headers(
+                    fields
+                        .iter()
+                        .map(|f| Ok((f.key.clone(), eval(&f.value, env)?.to_text())))
+                        .collect::<Result<_, EvalError>>()?,
+                )
+            }
+            _ if req.json.contains(name) => Arg::Json(json_value(e, env)?),
+            _ => Arg::Text(eval(e, env)?.to_text()),
+        };
+        args.push((name.clone(), arg));
+    }
+    Ok(args)
+}
+
+/// Sends a request through its protocol's adapters and reads the response (ADR 0026): the framework owns
+/// the stream, and every read and write fails once `deadline` has passed (ADR 0030). A layered adapter's
+/// request is encoded by the adapter beneath it, and the response decoded back up.
+fn exchange(
+    stream: &mut dyn pbt_runner::Stream,
+    protocol: &str,
+    args: &[(String, Arg)],
+    settings: &BTreeMap<String, protocol::Settings>,
+    deadline: Instant,
+) -> Result<Vec<(String, Value)>, String> {
+    use std::io::{Read, Write};
+    let mut chain: Vec<&dyn Adapter> = Vec::new();
+    let mut adapter = protocol::adapter(protocol).expect("a known protocol");
+    let mut args = args.to_vec();
+    let bytes = loop {
+        chain.push(adapter);
+        let name = &adapter.declaration().name;
+        let s = settings.get(name).cloned().unwrap_or_default();
+        match adapter.encode(&args, &s) {
+            Encoded::Bytes(b) => break b,
+            Encoded::Lower(lower) => {
+                let beneath = adapter
+                    .declaration()
+                    .beneath
+                    .as_deref()
+                    .expect("an adapter that encodes to fields has one beneath it");
+                adapter = protocol::adapter(beneath).expect("a known protocol");
+                args = lower;
+            }
+        }
+    };
+    let mut stream = Deadline { stream, deadline };
+    stream.write_all(&bytes).map_err(|e| e.to_string())?;
+    let bottom = *chain.last().expect("one adapter");
+    let mut raw = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        if let Some(end) = bottom.complete(&raw)
+            && raw.len() >= end
+        {
+            raw.truncate(end);
+            break;
+        }
+        match stream.read(&mut buf).map_err(|e| e.to_string())? {
+            0 => break,
+            n => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+    let mut fields = bottom.decode(protocol::Received::Bytes(&raw))?;
+    for upper in chain.iter().rev().skip(1) {
+        fields = upper.decode(protocol::Received::Lower(fields))?;
+    }
+    Ok(fields)
+}
+
+/// A stream whose reads and writes wait no later than `deadline`.
+struct Deadline<'a> {
+    stream: &'a mut dyn pbt_runner::Stream,
+    deadline: Instant,
+}
+
+impl Deadline<'_> {
+    /// Limits the next read or write to the time left.
+    fn limit(&mut self) -> std::io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the time for the response has passed",
+            ));
+        }
+        self.stream.set_timeout(Some(left))
+    }
+}
+
+impl std::io::Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.limit()?;
+        self.stream.read(buf)
+    }
+}
+
+impl std::io::Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.limit()?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
     }
 }
 

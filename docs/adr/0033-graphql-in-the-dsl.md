@@ -1,6 +1,6 @@
 # 0033. GraphQL in the DSL
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-10-31
 - **Deciders:** project owner
 - **Related:** [0003](0003-black-box-testing-over-network-protocols.md), [0012](0012-syntax-of-the-dsl-version-1.md),
@@ -77,7 +77,7 @@ response whose shape follows from the document. [ADR 0032](0032-declare-a-protoc
 
 ## Decision
 
-1a, 2b, 3b, 4b with the list pattern, 5b and 6a, if accepted with ADR 0032.
+1a, 2b, 3b, 4b with the list pattern, 5b and 6a.
 
 ### The protocol
 

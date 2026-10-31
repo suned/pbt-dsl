@@ -13,6 +13,9 @@ pub enum Tok {
     /// A number with a unit of memory, such as `40MiB` (ADR 0030).
     Size(u64, SizeUnit),
     Str(Vec<StrTok>),
+    /// `"""…"""`, its text with the common indentation removed, and where each of its lines starts in the
+    /// source (ADR 0033).
+    Raw { text: String, lines: Vec<usize> },
     /// A regular expression after `matching`, without its slashes.
     Regex(String),
     /// A `//` comment on a line of its own, with its text after the slashes.
@@ -130,6 +133,7 @@ impl Lexer<'_> {
                     });
                 }
                 '/' if self.after_matching() => self.regex()?,
+                '"' if self.src[self.pos..].starts_with("\"\"\"") => self.raw()?,
                 '"' => self.string()?,
                 c if c.is_ascii_digit() => {
                     while self.peek().is_some_and(|c| c.is_ascii_digit()) {
@@ -275,6 +279,26 @@ impl Lexer<'_> {
         ))
     }
 
+    /// `"""…"""`: no escapes, no interpolation, any number of lines. A first and a last line that are
+    /// blank are dropped, and so is the indentation the other lines have in common.
+    fn raw(&mut self) -> Result<(), Diagnostic> {
+        let start = self.pos;
+        let inner = start + 3;
+        let Some(len) = self.src[inner..].find("\"\"\"") else {
+            let end = self.src[start..]
+                .find('\n')
+                .map_or(self.src.len(), |i| start + i);
+            return Err(Diagnostic::new(
+                start..end,
+                "this text has no closing `\"\"\"`",
+            ));
+        };
+        self.pos = inner + len + 3;
+        let (text, lines) = dedent(&self.src[inner..inner + len], inner);
+        self.push(Tok::Raw { text, lines }, start);
+        Ok(())
+    }
+
     fn string(&mut self) -> Result<(), Diagnostic> {
         let start = self.pos;
         self.bump();
@@ -340,6 +364,44 @@ impl Lexer<'_> {
     }
 }
 
+/// The text of `"""…"""` whose contents start at byte `at` of the source, and where each of its lines
+/// starts there.
+fn dedent(content: &str, at: usize) -> (String, Vec<usize>) {
+    let mut lines: Vec<(usize, &str)> = Vec::new();
+    let mut offset = at;
+    for line in content.split_inclusive('\n') {
+        lines.push((offset, line.strip_suffix('\n').unwrap_or(line)));
+        offset += line.len();
+    }
+    if content.ends_with('\n') {
+        lines.push((offset, ""));
+    }
+    let blank = |l: &str| l.trim().is_empty();
+    if lines.len() > 1 {
+        if lines.first().is_some_and(|(_, l)| blank(l)) {
+            lines.remove(0);
+        }
+        if lines.last().is_some_and(|(_, l)| blank(l)) {
+            lines.pop();
+        }
+    }
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let common = lines
+        .iter()
+        .filter(|(_, l)| !blank(l))
+        .map(|(_, l)| indent(l))
+        .min()
+        .unwrap_or(0);
+    let mut text = Vec::new();
+    let mut starts = Vec::new();
+    for (offset, line) in lines {
+        let cut = common.min(line.len());
+        text.push(&line[cut..]);
+        starts.push(offset + cut);
+    }
+    (text.join("\n"), starts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +421,23 @@ mod tests {
         };
         assert_eq!(&src[span.clone()], "key");
         assert_eq!(parts[2], StrTok::Lit("{".into()));
+    }
+
+    #[test]
+    fn raw_text_loses_its_common_indentation() {
+        let src = "x = \"\"\"\n    query {\n      a\n    }\n  \"\"\" y";
+        let t = lex(src).unwrap();
+        let Tok::Raw { text, lines } = &t[2].tok else {
+            panic!("{t:?}")
+        };
+        assert_eq!(text, "query {\n  a\n}");
+        assert!(src[lines[1]..].starts_with("  a\n"));
+        assert_eq!(t[3].tok, Tok::Ident("y".into()));
+        let Tok::Raw { text, .. } = &toks(r#""""{"a": "b"}""""#)[0] else {
+            panic!()
+        };
+        assert_eq!(text, r#"{"a": "b"}"#);
+        assert!(lex("x = \"\"\"never closed").is_err());
     }
 
     #[test]

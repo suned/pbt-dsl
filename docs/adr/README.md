@@ -69,4 +69,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0030](0030-resources-in-the-dsl.md) | Resources in the DSL | Accepted |
 | [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Proposed |
 | [0032](0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) | Declare a protocol's request form, fields and settings as data | Accepted |
-| [0033](0033-graphql-in-the-dsl.md) | GraphQL in the DSL | Proposed |
+| [0033](0033-graphql-in-the-dsl.md) | GraphQL in the DSL | Accepted |

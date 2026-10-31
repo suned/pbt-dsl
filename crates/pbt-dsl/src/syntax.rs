@@ -33,6 +33,13 @@ pub enum ItemKind {
         /// Comments before the closing brace.
         trailing: Vec<String>,
     },
+    /// `protocol <name> { <setting> = <value> … }`: the settings of a protocol (ADR 0032).
+    Protocol {
+        name: Ident,
+        settings: Vec<SettingLine>,
+        /// Comments before the closing brace.
+        trailing: Vec<String>,
+    },
     State {
         name: Ident,
         init: Expr,
@@ -62,6 +69,14 @@ pub enum ItemKind {
 pub struct Condition {
     pub comments: Vec<String>,
     pub expr: Expr,
+}
+
+/// One line of a `protocol` block: `<setting> = <value>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingLine {
+    pub comments: Vec<String>,
+    pub name: Ident,
+    pub value: Expr,
 }
 
 /// One line of a `service` block: how the service is set up (ADR 0013).
@@ -160,21 +175,21 @@ pub enum Post {
     Fact(Expr),
 }
 
+/// `request <protocol> <head> on <port> [with <field> <value>, …]` (ADR 0032). The head is read from the
+/// protocol's declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub protocol: Ident,
-    pub form: RequestForm,
+    pub head: Vec<HeadArg>,
     pub port: Ident,
+    pub with: Vec<(Ident, Expr)>,
 }
 
-/// The protocol-specific part of a request.
+/// A part of a request's head: a word of a fixed set, or a value.
 #[derive(Debug, Clone, PartialEq)]
-pub enum RequestForm {
-    Http {
-        method: Ident,
-        path: Expr,
-        body: Option<Expr>,
-    },
+pub enum HeadArg {
+    Word(Ident),
+    Expr(Expr),
 }
 
 /// `expect <field> <expr>, …[, within <duration>] [where <condition>]`
@@ -284,6 +299,12 @@ pub struct Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     Str(Vec<StrPart>),
+    /// `"""…"""`: text without escapes or interpolation, which may span lines, with the indentation its
+    /// lines have in common removed (ADR 0033). `lines` holds where each of its lines starts in the source.
+    Raw {
+        text: String,
+        lines: Vec<usize>,
+    },
     Num(i64),
     Bool(bool),
     Null,
@@ -304,7 +325,12 @@ pub enum ExprKind {
     Index(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
-    List(Vec<Expr>),
+    /// A list. With `rest`, written `...` last, a pattern matches a list that starts with these elements
+    /// (ADR 0033).
+    List {
+        items: Vec<Expr>,
+        rest: bool,
+    },
     Duration(u64, DurationUnit),
     /// An amount of memory, such as `40MiB` (ADR 0030).
     Size(u64, SizeUnit),
@@ -477,6 +503,7 @@ impl BinOp {
 /// Words that cannot be used as names.
 pub const KEYWORDS: &[&str] = &[
     "service",
+    "protocol",
     "port",
     "state",
     "random",

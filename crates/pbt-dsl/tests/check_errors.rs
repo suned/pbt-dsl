@@ -136,7 +136,7 @@ fn misspelled_field() {
             "otherwise         -> expect status 404\n}\n\naction delete",
             "otherwise         -> expect stauts 404\n}\n\naction delete"
         ),
-        "kv-store.pbt:26:31: error: `stauts` is not a field of an http response; its fields are `status` and `body`\n   |\n26 |   otherwise         -> expect stauts 404\n   |                               ^^^^^^\n"
+        "kv-store.pbt:26:31: error: `stauts` is not a field of the `http` response; its fields are `status`, `headers` and `body`\n   |\n26 |   otherwise         -> expect stauts 404\n   |                               ^^^^^^\n"
     );
 }
 
