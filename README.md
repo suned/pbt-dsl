@@ -154,7 +154,7 @@ crates/
   pbt-runtime/       generation, stateful action sequences, choice-sequence shrinking (ADR 0008)
   pbt/               the `pbt` command and the library behind `pbt run` (ADR 0014)
   pbt-dsl/           the specification language: parser, checker, interpreter, formatter, protocol adapters
-  pbt-http/          HTTP/1.1 as a codec, used by the `http` protocol adapter
+  pbt-http/          HTTP/1.1 as a codec in both directions, used by the `http` protocol adapter
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)

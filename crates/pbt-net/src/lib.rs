@@ -6,8 +6,9 @@
 //!
 //! - it answers every name the guest looks up (DNS on port 53) with an address of its own, so that
 //!   connections are recorded by the name the guest looked up;
-//! - it accepts connections to the endpoints it is given: for an HTTP endpoint it reads one request and
-//!   answers `204 No Content`, for any other it reads until the guest closes its side;
+//! - it accepts connections to the endpoints it is given: for one with a protocol it reads one request
+//!   and answers it, both through the protocol's adapter (ADR 0026), and for any other it reads until the
+//!   guest closes its side;
 //! - it answers connections to mocks, by address, with a fixed reply (the virtualization tests' mocks).
 //!
 //! Connections anywhere else are refused.
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant as StdInstant};
 
-pub use pbt_runner::Received;
+pub use pbt_runner::{Received, Server};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::{tcp, udp};
@@ -65,12 +66,23 @@ pub struct Mock {
 }
 
 /// A destination whose connections are accepted (ADR 0021): a host name or an IPv4 address, and a port.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Endpoint {
     pub host: String,
     pub port: u16,
-    /// Whether the guest speaks HTTP to it: one request is read and answered `204 No Content`.
-    pub http: bool,
+    /// How the guest's requests to it are read and answered, when it speaks a protocol the framework
+    /// reads: one request, and its answer. Without one, what the guest sends is read until it closes.
+    pub server: Option<Arc<dyn Server>>,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("server", &self.server.is_some())
+            .finish()
+    }
 }
 
 /// One outbound TCP connection, and what was read on it.
@@ -192,8 +204,8 @@ impl phy::TxToken for TxToken<'_> {
 enum Serve {
     /// Read until the guest closes its side, then send the reply and close.
     Mock(Vec<u8>),
-    /// Read one HTTP request, then answer `204 No Content` and close.
-    Http,
+    /// Read one request, then answer it and close, as the server says.
+    Request(Arc<dyn Server>),
     /// Read until the guest closes its side, then close.
     Bytes,
 }
@@ -311,7 +323,10 @@ fn run(
                         endpoints
                             .iter()
                             .find(|e| e.host == host && e.port == dest.port())
-                            .map(|e| if e.http { Serve::Http } else { Serve::Bytes })
+                            .map(|e| match &e.server {
+                                Some(server) => Serve::Request(server.clone()),
+                                None => Serve::Bytes,
+                            })
                     };
                     log.connections.push(Connection {
                         destination: format!("{host}:{}", dest.port()),
@@ -387,12 +402,12 @@ fn run(
                         Some(Received::Bytes(conn.read.clone()))
                     }
                     Serve::Bytes if closed_by_guest => Some(Received::Bytes(conn.read.clone())),
-                    Serve::Http => match http_request(&conn.read, closed_by_guest) {
-                        Some((method, path, body)) => {
-                            let _ = socket.send_slice(
-                                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            );
-                            Some(Received::Http { method, path, body })
+                    Serve::Request(server) => match server.request_end(&conn.read, closed_by_guest)
+                    {
+                        Some(end) => {
+                            let (received, answer) = server.answer(&conn.read[..end]);
+                            let _ = socket.send_slice(&answer);
+                            Some(received)
                         }
                         None => None,
                     },
@@ -416,61 +431,6 @@ fn run(
             sockets.remove(handle);
         }
         iface.poll(now(), &mut device, &mut sockets);
-    }
-}
-
-/// The method, path and body of an HTTP/1.1 request, once all of it has been read: the head, and a body
-/// of `Content-Length` bytes or in chunks. When the guest has closed its side, what was read is all there
-/// is.
-fn http_request(read: &[u8], closed: bool) -> Option<(String, String, Vec<u8>)> {
-    let end = read.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&read[..end]);
-    let mut lines = head.split("\r\n");
-    let mut words = lines.next()?.split(' ');
-    let (method, path) = (words.next()?.to_string(), words.next()?.to_string());
-    let header = |name: &str| {
-        head.split("\r\n").skip(1).find_map(|l| {
-            let (n, v) = l.split_once(':')?;
-            n.trim()
-                .eq_ignore_ascii_case(name)
-                .then(|| v.trim().to_string())
-        })
-    };
-    let rest = &read[end + 4..];
-    let body = if header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-        match dechunk(rest) {
-            Some(body) => body,
-            None if closed => rest.to_vec(),
-            None => return None,
-        }
-    } else {
-        let length = header("content-length")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        if rest.len() < length && !closed {
-            return None;
-        }
-        rest[..length.min(rest.len())].to_vec()
-    };
-    Some((method, path, body))
-}
-
-/// A chunked body, once its last chunk has been read.
-fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut body = Vec::new();
-    loop {
-        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_text = String::from_utf8_lossy(&data[..line_end]);
-        let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
-        data = &data[line_end + 2..];
-        if size == 0 {
-            return Some(body);
-        }
-        if data.len() < size + 2 {
-            return None;
-        }
-        body.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
     }
 }
 
@@ -554,29 +514,6 @@ fn outbound_of(frame: &[u8]) -> Option<(u16, Outbound)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_an_http_request_once_its_body_is_complete() {
-        let head = b"POST /events HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n";
-        let mut read = head.to_vec();
-        read.extend_from_slice(b"ab");
-        assert_eq!(http_request(&read, false), None);
-        read.extend_from_slice(b"cd");
-        assert_eq!(
-            http_request(&read, false),
-            Some(("POST".into(), "/events".into(), b"abcd".to_vec()))
-        );
-        let chunked =
-            b"PUT /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\n";
-        assert_eq!(
-            http_request(chunked, false),
-            Some(("PUT".into(), "/x".into(), b"abc".to_vec()))
-        );
-        assert_eq!(
-            http_request(b"GET / HTTP/1.1\r\n\r\n", false),
-            Some(("GET".into(), "/".into(), Vec::new()))
-        );
-    }
 
     #[test]
     fn answers_a_lookup_with_an_address_per_name() {

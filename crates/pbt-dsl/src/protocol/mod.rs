@@ -134,6 +134,7 @@ pub fn names(items: impl IntoIterator<Item = impl AsRef<str>>) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Arg {
     Word(String),
+    Integer(i64),
     Text(String),
     Json(Json),
     Headers(Vec<(String, String)>),
@@ -242,6 +243,74 @@ pub trait Adapter: Send + Sync {
 
     /// Decodes a response into the declared response fields, or says why it is not one.
     fn decode(&self, received: Received) -> Result<Vec<(String, Value)>, String>;
+
+    /// For the other direction, a request the service sends (ADR 0021, 0026): where it ends in `raw`, once
+    /// all of it has been read. When `closed`, the service has closed its side, so `raw` is all there is.
+    /// `None` from an adapter that does not read requests.
+    fn request_end(&self, raw: &[u8], closed: bool) -> Option<usize> {
+        let _ = (raw, closed);
+        None
+    }
+
+    /// Decodes a request the service sent into the declared request fields, with the head's values first.
+    fn decode_request(&self, raw: &[u8]) -> Result<Vec<(String, Value)>, String> {
+        let _ = raw;
+        Err(format!(
+            "`{}` does not read requests",
+            self.declaration().name
+        ))
+    }
+
+    /// Encodes the answer to a request the service sent, from the response fields given.
+    fn encode_answer(&self, fields: &[(String, Arg)]) -> Vec<u8> {
+        let _ = fields;
+        Vec::new()
+    }
+}
+
+/// The framework's side of a connection the service opens to a destination it expects (ADR 0021): the
+/// network keeps the connection and asks this when the request is complete and what to answer, and the
+/// protocol's adapter reads and writes it (ADR 0026). Every request is answered `204 No Content`.
+struct Answering(&'static dyn Adapter);
+
+impl pbt_runner::Server for Answering {
+    fn request_end(&self, read: &[u8], closed: bool) -> Option<usize> {
+        self.0.request_end(read, closed)
+    }
+
+    fn answer(&self, request: &[u8]) -> (pbt_runner::Received, Vec<u8>) {
+        let received = match self.0.decode_request(request) {
+            Ok(fields) => {
+                let text = |name: &str| match fields.iter().find(|(n, _)| n == name) {
+                    Some((_, Value::Text(t))) => t.clone(),
+                    _ => String::new(),
+                };
+                let headers = match fields.iter().find(|(n, _)| n == "headers") {
+                    Some((_, Value::Object(h))) => {
+                        h.iter().map(|(k, v)| (k.clone(), v.to_text())).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                pbt_runner::Received::Http {
+                    method: text("METHOD"),
+                    path: text("path"),
+                    headers,
+                    body: text("body").into_bytes(),
+                }
+            }
+            Err(_) => pbt_runner::Received::Bytes(request.to_vec()),
+        };
+        let answer = self
+            .0
+            .encode_answer(&[("status".to_string(), Arg::Integer(204))]);
+        (received, answer)
+    }
+}
+
+/// The framework's side of connections to a destination that speaks `protocol`, for the network to use.
+pub fn server(protocol: &str) -> Option<std::sync::Arc<dyn pbt_runner::Server>> {
+    let adapter = adapter(protocol)?;
+    Some(std::sync::Arc::new(Answering(adapter)))
 }
 
 static ADAPTERS: LazyLock<Vec<Box<dyn Adapter>>> = LazyLock::new(|| {

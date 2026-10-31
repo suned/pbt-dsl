@@ -1,6 +1,6 @@
 [package]
 name = "pbt-http"
-description = "HTTP/1.1 as a codec, used by the http protocol adapter (ADR 0026)"
+description = "HTTP/1.1 as a codec in both directions, used by the http protocol adapter (ADR 0026)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

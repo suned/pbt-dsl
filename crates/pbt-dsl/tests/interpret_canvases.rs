@@ -136,6 +136,7 @@ impl Canvases {
                 received: Received::Http {
                     method: "POST".into(),
                     path: "/capture".into(),
+                    headers: Vec::new(),
                     body: json!({"event": "canvas_created", "name": name})
                         .to_string()
                         .into_bytes(),

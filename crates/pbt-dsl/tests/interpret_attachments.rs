@@ -126,6 +126,7 @@ impl Attachments {
             received: Received::Http {
                 method: "POST".into(),
                 path: "/events".into(),
+                headers: Vec::new(),
                 body: body.into_bytes(),
             },
             at: None,

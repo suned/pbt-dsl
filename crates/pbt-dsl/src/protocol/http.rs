@@ -101,6 +101,56 @@ impl Adapter for Http {
             ("body".into(), Value::Text(r.body)),
         ])
     }
+    fn request_end(&self, raw: &[u8], closed: bool) -> Option<usize> {
+        pbt_http::request_end(raw, closed)
+    }
+
+    fn decode_request(&self, raw: &[u8]) -> Result<Vec<(String, Value)>, String> {
+        let r = pbt_http::parse_request(raw).map_err(|e| e.to_string())?;
+        Ok(vec![
+            ("METHOD".into(), Value::Text(r.method)),
+            ("path".into(), Value::Text(r.path)),
+            ("headers".into(), headers(&r.headers)),
+            (
+                "body".into(),
+                Value::Text(String::from_utf8_lossy(&r.body).into_owned()),
+            ),
+        ])
+    }
+
+    fn encode_answer(&self, fields: &[(String, Arg)]) -> Vec<u8> {
+        let mut status = 204;
+        let mut headers = Vec::new();
+        let mut body = Vec::new();
+        for (name, arg) in fields {
+            match (name.as_str(), arg) {
+                ("status", Arg::Integer(n)) => status = u16::try_from(*n).unwrap_or(500),
+                ("headers", Arg::Headers(h)) => headers.extend(h.iter().cloned()),
+                ("body", Arg::Text(t)) => body = t.clone().into_bytes(),
+                ("body", Arg::Json(j)) => {
+                    body = j.to_string().into_bytes();
+                    headers.push(("Content-Type".into(), "application/json".into()));
+                }
+                _ => unreachable!("an http answer's fields"),
+            }
+        }
+        pbt_http::encode_response(status, reason(status), &headers, &body)
+    }
+}
+
+/// The reason phrase of a status, for answers.
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Status",
+    }
 }
 
 /// Headers as the model sees them: an object from each name, in lowercase, to its value. A header sent
@@ -150,6 +200,21 @@ mod tests {
     fn encodes_reserved_and_non_ascii() {
         assert_eq!(encode_path_segment("a-b_c"), "a-b_c");
         assert_eq!(encode_path_segment("a/b é"), "a%2Fb%20%C3%A9");
+    }
+
+    #[test]
+    fn a_request_the_service_sends_is_read_and_answered() {
+        let http = Http::new();
+        let raw = b"POST /events HTTP/1.1\r\nHost: hooks.test\r\nContent-Length: 2\r\n\r\nhi";
+        assert_eq!(http.request_end(&raw[..raw.len() - 1], false), None);
+        assert_eq!(http.request_end(raw, false), Some(raw.len()));
+        let fields = http.decode_request(raw).unwrap();
+        assert_eq!(fields[1], ("path".into(), Value::Text("/events".into())));
+        assert_eq!(fields[3], ("body".into(), Value::Text("hi".into())));
+        assert_eq!(
+            http.encode_answer(&[("status".into(), Arg::Integer(204))]),
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
     }
 
     #[test]

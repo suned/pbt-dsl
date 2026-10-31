@@ -246,7 +246,9 @@ fn vm<'a>(
         .map(|d| pbt_vm::Endpoint {
             host: d.host.clone(),
             port: d.port,
-            http: d.http,
+            server: d
+                .http
+                .then(|| pbt_dsl::server("http").expect("http is built in")),
         })
         .collect();
     let factory = move || {

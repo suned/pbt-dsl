@@ -1016,6 +1016,7 @@ fn effect_matches(
                         method: m,
                         path: p,
                         body: b,
+                        ..
                     },
                 ..
             },
@@ -1288,7 +1289,9 @@ fn show_effect(effect: &Effect) -> String {
             let to = Json::String(destination.clone());
             match received {
                 Received::Refused => format!("connection on {to}, refused"),
-                Received::Http { method, path, body } => {
+                Received::Http {
+                    method, path, body, ..
+                } => {
                     let mut s = format!("http {method} {} on {to}", Json::String(path.clone()));
                     if !body.is_empty() {
                         s.push_str(&format!(" with body {}", bytes(body)));
