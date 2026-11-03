@@ -312,6 +312,50 @@ starting points, not recommendations.
   service's own store can only be filled through its image, a `layer`, or its own requests, which may not
   exist for data it does not own. Undecided: whether a specification states initial records for an
   infrastructure store, and whether they are fixed or drawn.
+- **Rules over the whole run.** Some rules are about the run as a whole, not about one action: a closed
+  subscription hears nothing more; a subscription hears only of its own room; a placement delivered after
+  its order's cancellation changes nothing; every reserved line of an order is shipped, even when the
+  first send failed and the shipment goes out on a redelivery. Today such a rule is spread over several
+  actions and the state they keep, and for "hears nothing more" partly over a framework rule (an event
+  nobody expected is a violation, [ADR 0034](adr/0034-graphql-subscriptions-in-the-dsl.md)), so a reviewer
+  has to rebuild it from several places. In `fulfilment`, a shipment cannot be expected at the action that
+  reserved the order, because it may happen at a later delivery.
+
+  The direction discussed is to extend `invariant`
+  ([ADR 0019](adr/0019-check-invariants-after-every-action.md)) rather than add a construct. Today an
+  invariant is a condition that always holds, on the model only. Three extensions are needed, and they
+  can be decided separately:
+  - **observations**: conditions on what the service did (responses, events, effects, messages sent),
+    not only on the model. The file-level `expect` line that every response must meet is already such a
+    rule, for responses;
+  - **scope**: a rule that holds from some event on ("once a subscription is closed"), so that the history
+    is part of the rule. The alternative is to keep history in the model, as `rooms` keeps `listening`,
+    which is smaller but leaves the rule's meaning spread over the actions that change that state;
+  - **obligations**: something that must follow, within a bound
+    ([ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)'s windows, tied to a
+    rule rather than an action) or once the system has settled. An unbounded "eventually" can only be
+    checked at a point where the run has settled, so it is decided with settled state above and
+    [ADR 0027](adr/0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md).
+
+  Constraints: the forms should stay few. A small fixed set (always, never after, only after, followed by
+  within a bound, followed by once settled) covers most rules written in practice (Dwyer, Avrunin and
+  Corbett's property specification patterns); nested temporal operators would cost the readability the
+  extension is for. A report must name the rule that failed, since it is no longer at the action. Model
+  state is still needed to draw values, such as the subscription to close. Related: invariants over the
+  environment above. `fulfilment` is the entry that needs this first.
+- **Named conditions.** Whether a specification can name a condition once and use it in several actions,
+  as naming values above would do for values. This is about reading, not writing: an agent writes most
+  specifications, so repetition costs nothing to write, and an action that holds everything it needs can
+  be read without the rest of the file. A name helps the reviewer only where it states a rule the inline
+  conditions leave implicit, where the reviewer would otherwise have to check that copies are the same,
+  or where copies could drift apart when an agent edits some of them. In `rooms`, a room that does not
+  exist and a room the viewer does not own give the same answer in four actions; the rule behind it (a
+  room the viewer does not own looks like one that does not exist) is stated nowhere. Copies that are the
+  same by coincidence should stay inline, and so should values the service sends: the reviewer should see
+  what is on the wire. Undecided: whether merging the guards of one outcome within an action, which keeps
+  everything in the action, is enough; and, if names are added, what keeps them readable (short
+  definitions, few or no parameters, no nesting, a language server and failure reports that show the
+  condition expanded).
 
 ## Protocol adapters
 
