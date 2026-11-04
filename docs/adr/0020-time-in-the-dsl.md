@@ -1,6 +1,6 @@
 # 0020. Time in the DSL
 
-- **Status:** Accepted
+- **Status:** Accepted; time is moved with `do clock advance` instead of `afterwards now becomes`, by [0039](0039-mark-an-action-s-stimulus-with-do.md)
 - **Date:** 2026-10-28
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),

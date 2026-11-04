@@ -1,6 +1,6 @@
 # 0032. Declare a protocol's request form, fields and settings as data
 
-- **Status:** Accepted
+- **Status:** Accepted; the request line starts with `do` instead of `request`, by [0039](0039-mark-an-action-s-stimulus-with-do.md)
 - **Date:** 2026-10-31
 - **Deciders:** project owner
 - **Related:** [0012](0012-syntax-of-the-dsl-version-1.md), [0013](0013-run-configuration.md),

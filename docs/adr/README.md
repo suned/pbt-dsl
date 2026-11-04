@@ -48,7 +48,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0009](0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md) | Pin the Rust toolchain with rustup inside devbox | Accepted |
 | [0010](0010-package-suts-as-oci-images.md) | Package SUTs as OCI images | Accepted |
 | [0011](0011-form-of-the-dsl-and-its-model-language.md) | Form of the DSL and its model language | Accepted |
-| [0012](0012-syntax-of-the-dsl-version-1.md) | Syntax of the DSL, version 1 | Accepted |
+| [0012](0012-syntax-of-the-dsl-version-1.md) | Syntax of the DSL, version 1 | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md) |
 | [0013](0013-run-configuration.md) | Run configuration | Accepted |
 | [0014](0014-command-line-interface.md) | Command-line interface | Accepted |
 | [0015](0015-syntax-of-the-dsl-version-2.md) | Syntax of the DSL, version 2 | Accepted |
@@ -56,7 +56,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0017](0017-test-services-that-depend-on-other-services.md) | Test services that depend on other services | Proposed |
 | [0018](0018-favour-boundary-values-when-generating-integers.md) | Favour boundary values when generating integers | Accepted |
 | [0019](0019-check-invariants-after-every-action.md) | Check invariants after every action | Accepted |
-| [0020](0020-time-in-the-dsl.md) | Time in the DSL | Accepted |
+| [0020](0020-time-in-the-dsl.md) | Time in the DSL | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md) |
 | [0021](0021-effects-in-the-dsl.md) | Effects in the DSL | Accepted |
 | [0022](0022-pin-test-cases-in-the-specification.md) | Pin test cases in the specification | Proposed |
 | [0023](0023-draw-one-of-in-the-order-values-entered-the-state.md) | Draw `one of` in the order values entered the state | Accepted |
@@ -68,8 +68,11 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0029](0029-shrink-structured-values-by-zeroing-and-realigning-spans.md) | Shrink structured values by zeroing and realigning spans | Accepted |
 | [0030](0030-resources-in-the-dsl.md) | Resources in the DSL | Accepted |
 | [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Proposed |
-| [0032](0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) | Declare a protocol's request form, fields and settings as data | Accepted |
+| [0032](0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) | Declare a protocol's request form, fields and settings as data | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md) |
 | [0033](0033-graphql-in-the-dsl.md) | GraphQL in the DSL | Accepted |
-| [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md) |
+| [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md), [0039](0039-mark-an-action-s-stimulus-with-do.md) |
 | [0035](0035-give-a-protocol-s-settings-in-the-service-block-for-a-port.md) | Give a protocol's settings in the service block, for a port | Proposed |
 | [0036](0036-check-events-after-their-action-while-later-actions-run.md) | Check events after their action, while later actions run | Accepted |
+| [0037](0037-imitate-infrastructure-through-an-interface-users-can-implement.md) | Imitate infrastructure through an interface users can implement | Accepted; amended by [0038](0038-imitated-infrastructure-in-the-dsl.md) |
+| [0038](0038-imitated-infrastructure-in-the-dsl.md) | Imitated infrastructure in the DSL | Accepted |
+| [0039](0039-mark-an-action-s-stimulus-with-do.md) | Mark an action's stimulus with `do` | Accepted |
