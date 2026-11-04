@@ -253,6 +253,14 @@ starting points, not recommendations.
   and to forward requests to it. The ADR on naming values should supersede ADR 0013's port declarations
   (and the `{api}` interpolation, which `--no-isolation --free-ports` relies on) rather than add a second
   way.
+- **Effect lines that pair with effects in more than one way.** The framework pairs each effect line with
+  one observed effect that it matches, searching for a pairing that accounts for every line and every
+  effect ([ADR 0021](adr/0021-effects-in-the-dsl.md)). Two lines that differ only in the names they bind,
+  such as `expect file created at "/data/{any a}"` and `"/data/{any b}"`, match two created files either
+  way round, and which file is `a` depends on the order of the search. It matters only when later lines
+  use `a` and `b` differently, and then the specification does not say which file is which. Undecided:
+  whether `pbt check` reports such lines, or a run reports a pairing that is not the only one, or the
+  ambiguity is allowed.
 - **Answers to the service's requests.** [ADR 0021](adr/0021-effects-in-the-dsl.md) answers every HTTP
   request a service sends with `204 No Content`. A service that needs a real answer (an id from a payment
   service) needs one the specification states, or one an imitated dependency computes
