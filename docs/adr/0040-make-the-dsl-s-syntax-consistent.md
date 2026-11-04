@@ -1,6 +1,6 @@
 # 0040. Make the DSL's syntax consistent
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-04
 - **Deciders:** project owner
 - **Related:** [0012](0012-syntax-of-the-dsl-version-1.md),
@@ -182,6 +182,31 @@ patterns: every HTTP client and server adds headers of its own, such as `Date` a
 same braces then mean two things by the field they follow. No corpus specification checks a response's
 headers.
 
+### How many effects a line matches
+
+A file line and an HTTP line to a written-out destination match exactly one effect each (ADR 0021): two
+notifications are two lines, and a second notification nobody expected is an `effect` violation. A line for a
+call to an imitated dependency matches every call it describes ([ADR
+0038](0038-imitated-infrastructure-in-the-dsl.md) option 6b, as [ADR
+0031](0031-imitated-dependencies-in-the-dsl.md) proposes for its call lines), so that a call and its retry are
+one line. The lines look alike, and count differently by what they are sent to.
+
+The reason is retries. A call to a dependency may fail, once faults are imitated, and the service should
+then try again, as often as it needs; a specification cannot say how often, and states instead that the
+service tried, and what the dependency holds afterwards. A written-out destination is always answered
+`204`, and a file is a net change, so neither is ever retried: there, a second equal effect is a bug.
+What differs is whether an attempt failed, not what the line is sent to. Without faults no call fails,
+and a service that sends the same shipment twice in one step passes today.
+
+### A dependency's resources
+
+A request goes to a port named with its service, `to kv_store.api` (decision 5), and an expression reads a
+dependency's resource named with its dependency, `sqs.shipments` (ADR 0038). A line that sends a message to
+a queue or delivers one from it names the queue alone, `on orders`, since the head already names the
+dependency: `do <dependency> <operation> …` (ADR 0038). The first word after `do` is then a protocol on a
+request line, `do http …`, and a dependency's name on a line for a dependency, `do sqs …`; they look alike
+only because the corpus's one dependency is called after its imitation, `dependency sqs { imitate sqs … }`.
+
 ## Options considered
 
 1. **Operations on values.**
@@ -209,7 +234,7 @@ headers.
      of `[…]`, `sum(…)` and `all(…)`, in the same place at the end, and easily read as part of the line's
      last clause.
    - (b) `all(…)` around the lines. Wrong for both: `all` is a condition, which an effect line is not, and
-     which counts equal expectations once where a file or an HTTP line counts each; and it suggests that
+     which counts equal expectations once where an effect line counts each; and it suggests that
      any condition can follow `afterwards`.
    - (c) **A block, `for each k in x [if …] { … }`**, before the lines it repeats. The braces show what
      repeats, as they show what a rule covers, and several lines share one binding. Three lines where one
@@ -263,18 +288,18 @@ headers.
     - (c) **Removed, and a left-out `status` stays unchecked.** A specification that cares states the
       status; a rule over every response waits for invariants that can say "always" or "never".
 12. **Binding a name.**
-    - (a) A sigil for every name a line binds, `?`: `{"id": ?id}`, `do sqs send ?m to orders`. One
+    - (a) A sigil for every name a line binds, `?`: `{"id": ?id}`, `do sqs send ?m to sqs.orders`. One
       binder, and binding visibly unlike use, but a symbol in a language of words.
     - (b) **`new` for a thing the step creates, and `any` for a value matched**:
-      `do sqs send new m to orders`, `expect response with subscription new s`, and
+      `do sqs send new m to sqs.orders`, `expect response with subscription new s`, and
       `body {"id": any id}` as now. Each word says what is true of the name, and `send new m` beside
       `deliver m` shows which line creates the message. `new` would be wrong for a value: a total is not
       new.
-    - (c) A bare name in a slot that binds, `do sqs send m to orders`. Then `send m` binds where
+    - (c) A bare name in a slot that binds, `do sqs send m to sqs.orders`. Then `send m` binds where
       `deliver m` reads, in the same place on the line; ADR 0038 rejected it for that.
     - (d) `any` for both, as now.
-    - (e) `as`, which decision 1c frees: `do sqs send to orders with body p as m` reads as the body sent as
-      `m`.
+    - (e) `as`, which decision 1c frees: `do sqs send to sqs.orders with body p as m` reads as the body sent
+      as `m`.
 13. **An operation's arguments.** Every built-in takes one, except `hmac_sha256(key, text)` (ADR 0031), whose
     two are both text; a kept case's steps (ADR 0022) take several, often literals.
     - (a) **Positional**: `hmac_sha256(secret, payload)`. The form every programmer knows, and one form for
@@ -299,18 +324,38 @@ headers.
     - (b) **As every object in a pattern is**: exactly those headers, unless it ends with `...`. One rule
       for braces in a pattern. Almost every headers pattern will end with `...`, since a server sends
       headers of its own; the `...` then says so where it is written.
+17. **How many effects a line matches.**
+    - (a) As now: one for a file or a written-out destination, every call described for a dependency. Two
+      meanings for lines that look alike, by which part of pbt answers them.
+    - (b) **One effect for every line, where a call and its retries are one effect.** A retry is a call
+      equal to one before it, made after an attempt the service saw fail. pbt knows which attempts
+      failed, since it made them fail. A call that succeeded and is made again is a second effect.
+    - (c) One effect by default, and a modifier, `at least once`, on a line that allows more. The count
+      is on the line, but once faults come nearly every line for a dependency needs it.
+18. **Naming a dependency's resource on a line.**
+    - (a) As now: the queue alone, `to orders`, and the dependency's name at the head. The only place
+      after `to` that is not qualified, and `.` then names a resource in an expression only.
+    - (b) **`<dependency>.<resource>` after `to` and `from`, and the imitation at the head**, as the
+      protocol is on a request line: `do sqs send new m to sqs.orders`. Every line is then
+      `do <protocol or imitation> <operation> … to <declared thing>.<part>`: the head says how pbt speaks,
+      the place says to what. `.` always names a part of something declared, a place after `to` and
+      `from` and what it holds in an expression. Two dependencies imitated by one imitation,
+      `dependency billing { imitate sqs … }` beside another, need no new rule. In the corpus the
+      dependency and its imitation share a name, so it reads `sqs … sqs.orders`.
 
 ## Decision
 
-1c, 2c, 3c, 4b, 5c, 6c, 7c, 8b, 9b, 10b, 11c, 12b, 13a, 14b, 15b and 16b, if accepted. This amends ADR 0019's
-`sum of` and its condition on every element, ADR 0020's `as`, the trailing `for each` on effect lines (ADR
-0034) and `afterwards` lines (ADR 0038), the request line's `on <port>` (ADRs 0012 and 0039), the effect
-line's `on "<host>:<port>"` (ADR 0021), and the `on` of ADR 0038's queue operations and `imitate` line; and
-the form of every `expect` line: the response line (ADRs 0012, 0032, 0033), effect lines (ADR 0021), event
+1c, 2c, 3c, 4b, 5c, 6c, 7c, 8b, 9b, 10b, 11c, 12b, 13a, 14b, 15b, 16b, 17b and 18b, if accepted. This amends
+ADR 0019's `sum of` and its condition on every element, ADR 0020's `as`, the trailing `for each` on effect
+lines (ADR 0034) and `afterwards` lines (ADR 0038), the request line's `on <port>` (ADRs 0012 and 0039), the
+effect line's `on "<host>:<port>"` (ADR 0021), and the `on` of ADR 0038's queue operations and `imitate` line;
+and the form of every `expect` line: the response line (ADRs 0012, 0032, 0033), effect lines (ADR 0021), event
 lines (ADR 0034), result lines (ADR 0038), and `within` (ADRs 0021, 0034); the layout `pbt fmt` writes; ADR
 0028's `expect` line outside every action; and `any` for a handle, in ADR 0034's subscriptions and ADR 0038's
 sends; and `where` as the filter of `for each` (ADR 0019 and later records); `do close` (ADR 0039); and the
-open headers pattern (`docs/language.md`, since ADR 0033's implementation).
+open headers pattern (`docs/language.md`, since ADR 0033's implementation); and the dependency's line that
+matches every call it describes (ADR 0038); and the head and the resource of ADR 0038's lines for a
+dependency.
 
 ### Operations on values are function calls
 
@@ -358,12 +403,30 @@ open headers pattern (`docs/language.md`, since ADR 0033's implementation).
     Inside the `service` block, a port is still named alone, as in `command = [… "{api}"]`.
   - `expect http <METHOD> <path> to "<host>:<port>" [with …]` and `expect connection to "<host>:<port>"`,
     where the service sends.
-  - `do sqs send any <message> to <queue> …` and `expect sqs send to <queue> …`.
-- **`from`** a source: `do sqs deliver <message> from <queue>`.
+  - `do sqs send new <message> to <dependency>.<queue> …` and `expect sqs send to <dependency>.<queue> …`.
+- **`from`** a source: `do sqs deliver <message> from <dependency>.<queue>`.
 - **`on`** a channel: `expect event on <handle>` and `expect end on <handle>`, unchanged.
 - **`at`** an address something listens at: `imitate <imitation> at "<host>:<port>"`.
 - A later operation of a dependency, or of the clock, takes the word that fits it by the same rule.
 - The parser reports `on` where another word belongs, with a message that names it.
+- **A dependency's resource is named with its dependency** after `to` and `from`, as a service's port is:
+  `to sqs.orders`. The word after `do` on a dependency's line names its imitation, `do sqs send …`, as it
+  names the protocol on a request line; the dependency is the one the place names, and must be imitated
+  by it. An effect line mirrors this: `expect sqs send to sqs.shipments …`. `<dependency>.<resource>` in an
+  expression is unchanged, and reads what the resource holds.
+
+### Every effect line matches one effect
+
+- **An effect line matches exactly one effect**, whatever it is sent to: a file, a written-out
+  destination, an imitated dependency or a subscription. Two equal effects need two lines, or a
+  `for each` block over two elements.
+- **A call and its retries are one effect.** A retry is a call equal to an earlier one of the same step,
+  made after the service saw that attempt fail: an error answer, no answer, or a connection refused or
+  closed. Which attempts failed is known to pbt, which made them fail. A call equal to one that succeeded
+  is a second effect.
+- What equal means, for a protocol or an imitation, is declared with its fields, as which fields a line
+  checks is.
+- Until faults are imitated, no call fails, and this is exactly one call for every line.
 
 ### A headers pattern is an object pattern
 
@@ -409,7 +472,7 @@ open headers pattern (`docs/language.md`, since ADR 0033's implementation).
 ### `new` names what a step creates
 
 - **`new <name>`** binds a name to a thing the step creates and pbt keeps track of, a handle: the message a
-  send creates, `do sqs send new m to orders with body placement`, and the subscription a response opens,
+  send creates, `do sqs send new m to sqs.orders with body placement`, and the subscription a response opens,
   `expect response within 100ms with subscription new s`. It stands where the protocol or the imitation
   declares a handle, and nowhere else. The name must not already be defined, and is used as `any`'s are,
   in `afterwards` lines, as in `afterwards listening[s] becomes room`.
@@ -494,12 +557,12 @@ invariant balances_add_up {
 }
 
 action placement(m from one of placed_order) {
-  do sqs deliver m from orders
+  do sqs deliver m from sqs.orders
   …
   when all(l["sku"] in stock and l["quantity"] <= stock[l["sku"]] for each l in placed_lines[m]) -> {
     expect response with deleted all(s in sqs.shipments for each s in placed_shipments[m])
     for each s in placed_shipments[m] {
-      expect sqs send to shipments with body s, group placed_order[m]
+      expect sqs send to sqs.shipments with body s, group placed_order[m]
     }
     for each l in placed_lines[m] {
       afterwards stock[l["sku"]] becomes stock[l["sku"]] - l["quantity"]
@@ -550,7 +613,7 @@ action put(key from keys, value from values) {
 }
 
 action place(placement from placed) {
-  do sqs send new m to orders with body placement
+  do sqs send new m to sqs.orders with body placement
   afterwards placed_order[m] becomes placement["order"]
   …
 }
@@ -596,6 +659,10 @@ dependency sqs {
 - Every `expect` line reads the same way, head first, and says what it checks; what a line is no longer
   depends on its place. A response line grows by `response with`: 126 in the corpus.
 - A comma means one thing, the next item of a list.
+- Every effect line means one effect, so a reader counts lines to count effects, and a service that sends
+  the same message twice in a step is caught, as one that notifies twice already is. Retries after a
+  failure stay one effect, so specifications do not change when faults come. A retry storm after real
+  failures is still one effect, as the open question on bounding the number of calls says.
 - Braces in a pattern mean one thing, whatever field they follow; a headers pattern gains `...`.
 - `where` means one thing, a condition a line must meet; `if` filters, as it does in Python.
 - This settles the open question on addressing services, which is removed from `docs/open-questions.md`
@@ -613,8 +680,9 @@ dependency sqs {
   conversions and an invariant), `accounts.pbt` (an invariant and a sum), `canvases.pbt` and `orders.pbt` (a
   sum each), `projects.pbt` (an invariant), `fulfilment.pbt` (a rule's condition, two expectations and four
   repeated lines) and `rooms.pbt` (three repeated lines, filtered with `if`, and `do graphql close`); and in
-  every file, the prepositions of the request lines, five effect lines to an address, nine queue lines and the
-  `imitate` line; every response and result line; the file, connection and event lines; and every `within`.
-  `fulfilment.pbt`, `orders.pbt`, `projects.pbt` and `rooms.pbt` lose their line outside every action.
+  every file, the prepositions of the request lines, five effect lines to an address, nine queue lines, which
+  also gain their dependency's name, and the `imitate` line; every response and result line; the file,
+  connection and event lines; and every `within`. `fulfilment.pbt`, `orders.pbt`, `projects.pbt` and
+  `rooms.pbt` lose their line outside every action.
 - `docs/language.md` is updated in the same change. ADRs 0012, 0019, 0020, 0021, 0028, 0034, 0038 and 0039
   keep their old forms, as they are immutable; their status lines note this amendment once it is accepted.

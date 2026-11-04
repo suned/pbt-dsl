@@ -4,7 +4,8 @@
   extended by [0015](0015-syntax-of-the-dsl-version-2.md) (`afterwards` lines give values with `becomes` instead of `=`);
   invariants replaced by [0019](0019-check-invariants-after-every-action.md) (conditions on the model, checked after every action);
   interactions that are not a reply are expected with `expect` lines of their own, by [0021](0021-effects-in-the-dsl.md);
-  the request line starts with `do` instead of `request`, by [0039](0039-mark-an-action-s-stimulus-with-do.md)
+  the request line starts with `do` instead of `request`, by [0039](0039-mark-an-action-s-stimulus-with-do.md);
+  operations on values are calls, as `count(…)` is, the request line is `do … to <service>.<port>` and the response line `expect response with …`, by [0040](0040-make-the-dsl-s-syntax-consistent.md)
 - **Date:** 2026-10-27
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

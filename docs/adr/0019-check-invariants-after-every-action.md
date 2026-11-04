@@ -1,6 +1,6 @@
 # 0019. Check invariants after every action
 
-- **Status:** Accepted
+- **Status:** Accepted; `sum of` and the condition on every element become `sum(…)` and `all(…)`, and `for each` filters with `if`, by [0040](0040-make-the-dsl-s-syntax-consistent.md)
 - **Date:** 2026-10-28
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0011](0011-form-of-the-dsl-and-its-model-language.md),

@@ -203,9 +203,10 @@ starting points, not recommendations.
   hard for arbitrary conditions. Related: whether `otherwise` becomes optional once explicit cases are
   checked, and a run-time report of rules that no test case exercised.
 - **Forms of time on the wire.** [ADR 0020](adr/0020-time-in-the-dsl.md) converts times and durations to
-  whole seconds and Unix seconds with `as`. Still open: milliseconds, ISO 8601 text, the date format of HTTP
-  headers and time zones, each as another form after `as`; and `as` in a pattern, to bind a value from the
-  wire as a time or duration (`any expires as unix seconds`), when a corpus entry needs it.
+  whole seconds and Unix seconds, which [ADR 0040](adr/0040-make-the-dsl-s-syntax-consistent.md) writes
+  `seconds(…)` and `unix_seconds(…)`. Still open: milliseconds, ISO 8601 text, the date format of HTTP
+  headers and time zones, each as another function; and reading a value from the wire as a time or
+  duration through one, `unix_seconds(any expires)`, when a corpus entry needs it.
 - **More control of time.** ADR 0020 starts every test case at a fixed instant and moves time only between
   requests. Open: a start instant chosen by the specification or drawn by the framework (to find date
   bugs); time that passes during a request, such as a request expected to time out; and behaviour that
@@ -238,18 +239,6 @@ starting points, not recommendations.
   ([ADR 0028](adr/0028-generate-structured-and-invalid-input.md)). It is what makes part of a text
   (a line in a log) and values with a known shape (tokens, ids) checkable. A corpus bug that only it
   catches is needed, such as a log line written without its newline.
-- **Addressing services.** How a request names where it goes, and whether a file can declare several
-  services. The direction discussed: a destination is always `<host>:<port>`. For a service declared in the
-  file, the host is its name and the port one of its port names, as in `do http PUT "/…" on
-  attachments:api`; for anything else it is a literal host name or address, as in
-  [ADR 0021](adr/0021-effects-in-the-dsl.md)'s `expect http POST "/events" on "hooks.test:80"`. Both
-  use `on` today, the request line since [ADR 0012](adr/0012-syntax-of-the-dsl-version-1.md); `to` may
-  read better for a host and a port, and if so both change to it together. With services named, a file
-  can declare several, and one service can expect a request to another in the same file
-  (`on hooks:api`), which is how [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)'s
-  services running together would be written. Related to naming values below: with `<service>:<port>`, a
-  port name is part of a service's address rather than a value the specification names for itself, which
-  bears on whether port names stay in the `service` block.
 - **Naming values.** Whether a specification can give a value a name once and use it in several places,
   like a local variable or a constant: a destination several actions expect a connection to
   ([ADR 0021](adr/0021-effects-in-the-dsl.md) writes it in each), a path prefix, a limit. Undecided:

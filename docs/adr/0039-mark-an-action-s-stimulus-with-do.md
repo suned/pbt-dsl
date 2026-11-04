@@ -1,6 +1,6 @@
 # 0039. Mark an action's stimulus with `do`
 
-- **Status:** Accepted
+- **Status:** Accepted; the request line goes `to <service>.<port>`, and `do close` is `do graphql close`, by [0040](0040-make-the-dsl-s-syntax-consistent.md)
 - **Date:** 2026-11-02
 - **Deciders:** project owner
 - **Related:** [0012](0012-syntax-of-the-dsl-version-1.md), [0015](0015-syntax-of-the-dsl-version-2.md),

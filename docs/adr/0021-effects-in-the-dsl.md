@@ -1,6 +1,6 @@
 # 0021. Effects in the DSL
 
-- **Status:** Accepted
+- **Status:** Accepted; effect lines go `to` a destination, take `with` and `within` after their head, and match one effect each, by [0040](0040-make-the-dsl-s-syntax-consistent.md)
 - **Date:** 2026-10-29
 - **Deciders:** project owner
 - **Related:** [0003](0003-black-box-testing-over-network-protocols.md), [0004](0004-verify-framework-with-planted-bug-corpus.md),
