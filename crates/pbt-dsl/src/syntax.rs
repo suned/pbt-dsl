@@ -40,6 +40,9 @@ pub enum ItemKind {
         /// Comments before the closing brace.
         trailing: Vec<String>,
     },
+    /// `dependency <name> { imitate <imitation> on "<host>:<port>" … }`: infrastructure the service uses,
+    /// imitated by the framework (ADR 0038).
+    Dependency(Dependency),
     State {
         name: Ident,
         init: Expr,
@@ -62,6 +65,37 @@ pub enum ItemKind {
         /// Comments before the closing brace.
         trailing: Vec<String>,
     },
+}
+
+/// A `dependency` block (ADR 0038).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dependency {
+    pub name: Ident,
+    /// The imitation, after `imitate`.
+    pub imitation: Ident,
+    /// Where the service reaches it in a VM, after `on`: `"<host>:<port>"`.
+    pub at: Expr,
+    pub entries: Vec<DependencyEntry>,
+    /// Comments before the closing brace.
+    pub trailing: Vec<String>,
+}
+
+/// A line of a `dependency` block after `imitate`: a setting of the imitation, or a resource.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DependencyEntry {
+    Setting(SettingLine),
+    Resource(ResourceBlock),
+}
+
+/// `<kind> <name> { <setting> = <value> … }` in a `dependency` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResourceBlock {
+    pub comments: Vec<String>,
+    pub kind: Ident,
+    pub name: Ident,
+    pub settings: Vec<SettingLine>,
+    /// Comments before the closing brace.
+    pub trailing: Vec<String>,
 }
 
 /// One line of an invariant.
@@ -149,9 +183,16 @@ pub struct Stmt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StmtKind {
+    /// `do <protocol> …`: a request to the service (ADR 0032, 0039).
     Request(Request),
-    /// `close <handle>`: ends a subscription from the client's side, in place of a request (ADR 0034).
+    /// `do close <handle>`: ends a subscription from the client's side, in place of a request (ADR 0034,
+    /// 0039).
     Close(Expr),
+    /// `do clock advance <duration>`: moves time forward (ADR 0039).
+    Advance(Expr),
+    /// `do <dependency> <operation> … [on <resource>] [with …]`: an operation of an imitated dependency
+    /// (ADR 0038).
+    Operation(Operation),
     Expect(Expect),
     /// An `expect` line for an effect (ADR 0021).
     Effect(Effect),
@@ -173,17 +214,31 @@ pub enum Outcome {
 pub enum Post {
     /// `<target> becomes <value>`: the target, after the action, has the value the expression had before it.
     Becomes(Expr, Expr),
+    /// `<target> becomes <value> for each <name> in <collection>`: one such line for each element (ADR 0038).
+    BecomesEach(Expr, Expr, Box<Each>),
     /// A statement about the state after the action, such as `k not in x`.
     Fact(Expr),
 }
 
-/// `request <protocol> <head> on <port> [with <field> <value>, …]` (ADR 0032). The head is read from the
+/// `do <protocol> <head> on <port> [with <field> <value>, …]` (ADR 0032, 0039). The head is read from the
 /// protocol's declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub protocol: Ident,
     pub head: Vec<HeadArg>,
     pub port: Ident,
+    pub with: Vec<(Ident, Expr)>,
+}
+
+/// `<dependency> <name> <head> [on <resource>] [with <field> <value>, …]`: an operation of an imitated
+/// dependency after `do`, or, after `expect`, what the service did to it (ADR 0038). The head is read
+/// against the imitation's declaration by the checker: each part is a value, or `any <name>`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Operation {
+    pub dependency: Ident,
+    pub name: Ident,
+    pub head: Vec<Expr>,
+    pub resource: Option<Ident>,
     pub with: Vec<(Ident, Expr)>,
 }
 
@@ -252,6 +307,9 @@ pub enum EffectKind {
         handle: Expr,
         fields: Vec<(Ident, Expr)>,
     },
+    /// `expect <dependency> <observation> … on <resource> [with <field> <pattern>, …]`: what the service
+    /// did to an imitated dependency (ADR 0038).
+    Dependency(Box<Operation>),
 }
 
 /// One alternative of a `random` definition.
@@ -365,6 +423,8 @@ pub enum ExprKind {
     Sum(Box<Binder>),
     /// `[<body> for each <name> in <collection>]`: the list of the body's values (ADR 0028).
     Each(Box<Binder>),
+    /// `<dependency>.<resource>`: what an imitated dependency holds of a resource (ADR 0038).
+    Read(Ident, Box<Ident>),
 }
 
 /// The body of `for each` or `sum of`, with the name it binds, what the name ranges over, and the condition
@@ -533,7 +593,9 @@ pub const KEYWORDS: &[&str] = &[
     "random",
     "action",
     "invariant",
-    "request",
+    "dependency",
+    "imitate",
+    "do",
     "on",
     "when",
     "otherwise",

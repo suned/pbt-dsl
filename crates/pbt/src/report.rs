@@ -34,6 +34,20 @@ pub fn render(
     out
 }
 
+/// An action and its arguments, as a step of a report shows them.
+fn describe(call: &Call) -> String {
+    let args: Vec<String> = call
+        .args
+        .iter()
+        .map(|(name, value)| format!("{name} {value}"))
+        .collect();
+    if args.is_empty() {
+        call.action.clone()
+    } else {
+        format!("{} {}", call.action, args.join(", "))
+    }
+}
+
 fn failure(
     out: &mut String,
     service: &str,
@@ -48,6 +62,13 @@ fn failure(
         let _ = writeln!(
             out,
             "{service}: mistake in the specification in `{}`, found after {} test cases",
+            v.check, f.cases_to_detect
+        );
+    } else if v.kind == Kind::Imitation {
+        // Not a violation by the service: what it did is outside what the framework can imitate (ADR 0037).
+        let _ = writeln!(
+            out,
+            "{service}: could not be tested with the {}, found after {} test cases",
             v.check, f.cases_to_detect
         );
     } else {
@@ -76,22 +97,19 @@ fn failure(
     let _ = writeln!(out, "  Shrunk to {} actions:", report.steps.len());
     let width = report.steps.len().to_string().len();
     for (i, call) in report.steps.iter().enumerate() {
-        let args: Vec<String> = call
-            .args
-            .iter()
-            .map(|(name, value)| format!("{name} {value}"))
-            .collect();
-        let _ = writeln!(
-            out,
-            "  {:>width$}. {}{}",
-            i + 1,
-            call.action,
-            if args.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", args.join(", "))
+        let mut line = describe(call);
+        // A delivery shows what else came with it, and where the infrastructure departed from what it
+        // usually does (ADR 0037, 0038).
+        if let Some(d) = &call.delivery {
+            if !d.more.is_empty() {
+                let more: Vec<String> = d.more.iter().map(describe).collect();
+                line.push_str(&format!(", delivered with {}", more.join(" and ")));
             }
-        );
+            if !d.departures.is_empty() {
+                line.push_str(&format!(" ({})", d.departures.join(", ")));
+            }
+        }
+        let _ = writeln!(out, "  {:>width$}. {line}", i + 1);
     }
     let indent = " ".repeat(width + 4);
     if mistake {

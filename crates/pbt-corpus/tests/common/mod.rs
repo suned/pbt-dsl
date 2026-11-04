@@ -162,6 +162,37 @@ pub const ROOMS: Entry = Entry {
     },
 };
 
+/// fulfilment: a stock change is `stock`, a message another service sends is a `send`, and a delivery is a
+/// `deliver` of the messages it hands over (ADR 0038), which are references.
+#[allow(dead_code)]
+pub const FULFILMENT: Entry = Entry {
+    name: "fulfilment",
+    references: &["messages"],
+    to_step: |call| match call.action.as_str() {
+        "set_stock" | "set_invalid_stock" => {
+            step("stock", call, &[("sku", "sku"), ("quantity", "quantity")])
+        }
+        "get_order" => step("get_order", call, &[("id", "order")]),
+        "place" => step("send", call, &[("placement", "body")]),
+        "cancel" => step("send", call, &[("cancellation", "body")]),
+        "send_invalid" => step("send", call, &[("body", "body")]),
+        "send_text" => step("send", call, &[("body", "text")]),
+        "placement" | "cancellation" | "invalid_message" => {
+            let delivered = std::iter::once(call)
+                .chain(call.delivery.iter().flat_map(|d| &d.more))
+                .map(|c| serde_json::json!({"id": c.args[0].1.to_string()}))
+                .collect();
+            Step {
+                op: "deliver".into(),
+                args: [("messages".to_string(), serde_json::Value::Array(delivered))]
+                    .into_iter()
+                    .collect(),
+            }
+        }
+        other => step(other, call, &[("sku", "sku")]),
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names

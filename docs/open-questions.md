@@ -56,6 +56,10 @@ starting points, not recommendations.
   each, as far as client libraries use it.
   [ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md) proposes SQS with SNS
   topics first, with DynamoDB Local run beside the service as the first database.
+  [ADR 0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) decides what an
+  imitation is, behind an interface users can implement, with SQS first over the AWS JSON protocol and
+  `corpus/fulfilment` as its target. Open with it: SQS's older query protocol, which older SDKs speak, and
+  how an imitation's conformance check against real infrastructure is run in CI.
 - **Services packaged as serverless functions.** A service deployed as functions (AWS Lambda) has no
   server that listens on a port: each entry point is a handler invoked with an event, such as an HTTP
   request in the shape of the gateway in front of it (a function URL, or an API gateway with the claims
@@ -155,7 +159,9 @@ starting points, not recommendations.
   and the fake in `interpret_canvases.rs` stops at a case of the same form. Hypothesis has a pass for this: lower one
   value while raising another by as much. Open: whether to add one, how it pairs values that belong to
   different steps, and what it costs in a VM. Its acceptance test checks the violation but not the size
-  until then. A time bound over a sum of sizes would stall the same way.
+  until then. `fulfilment`'s `duplicate-reserve` stops the same way when it is found through an order
+  placed twice: one placement's line names a second SKU, whose stock is a step of its own, and removing
+  that step would need the line's SKU changed and the first SKU's stock raised at once. A time bound over a sum of sizes would stall the same way.
 - **Deleting a step that a later value refers to.** An `earlier` value is drawn as an index into the values
   drawn so far, so deleting the step that drew one shifts what later choices mean: deleting
   `delete-keeps-pixels`' harmless first step, a `fill` of a canvas that does not exist, turned the steps
@@ -204,6 +210,10 @@ starting points, not recommendations.
   requests. Open: a start instant chosen by the specification or drawn by the framework (to find date
   bugs); time that passes during a request, such as a request expected to time out; and behaviour that
   happens in the background, without a request, such as a job that deletes expired sessions.
+  [ADR 0039](adr/0039-mark-an-action-s-stimulus-with-do.md) proposes `do clock advance <duration>` for a
+  time step, with `now` the clock's state, which the framework may also move on its own, as ADR 0037
+  allows. When it may (always, only when the specification has a time step, or within a bound it states)
+  is decided with the faults of imitated infrastructure.
 - **Matching text with regular expressions.** Whether `matching /<regex>/`, which draws text in a `random`
   definition, also checks text the service produced. The direction discussed for
   [ADR 0021](adr/0021-effects-in-the-dsl.md): `<text> matching /<regex>/` as a condition, so a value inside
@@ -216,7 +226,7 @@ starting points, not recommendations.
   catches is needed, such as a log line written without its newline.
 - **Addressing services.** How a request names where it goes, and whether a file can declare several
   services. The direction discussed: a destination is always `<host>:<port>`. For a service declared in the
-  file, the host is its name and the port one of its port names, as in `request http PUT "/…" on
+  file, the host is its name and the port one of its port names, as in `do http PUT "/…" on
   attachments:api`; for anything else it is a literal host name or address, as in
   [ADR 0021](adr/0021-effects-in-the-dsl.md)'s `expect http POST "/events" on "hooks.test:80"`. Both
   use `on` today, the request line since [ADR 0012](adr/0012-syntax-of-the-dsl-version-1.md); `to` may
@@ -302,16 +312,68 @@ starting points, not recommendations.
   proposes, for eventual consistency, checking the set of responses the contract allows after every
   action and convergence after settling. Open with it: how the framework knows a service whose
   asynchrony is internal (a background thread) has settled.
-- **Messages as effects and as actions.** A service that answers a request by enqueuing work and returning
-  at once does its real work later, and its result is a message it publishes, not a response. Undecided:
-  how a specification expects a message on a bus or queue (its source, type and contents) as an effect,
-  as [ADR 0021](adr/0021-effects-in-the-dsl.md) expects files and requests; and how a message delivered to
-  the service, from a dependency or the framework, is an action. Related to settled state above.
+- **How long a message may wait to be delivered.** [ADR 0038](adr/0038-imitated-infrastructure-in-the-dsl.md)
+  settles messages as actions and as effects for imitated infrastructure: the framework delivers a message
+  when it chooses, any time after it was sent. Undecided: how a specification bounds that, for a contract
+  that promises delivery within a time, or a service whose correctness depends on it.
+- **Faults of imitated infrastructure.** [ADR 0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md)
+  makes a call that fails (before or after it is applied), a batch entry that fails and a call never
+  answered choices of an imitation, and [ADR 0038](adr/0038-imitated-infrastructure-in-the-dsl.md) leaves
+  them out of its slice, written so that `fulfilment`'s specification does not change when they come.
+  Undecided: which faults are drawn, what an unanswered call costs in real time, whether and how a
+  specification assumes some away (a service with no timeout on its calls cannot survive a call never
+  answered), and whether this is one record with [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)'s
+  `fault` lines for imitated dependencies. `fulfilment`'s `delete-before-send`, `failed-entries-ignored`
+  and `skip-seen-messages` need it.
 - **Data owned by other services.** A service often reads, at the start of a test case, data another
   service writes: permissions, accounts, campaigns. The model's `state` starts from a literal, but the
   service's own store can only be filled through its image, a `layer`, or its own requests, which may not
   exist for data it does not own. Undecided: whether a specification states initial records for an
   infrastructure store, and whether they are fixed or drawn.
+- **Rules over the whole run.** Some rules are about the run as a whole, not about one action: a closed
+  subscription hears nothing more; a subscription hears only of its own room; a placement delivered after
+  its order's cancellation changes nothing; every reserved line of an order is shipped, even when the
+  first send failed and the shipment goes out on a redelivery. Today such a rule is spread over several
+  actions and the state they keep, and for "hears nothing more" partly over a framework rule (an event
+  nobody expected is a violation, [ADR 0034](adr/0034-graphql-subscriptions-in-the-dsl.md)), so a reviewer
+  has to rebuild it from several places. In `fulfilment`, a shipment cannot be expected at the action that
+  reserved the order, because it may happen at a later delivery.
+
+  The direction discussed is to extend `invariant`
+  ([ADR 0019](adr/0019-check-invariants-after-every-action.md)) rather than add a construct. Today an
+  invariant is a condition that always holds, on the model only. Three extensions are needed, and they
+  can be decided separately:
+  - **observations**: conditions on what the service did (responses, events, effects, messages sent),
+    not only on the model. The file-level `expect` line that every response must meet is already such a
+    rule, for responses;
+  - **scope**: a rule that holds from some event on ("once a subscription is closed"), so that the history
+    is part of the rule. The alternative is to keep history in the model, as `rooms` keeps `listening`,
+    which is smaller but leaves the rule's meaning spread over the actions that change that state;
+  - **obligations**: something that must follow, within a bound
+    ([ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)'s windows, tied to a
+    rule rather than an action) or once the system has settled. An unbounded "eventually" can only be
+    checked at a point where the run has settled, so it is decided with settled state above and
+    [ADR 0027](adr/0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md).
+
+  Constraints: the forms should stay few. A small fixed set (always, never after, only after, followed by
+  within a bound, followed by once settled) covers most rules written in practice (Dwyer, Avrunin and
+  Corbett's property specification patterns); nested temporal operators would cost the readability the
+  extension is for. A report must name the rule that failed, since it is no longer at the action. Model
+  state is still needed to draw values, such as the subscription to close. Related: invariants over the
+  environment above. `fulfilment` is the entry that needs this first.
+- **Named conditions.** Whether a specification can name a condition once and use it in several actions,
+  as naming values above would do for values. This is about reading, not writing: an agent writes most
+  specifications, so repetition costs nothing to write, and an action that holds everything it needs can
+  be read without the rest of the file. A name helps the reviewer only where it states a rule the inline
+  conditions leave implicit, where the reviewer would otherwise have to check that copies are the same,
+  or where copies could drift apart when an agent edits some of them. In `rooms`, a room that does not
+  exist and a room the viewer does not own give the same answer in four actions; the rule behind it (a
+  room the viewer does not own looks like one that does not exist) is stated nowhere. Copies that are the
+  same by coincidence should stay inline, and so should values the service sends: the reviewer should see
+  what is on the wire. Undecided: whether merging the guards of one outcome within an action, which keeps
+  everything in the action, is enough; and, if names are added, what keeps them readable (short
+  definitions, few or no parameters, no nesting, a language server and failure reports that show the
+  condition expanded).
 
 ## Protocol adapters
 
@@ -327,6 +389,9 @@ starting points, not recommendations.
   allows any language and survives an adapter crashing; WebAssembly is sandboxed and deterministic but
   needs more machinery. Dynamic libraries are ruled out by ADR 0026. ADR 0032's interface is data only, so any of
   the others can provide it. Best decided when there is a real user protocol to load.
+  [ADR 0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) decides
+  imitations of infrastructure that users write against a public interface, and leaves their loading to
+  this question, which makes it more pressing.
 - **Command-line programs as SUTs.** Whether the framework tests non-interactive command-line programs
   (one action per invocation: arguments, input and files in; exit status, output streams and file effects
   out) as well as network services, which would let `pbt` test itself. ADR 0003 allows only network

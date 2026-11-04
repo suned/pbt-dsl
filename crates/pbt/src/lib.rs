@@ -126,6 +126,11 @@ fn run_code(path: &Path, options: &RunOptions) -> u8 {
                 {
                     exit::SPEC
                 }
+                RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. }
+                    if f.violation.kind == Kind::Imitation =>
+                {
+                    exit::SETUP
+                }
                 _ => exit::VIOLATION,
             }
         }

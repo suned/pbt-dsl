@@ -1,6 +1,6 @@
 # 0034. GraphQL subscriptions in the DSL
 
-- **Status:** Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md)
+- **Status:** Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md); `close` is written `do close`, by [0039](0039-mark-an-action-s-stimulus-with-do.md)
 - **Date:** 2026-10-31
 - **Deciders:** project owner
 - **Related:** [0006](0006-layout-of-a-reference-corpus-entry.md), [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

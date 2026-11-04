@@ -1,0 +1,396 @@
+//! The interface an imitation of infrastructure implements (ADR 0037), with the additions of ADR 0038.
+//!
+//! An imitation plays one kind of infrastructure, such as a message queue, for the service under test. It
+//! is a deterministic state machine: it does no I/O, reads no clock, draws no random values and starts no
+//! threads. The framework owns the connections, the clock and every choice. It hands the imitation each
+//! request the service sends, decoded by the adapter it is layered on, and the operations a specification
+//! performs, and asks it what is due when time passes. Whatever the imitation's contract leaves open, it
+//! asks the framework to choose, through a `Chooser`; value 0 is always the well-behaved choice, so that a
+//! shrunk failure keeps only the departures it needs (ADR 0025).
+//!
+//! An imitation is described to the framework by a `Declaration`, as data: its settings, the kinds of
+//! resource a specification declares, the operations a specification performs, the observations it reports
+//! of what the service did, and its choice points. The framework's own imitations, such as SQS, use this
+//! crate and nothing else.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// A value that crosses the interface: JSON, with durations, and handles for what the imitation names, such
+/// as a message.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Val {
+    Null,
+    Bool(bool),
+    Int(i64),
+    /// A number with a fraction, as JSON writes it.
+    Decimal(String),
+    Text(String),
+    /// An amount of time, in milliseconds.
+    Duration(i64),
+    List(Vec<Val>),
+    Object(BTreeMap<String, Val>),
+    /// Something the imitation names, numbered from 0 in the order it was created within the test case, such
+    /// as a message. The declaration says what it is called.
+    Handle(u64),
+}
+
+impl Val {
+    /// The value as JSON text, as a message body that is not text is sent. A handle or a duration has no
+    /// form on the wire; the framework's checker keeps them out of bodies.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Val::Null => serde_json::Value::Null,
+            Val::Bool(b) => serde_json::Value::Bool(*b),
+            Val::Int(n) | Val::Duration(n) => serde_json::Value::from(*n),
+            Val::Decimal(d) => serde_json::from_str(d).unwrap_or(serde_json::Value::Null),
+            Val::Text(s) => serde_json::Value::String(s.clone()),
+            Val::List(items) => serde_json::Value::Array(items.iter().map(Val::to_json).collect()),
+            Val::Object(fields) => serde_json::Value::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_json()))
+                    .collect(),
+            ),
+            Val::Handle(n) => serde_json::Value::from(*n),
+        }
+    }
+
+    /// A JSON value as a `Val`.
+    pub fn from_json(json: &serde_json::Value) -> Val {
+        match json {
+            serde_json::Value::Null => Val::Null,
+            serde_json::Value::Bool(b) => Val::Bool(*b),
+            serde_json::Value::Number(n) => {
+                n.as_i64().map_or(Val::Decimal(n.to_string()), Val::Int)
+            }
+            serde_json::Value::String(s) => Val::Text(s.clone()),
+            serde_json::Value::Array(items) => {
+                Val::List(items.iter().map(Val::from_json).collect())
+            }
+            serde_json::Value::Object(fields) => Val::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Val::from_json(v)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// A body as a specification reads it: its JSON value when it is JSON, its text otherwise.
+    pub fn from_body(body: &str) -> Val {
+        serde_json::from_str::<serde_json::Value>(body)
+            .map_or_else(|_| Val::Text(body.to_string()), |j| Val::from_json(&j))
+    }
+
+    /// The text a value is sent as in a body: text as it is, anything else as JSON.
+    pub fn to_body(&self) -> String {
+        match self {
+            Val::Text(s) => s.clone(),
+            other => other.to_json().to_string(),
+        }
+    }
+}
+
+/// The type of a setting, a slot or a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Type {
+    Bool,
+    Integer,
+    Text,
+    Duration,
+    /// Text, or a JSON value: a message body.
+    Body,
+    /// Something the imitation names, such as a message.
+    Handle,
+}
+
+/// A setting of the imitation or of one of its resources, given in a specification's `dependency` block.
+#[derive(Debug, Clone)]
+pub struct Setting {
+    pub name: &'static str,
+    pub ty: Type,
+    /// The value when the specification leaves the setting out. `None` with `required` false: the setting
+    /// has no value unless given.
+    pub default: Option<Val>,
+    pub required: bool,
+}
+
+/// A kind of resource a specification declares, such as a queue.
+#[derive(Debug, Clone)]
+pub struct ResourceKind {
+    pub name: &'static str,
+    pub settings: Vec<Setting>,
+    /// What a specification reads as `<dependency>.<resource>`, for messages.
+    pub state: &'static str,
+    /// The type of that state: a list of bodies, for a queue.
+    pub state_type: StateType,
+}
+
+/// The type of a resource's readable state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateType {
+    /// A list of bodies.
+    Bodies,
+}
+
+/// A part of an operation's or an observation's head: what follows its name up to `on`.
+#[derive(Debug, Clone)]
+pub enum Part {
+    /// A fixed word.
+    Word(&'static str),
+    /// A value the specification gives.
+    Slot { name: &'static str, ty: Type },
+    /// A value the imitation picks, which the specification binds with `any <name>` (ADR 0038), such as
+    /// the message a send creates.
+    Binds { name: &'static str, ty: Type },
+}
+
+/// A field of an operation, an observation, or a result.
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub name: &'static str,
+    pub ty: Type,
+    pub required: bool,
+}
+
+/// Something a specification does with the infrastructure, written `do <dependency> <name> <head> on
+/// <resource> [with <field> <value>, …]`.
+#[derive(Debug, Clone)]
+pub struct Operation {
+    pub name: &'static str,
+    pub head: Vec<Part>,
+    pub fields: Vec<Field>,
+    /// Whether it delivers something to the service, such as a message to a consumer (ADR 0038). The
+    /// framework chooses such an operation only when `ready` says the contract allows it, and it is the
+    /// imitation that picks what is delivered.
+    pub delivers: bool,
+    /// For an operation that delivers: what the service did with each thing delivered, known once it is
+    /// done with the step, such as whether it deleted a message.
+    pub results: Vec<Field>,
+}
+
+/// Something the imitation reports the service did to the infrastructure, which a specification expects as
+/// an effect line: `expect <dependency> <name> <head> on <resource> [with <field> <pattern>, …]`.
+#[derive(Debug, Clone)]
+pub struct Observation {
+    pub name: &'static str,
+    pub head: Vec<Part>,
+    pub fields: Vec<Field>,
+}
+
+/// A point at which the imitation asks the framework to choose, with what its values mean, for reports.
+#[derive(Debug, Clone)]
+pub struct ChoicePoint {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// What an imitation declares.
+#[derive(Debug, Clone)]
+pub struct Declaration {
+    pub name: &'static str,
+    /// The adapter it is layered on, whose server direction decodes the service's requests: `http`.
+    pub adapter: &'static str,
+    /// What its handles are called in reports, such as `message`.
+    pub handle: &'static str,
+    pub settings: Vec<Setting>,
+    pub resources: Vec<ResourceKind>,
+    pub operations: Vec<Operation>,
+    pub observations: Vec<Observation>,
+    pub choice_points: Vec<ChoicePoint>,
+}
+
+impl Declaration {
+    pub fn resource(&self, kind: &str) -> Option<&ResourceKind> {
+        self.resources.iter().find(|r| r.name == kind)
+    }
+
+    pub fn operation(&self, name: &str) -> Option<&Operation> {
+        self.operations.iter().find(|o| o.name == name)
+    }
+
+    pub fn observation(&self, name: &str) -> Option<&Observation> {
+        self.observations.iter().find(|o| o.name == name)
+    }
+}
+
+/// A resource a specification declares, with the settings it gives.
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub kind: String,
+    pub name: String,
+    pub settings: Vec<(String, Val)>,
+}
+
+/// A request the service sent, decoded by the HTTP adapter's server direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    /// The first header named `name`, compared without case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// An answer to a request, which the HTTP adapter encodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// The framework's number for a request the service sent, unique within a test case.
+pub type RequestId = u64;
+
+/// What the imitation does with a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handled {
+    /// Answer it now. `poll` marks a request that only asked whether there is anything new, such as a short
+    /// poll answered with nothing, which does not count as the service being busy.
+    Answer { answer: Answer, poll: bool },
+    /// Hold it: the contract lets it wait, as a long poll does. It is answered by a later `perform` or
+    /// `advance`.
+    Held,
+    /// The request is outside what the imitation implements. The framework reports it as a finding of its
+    /// own, not as a violation of the service's specification, and never answers it with a made-up
+    /// success.
+    Unsupported(String),
+}
+
+/// What an operation did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Performed {
+    /// The values of the head's `Binds` slots, in order.
+    pub binds: Vec<Val>,
+    /// For an operation that delivers: what was delivered, in the order the service gets it.
+    pub delivered: Vec<Val>,
+    /// Answers now due to held requests.
+    pub answers: Vec<(RequestId, Answer)>,
+    /// Choice points at which the operation departed from what the infrastructure usually does without a
+    /// choice, because the contract left nothing else, such as a message delivered again when no other is
+    /// visible. Reports name them as they name departures chosen.
+    pub departures: Vec<&'static str>,
+}
+
+/// Why an operation was not performed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The specification is wrong whatever the values, such as a send to a FIFO queue without a group.
+    Mistake(String),
+    /// The infrastructure refuses these values, as it would anyone's, such as an empty message. No other
+    /// service could perform the operation with them, so the framework draws others.
+    Refused(String),
+}
+
+/// Something the service did to the infrastructure, which the specification may expect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observed {
+    /// The observation's name in the declaration.
+    pub name: &'static str,
+    pub resource: String,
+    pub fields: Vec<(String, Val)>,
+}
+
+/// How an imitation asks the framework to choose.
+pub trait Chooser {
+    /// A value in `[0, max]` at the point named `point`, which the declaration lists. 0 is the
+    /// well-behaved one.
+    fn choose(&mut self, point: &'static str, max: u64) -> u64;
+}
+
+/// A chooser that always chooses the well-behaved value.
+pub struct WellBehaved;
+
+impl Chooser for WellBehaved {
+    fn choose(&mut self, _point: &'static str, _max: u64) -> u64 {
+        0
+    }
+}
+
+/// An imitation of one kind of infrastructure.
+pub trait Imitation: Send + Sync {
+    fn declaration(&self) -> &Declaration;
+
+    /// The state at the start of a test case, given the dependency's settings and its resources, each with
+    /// the settings the specification gave (the framework fills in the defaults and checks the types).
+    fn create(
+        &self,
+        settings: &[(String, Val)],
+        resources: &[Resource],
+    ) -> Result<Box<dyn Instance>, String>;
+}
+
+/// An imitation's state during one test case, and the calls the framework makes on it. Every call that can
+/// change something is given the current time on the service's clock, in milliseconds since the Unix
+/// epoch.
+pub trait Instance: Send + fmt::Debug {
+    /// A copy of the state, which the framework keeps to decide what may happen next.
+    fn clone_box(&self) -> Box<dyn Instance>;
+
+    /// A request from the service, whose connection reached the imitation at `host` (`<host>:<port>`, as
+    /// the service addressed it).
+    fn handle(
+        &mut self,
+        now: i64,
+        id: RequestId,
+        host: &str,
+        request: &Request,
+        c: &mut dyn Chooser,
+    ) -> Handled;
+
+    /// The service gave up on a held request, by closing its connection.
+    fn abandon(&mut self, id: RequestId);
+
+    /// Whether the operation `operation`, which delivers, can be performed on `resource` now: the
+    /// contract allows a delivery, and there is something to deliver.
+    fn ready(&self, operation: &str, resource: &str) -> bool;
+
+    /// One of the imitation's operations, from the specification, with its head's slots and its fields by
+    /// name.
+    fn perform(
+        &mut self,
+        now: i64,
+        operation: &str,
+        resource: &str,
+        args: &[(String, Val)],
+        c: &mut dyn Chooser,
+    ) -> Result<Performed, Refusal>;
+
+    /// The result fields of the delivery of `delivered` by the last `perform` of `operation` that
+    /// delivered it, now that the service is done with the step.
+    fn results(&self, operation: &str, delivered: &Val) -> Vec<(String, Val)>;
+
+    /// What is due without a request, now that the time is `now`: answers to held requests, such as a long
+    /// poll whose wait has ended, and anything else the contract lets happen by itself.
+    fn advance(&mut self, now: i64, c: &mut dyn Chooser) -> Vec<(RequestId, Answer)>;
+
+    /// The earliest time at which something changes by itself, such as a visibility timeout ending.
+    fn next_deadline(&self) -> Option<i64>;
+
+    /// Whether the imitation has nothing left to do until time passes or someone acts, such as no message
+    /// the service received still waiting to be deleted.
+    fn idle(&self) -> bool;
+
+    /// The state of a resource a specification reads, as `<dependency>.<resource>`.
+    fn read(&self, resource: &str) -> Val;
+
+    /// The observations since the last call.
+    fn observations(&mut self) -> Vec<Observed>;
+}
+
+impl Clone for Box<dyn Instance> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}

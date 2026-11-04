@@ -30,7 +30,7 @@ random subscriptions = one of listening
 expect status any code where code < 500
 
 action create_room(viewer from viewers, name from room_names) {
-  request graphql """
+  do graphql """
     mutation($name: String!) {
       createRoom(name: $name) { id name }
     }
@@ -41,7 +41,7 @@ action create_room(viewer from viewers, name from room_names) {
 
 // A room is visible to its owner only.
 action get_room(viewer from viewers, room from room_ids) {
-  request graphql """
+  do graphql """
     query($room: ID!) {
       room(id: $room) { id }
     }
@@ -53,7 +53,7 @@ action get_room(viewer from viewers, room from room_ids) {
 
 // A viewer may listen to their own rooms only. A subscription is in effect within 100ms.
 action subscribe(viewer from viewers, room from room_ids) {
-  request graphql """
+  do graphql """
     subscription($room: ID!) {
       messageChanged(room: $room) { id text }
     }
@@ -74,7 +74,7 @@ action subscribe(viewer from viewers, room from room_ids) {
 
 // Every subscription to the room hears of a message, and no other.
 action post(viewer from viewers, room from room_ids, body from texts) {
-  request graphql """
+  do graphql """
     mutation($room: ID!, $text: String!) {
       post(room: $room, text: $text) { id text }
     }
@@ -97,7 +97,7 @@ action post(viewer from viewers, room from room_ids, body from texts) {
 
 // Every subscription to the message's room hears of an edit, with the text after it.
 action edit(viewer from viewers, message from message_ids, body from texts) {
-  request graphql """
+  do graphql """
     mutation($message: ID!, $text: String!) {
       edit(message: $message, text: $text) { id text }
     }
@@ -122,7 +122,7 @@ action edit(viewer from viewers, message from message_ids, body from texts) {
 
 // Deleting a room ends every subscription to it.
 action delete_room(viewer from viewers, room from room_ids) {
-  request graphql """
+  do graphql """
     mutation($room: ID!) {
       deleteRoom(room: $room)
     }
@@ -138,6 +138,6 @@ action delete_room(viewer from viewers, room from room_ids) {
 
 // After `close`, the subscription hears nothing more.
 action unsubscribe(s from subscriptions) {
-  close s
+  do close s
   afterwards s not in listening
 }

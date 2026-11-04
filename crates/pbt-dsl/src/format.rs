@@ -93,6 +93,45 @@ fn item(out: &mut String, kind: &ItemKind) {
             comments(out, trailing, "  ");
             out.push_str("}\n");
         }
+        ItemKind::Dependency(d) => {
+            out.push_str(&format!("dependency {} {{\n", d.name.name));
+            out.push_str(&format!(
+                "  imitate {} on {}\n",
+                d.imitation.name,
+                expr(&d.at)
+            ));
+            for (i, entry) in d.entries.iter().enumerate() {
+                match entry {
+                    DependencyEntry::Setting(setting) => {
+                        comments(out, &setting.comments, "  ");
+                        out.push_str(&format!(
+                            "  {} = {}\n",
+                            setting.name.name,
+                            expr(&setting.value)
+                        ));
+                    }
+                    DependencyEntry::Resource(r) => {
+                        // A resource block is set apart from what comes before it by a blank line.
+                        let _ = i;
+                        out.push('\n');
+                        comments(out, &r.comments, "  ");
+                        out.push_str(&format!("  {} {} {{\n", r.kind.name, r.name.name));
+                        for setting in &r.settings {
+                            comments(out, &setting.comments, "    ");
+                            out.push_str(&format!(
+                                "    {} = {}\n",
+                                setting.name.name,
+                                expr(&setting.value)
+                            ));
+                        }
+                        comments(out, &r.trailing, "    ");
+                        out.push_str("  }\n");
+                    }
+                }
+            }
+            comments(out, &d.trailing, "  ");
+            out.push_str("}\n");
+        }
         ItemKind::State { name, init } => {
             out.push_str(&format!("state {} = {}\n", name.name, expr(init)));
         }
@@ -270,8 +309,21 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
             .map(|k| head(&b.stmts[k]).map_or(0, |h| h.chars().count()))
             .max()
             .unwrap_or(0);
-        for w in &mut widths[i..j] {
-            *w = width;
+        // The `->` are aligned only while every rule written on one line still fits, broken as it may be.
+        let fits_aligned = (i..j).all(|k| match &b.stmts[k].kind {
+            StmtKind::When(_, Outcome::Line(e)) | StmtKind::Otherwise(Outcome::Line(e)) => {
+                expectation(&format!("{:width$} -> expect ", ""), e, indent)
+                    .lines()
+                    .all(|l| fits(indent, l))
+            }
+            _ => true,
+        });
+        for (k, w) in widths[i..j].iter_mut().enumerate() {
+            *w = if fits_aligned {
+                width
+            } else {
+                head(&b.stmts[i + k]).map_or(0, |h| h.chars().count())
+            };
         }
         i = j.max(i + 1);
     }
@@ -281,7 +333,9 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
         out.push_str(&pad);
         match &stmt.kind {
             StmtKind::Request(r) => out.push_str(&request(r, indent)),
-            StmtKind::Close(h) => out.push_str(&format!("close {}", expr(h))),
+            StmtKind::Close(h) => out.push_str(&format!("do close {}", expr(h))),
+            StmtKind::Advance(d) => out.push_str(&format!("do clock advance {}", expr(d))),
+            StmtKind::Operation(op) => out.push_str(&operation("do ", op, indent)),
             StmtKind::Expect(e) => out.push_str(&expectation("expect ", e, indent)),
             StmtKind::Effect(e) => out.push_str(&effect(e, indent)),
             StmtKind::When(_, outcome) | StmtKind::Otherwise(outcome) => {
@@ -299,14 +353,95 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
                     }
                 }
             }
-            StmtKind::Afterwards(Post::Becomes(t, v)) => {
-                out.push_str(&format!("afterwards {} becomes {}", expr(t), expr(v)))
+            StmtKind::Afterwards(Post::Becomes(t, v)) => out.push_str(&becomes(t, v, None, indent)),
+            StmtKind::Afterwards(Post::BecomesEach(t, v, each)) => {
+                out.push_str(&becomes(t, v, Some(each), indent))
             }
             StmtKind::Afterwards(Post::Fact(e)) => out.push_str(&format!("afterwards {}", expr(e))),
         }
         out.push('\n');
     }
     comments(out, &b.trailing, &pad);
+}
+
+/// `afterwards <target> becomes <value> [for each …]`. When it is too long, the value's object or list
+/// breaks into one element per line, then `for each` goes on a line of its own.
+fn becomes(t: &Expr, v: &Expr, each: Option<&Each>, indent: usize) -> String {
+    let head = format!("afterwards {} becomes ", expr(t));
+    let clause = each.map(each_clause);
+    let line = |value: String| match &clause {
+        Some(c) => format!("{head}{value} {c}"),
+        None => format!("{head}{value}"),
+    };
+    let one = line(expr(v));
+    if fits(indent, &one) {
+        return one;
+    }
+    if let Some(c) = &clause {
+        let main = format!("{head}{}", expr(v));
+        if fits(indent, &main) {
+            return format!("{main}\n{}{c}", " ".repeat(indent + 2));
+        }
+    }
+    if matches!(v.kind, ExprKind::Object { .. } | ExprKind::Each(_)) {
+        return line(broken(v, indent));
+    }
+    one
+}
+
+/// `for each <name> in <collection> [where <condition>]`.
+fn each_clause(each: &Each) -> String {
+    let mut clause = format!(
+        "for each {} in {}",
+        each.name.name,
+        prec_expr(&each.collection, POSTFIX)
+    );
+    if let Some(f) = &each.filter {
+        clause.push_str(&format!(" where {}", prec_expr(f, 1)));
+    }
+    clause
+}
+
+/// An operation of a dependency after `prefix` (ADR 0038). When it is too long, the last field's object
+/// breaks into one field per line, then every field's.
+fn operation(prefix: &str, op: &Operation, indent: usize) -> String {
+    let mut line = format!("{prefix}{} {}", op.dependency.name, op.name.name);
+    for h in &op.head {
+        line.push(' ');
+        line.push_str(&prec_expr(h, 1));
+    }
+    if let Some(r) = &op.resource {
+        line.push_str(&format!(" on {}", r.name));
+    }
+    if op.with.is_empty() {
+        return line;
+    }
+    let with = |broken_from: usize| {
+        let fields: Vec<String> = op
+            .with
+            .iter()
+            .enumerate()
+            .map(|(i, (name, value))| {
+                let v = if i >= broken_from && matches!(value.kind, ExprKind::Object { .. }) {
+                    broken(value, indent)
+                } else {
+                    prec_expr(value, 1)
+                };
+                format!("{} {v}", name.name)
+            })
+            .collect();
+        format!("{line} with {}", fields.join(", "))
+    };
+    let one = with(op.with.len());
+    if fits(indent, &one) {
+        return one;
+    }
+    let last = with(op.with.len() - 1);
+    if fits(indent, last.rsplit('\n').next().unwrap_or(&last)) {
+        last
+    } else {
+        with(0)
+    }
 }
 
 /// A request line (ADR 0032). When it is too long, the last field's object breaks into one field per line,
@@ -321,7 +456,7 @@ fn request(r: &Request, indent: usize) -> String {
         })
         .collect();
     let line = format!(
-        "request {} {} on {}",
+        "do {} {} on {}",
         r.protocol.name,
         head.join(" "),
         r.port.name
@@ -398,10 +533,11 @@ fn expectation(prefix: &str, e: &Expect, indent: usize) -> String {
             .fields
             .iter()
             .map(|(name, value)| {
+                // A field's `for each` stays in parentheses, so that it is not read as the line's.
                 let v = if broken_body && matches!(value.kind, ExprKind::Object { .. }) {
                     broken(value, indent)
                 } else {
-                    expr(value)
+                    prec_expr(value, 1)
                 };
                 format!("{} {v}", name.name)
             })
@@ -538,6 +674,7 @@ fn effect(e: &Effect, indent: usize) -> String {
                 }
                 s
             }
+            EffectKind::Dependency(op) => operation("expect ", op, indent),
             EffectKind::Event { handle, fields } | EffectKind::End { handle, fields } => {
                 let word = if matches!(e.kind, EffectKind::Event { .. }) {
                     "event"
@@ -557,14 +694,7 @@ fn effect(e: &Effect, indent: usize) -> String {
         return line;
     };
     // `for each` goes at the end of the line, or on a line of its own when it does not fit.
-    let mut clause = format!(
-        "for each {} in {}",
-        each.name.name,
-        prec_expr(&each.collection, POSTFIX)
-    );
-    if let Some(f) = &each.filter {
-        clause.push_str(&format!(" where {}", prec_expr(f, 1)));
-    }
+    let clause = each_clause(each);
     let last = line.rsplit('\n').next().unwrap_or(&line);
     let at = if line.contains('\n') { 0 } else { indent };
     if fits(at, &format!("{last} {clause}")) {
@@ -666,6 +796,7 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         ExprKind::EmptySet => "empty set".into(),
         ExprKind::Neg(inner) => format!("-{}", prec_expr(inner, NEG)),
         ExprKind::Any(name) => format!("any {}", name.name),
+        ExprKind::Read(dependency, resource) => format!("{}.{}", dependency.name, resource.name),
         ExprKind::Object {
             spread,
             fields,
@@ -772,16 +903,16 @@ mod tests {
 
     #[test]
     fn raw_text_and_protocol_blocks() {
-        let src = "protocol graphql {\n  schema = \"s.graphql\"\n}\n\naction a() {\n  request graphql \"\"\"\n        query {\n          me { name }\n        }\n  \"\"\" on api with variables {\"x\": 1}\n  expect errors [{\"path\": [\"me\"], ...}, ...]\n}\n";
-        let want = "protocol graphql {\n  schema = \"s.graphql\"\n}\n\naction a() {\n  request graphql \"\"\"\n    query {\n      me { name }\n    }\n  \"\"\" on api with variables {\"x\": 1}\n  expect errors [{\"path\": [\"me\"], ...}, ...]\n}\n";
+        let src = "protocol graphql {\n  schema = \"s.graphql\"\n}\n\naction a() {\n  do graphql \"\"\"\n        query {\n          me { name }\n        }\n  \"\"\" on api with variables {\"x\": 1}\n  expect errors [{\"path\": [\"me\"], ...}, ...]\n}\n";
+        let want = "protocol graphql {\n  schema = \"s.graphql\"\n}\n\naction a() {\n  do graphql \"\"\"\n    query {\n      me { name }\n    }\n  \"\"\" on api with variables {\"x\": 1}\n  expect errors [{\"path\": [\"me\"], ...}, ...]\n}\n";
         assert_eq!(fmt(src), want);
         assert_eq!(fmt(want), want);
     }
 
     #[test]
     fn messy_input_becomes_canonical() {
-        let messy = "// A store.\nservice s{port api=1 image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){request http PUT \"/kv/{key}\" on api with body key\nwhen key in a->expect status 200,body \"\"\n// New keys.\notherwise->expect status 201\nafterwards a[key]=key}\ninvariant small{\n// At most one.\ncount(a)<=1\nb>= 0 for each k in a}\n";
-        let want = "// A store.\nservice s {\n  image = \"i\"\n  port api = 1\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  request http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant small {\n  // At most one.\n  count(a) <= 1\n  b >= 0 for each k in a\n}\n";
+        let messy = "// A store.\nservice s{port api=1 image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){do http PUT \"/kv/{key}\" on api with body key\nwhen key in a->expect status 200,body \"\"\n// New keys.\notherwise->expect status 201\nafterwards a[key]=key}\ninvariant small{\n// At most one.\ncount(a)<=1\nb>= 0 for each k in a}\n";
+        let want = "// A store.\nservice s {\n  image = \"i\"\n  port api = 1\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  do http PUT \"/kv/{key}\" on api with body key\n  when key in a -> expect status 200, body \"\"\n  // New keys.\n  otherwise     -> expect status 201\n  afterwards a[key] = key\n}\n\ninvariant small {\n  // At most one.\n  count(a) <= 1\n  b >= 0 for each k in a\n}\n";
         assert_eq!(fmt(messy), want);
         assert_eq!(fmt(want), want);
     }
@@ -815,9 +946,9 @@ mod tests {
 
     #[test]
     fn within_comes_last_and_breaks_first() {
-        let src = "action a() {\nrequest http GET \"/\" on api\nwhen x->expect status 200,within 10ms+1ms*n where n>0\notherwise->{\nexpect within 50ms\nexpect http POST \"/capture\" on \"analytics.test:80\" with body {\"event\": \"created\", \"name\": name}, within 50ms\nexpect http POST \"/capture\" on \"analytics.test:80\" with body {\"event\": \"canvas_created\", \"name\": name, \"size\": 1}, within 50ms\n}\n}\n";
+        let src = "action a() {\ndo http GET \"/\" on api\nwhen x->expect status 200,within 10ms+1ms*n where n>0\notherwise->{\nexpect within 50ms\nexpect http POST \"/capture\" on \"analytics.test:80\" with body {\"event\": \"created\", \"name\": name}, within 50ms\nexpect http POST \"/capture\" on \"analytics.test:80\" with body {\"event\": \"canvas_created\", \"name\": name, \"size\": 1}, within 50ms\n}\n}\n";
         let want = r#"action a() {
-  request http GET "/" on api
+  do http GET "/" on api
   when x    -> expect status 200, within 10ms + 1ms * n where n > 0
   otherwise -> {
     expect within 50ms
@@ -857,10 +988,10 @@ mod tests {
 
     #[test]
     fn events_close_and_for_each_lines() {
-        let src = "action a(s from subs) {\n  close  s\n  afterwards s not in listening\n}\n\naction b() {\n  request http GET \"/\" on api\n  expect status 200\n  expect event on s, data {\"a\": 1}, within 100ms for each s in listening where listening[s] = 1\n  expect end on s for each s in listening\n}\n";
+        let src = "action a(s from subs) {\n  do close  s\n  afterwards s not in listening\n}\n\naction b() {\n  do http GET \"/\" on api\n  expect status 200\n  expect event on s, data {\"a\": 1}, within 100ms for each s in listening where listening[s] = 1\n  expect end on s for each s in listening\n}\n";
         assert_eq!(
             fmt(src),
-            "action a(s from subs) {\n  close s\n  afterwards s not in listening\n}\n\naction b() {\n  request http GET \"/\" on api\n  expect status 200\n  expect event on s, data {\"a\": 1}, within 100ms for each s in listening where listening[s] = 1\n  expect end on s for each s in listening\n}\n"
+            "action a(s from subs) {\n  do close s\n  afterwards s not in listening\n}\n\naction b() {\n  do http GET \"/\" on api\n  expect status 200\n  expect event on s, data {\"a\": 1}, within 100ms for each s in listening where listening[s] = 1\n  expect end on s for each s in listening\n}\n"
         );
     }
 }

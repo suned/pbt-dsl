@@ -185,7 +185,7 @@ fn contradicting_postconditions() {
 fn unknown_port() {
     assert_eq!(
         errors("\"/size\" on api", "\"/size\" on apii"),
-        "kv-store.pbt:37:31: error: `apii` is not a port of the service; the service's ports are `api`\n   |\n37 |   request http GET \"/size\" on apii\n   |                               ^^^^\n"
+        "kv-store.pbt:37:26: error: `apii` is not a port of the service; the service's ports are `api`\n   |\n37 |   do http GET \"/size\" on apii\n   |                          ^^^^\n"
     );
 }
 
@@ -225,10 +225,10 @@ fn backwards_repetition() {
 fn state_in_a_request() {
     assert_eq!(
         errors(
-            "request http GET \"/kv/{key}\" on api",
-            "request http GET \"/kv/{count(store)}\" on api"
+            "do http GET \"/kv/{key}\" on api",
+            "do http GET \"/kv/{count(store)}\" on api"
         ),
-        "kv-store.pbt:24:32: error: `store` cannot be used in a request, which is built from the action's arguments\n   |\n24 |   request http GET \"/kv/{count(store)}\" on api\n   |                                ^^^^^\n"
+        "kv-store.pbt:24:27: error: `store` cannot be used in a request, which is built from the action's arguments\n   |\n24 |   do http GET \"/kv/{count(store)}\" on api\n   |                           ^^^^^\n"
     );
 }
 
@@ -342,7 +342,7 @@ fn any_in_a_request() {
             "with body {\"amount\": amount}",
             "with body {\"amount\": any amount}"
         ),
-        "accounts.pbt:36:74: error: `any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`\n   |\n36 |   request http POST \"/accounts/{id}/deposit\" on api with body {\"amount\": any amount}\n   |                                                                          ^^^^^^^^^^\n"
+        "accounts.pbt:36:69: error: `any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`\n   |\n36 |   do http POST \"/accounts/{id}/deposit\" on api with body {\"amount\": any amount}\n   |                                                                     ^^^^^^^^^^\n"
     );
 }
 
@@ -406,7 +406,7 @@ fn duplicate_json_field() {
 #[test]
 fn nothing_to_choose_at_the_start() {
     assert_eq!(
-        Spec::parse("spec.pbt", "service s {\n  image = \"i\"\n  port api = 1\n}\n\nstate seen = empty set\n\nrandom known = one of seen\n\naction check(x from known) {\n  request http GET \"/{x}\" on api\n  expect status 200\n}\n").expect_err("the specification has a mistake"),
+        Spec::parse("spec.pbt", "service s {\n  image = \"i\"\n  port api = 1\n}\n\nstate seen = empty set\n\nrandom known = one of seen\n\naction check(x from known) {\n  do http GET \"/{x}\" on api\n  expect status 200\n}\n").expect_err("the specification has a mistake"),
         "spec.pbt:10:8: error: no action can be chosen at the start of a test case: every action draws an argument from `earlier` or `one of`, which have nothing to draw yet; give one of them an alternative such as `or text`, or add an action without such arguments\n   |\n10 | action check(x from known) {\n   |        ^^^^^\n"
     );
 }
@@ -416,9 +416,9 @@ fn request_in_an_invariant() {
     assert_eq!(
         accounts_errors(
             "  balances[id] >= 0 for each id in balances\n",
-            "  request http GET \"/accounts\" on api\n"
+            "  do http GET \"/accounts\" on api\n"
         ),
-        "accounts.pbt:92:3: error: an invariant is checked after every action without disturbing the service, so it cannot send a request; to check the service, write an action: `action no_negative_balance() { … }`\n   |\n92 |   request http GET \"/accounts\" on api\n   |   ^^^^^^^\n"
+        "accounts.pbt:92:3: error: an invariant is checked after every action without disturbing the service, so it cannot send a request; to check the service, write an action: `action no_negative_balance() { … }`\n   |\n92 |   do http GET \"/accounts\" on api\n   |   ^^\n"
     );
 }
 
@@ -505,7 +505,7 @@ fn a_time_on_the_wire_without_as() {
 fn a_duration_on_the_wire_without_as() {
     assert_eq!(
         sessions_errors("{\"ttl\": ttl as seconds}", "{\"ttl\": ttl}"),
-        "sessions.pbt:35:58: error: this is a duration, which has no form on the wire of its own; write the form the service uses, such as `ttl as seconds`\n   |\n35 |   request http POST \"/sessions\" on api with body {\"ttl\": ttl}\n   |                                                          ^^^\n"
+        "sessions.pbt:35:53: error: this is a duration, which has no form on the wire of its own; write the form the service uses, such as `ttl as seconds`\n   |\n35 |   do http POST \"/sessions\" on api with body {\"ttl\": ttl}\n   |                                                     ^^^\n"
     );
 }
 
@@ -516,26 +516,51 @@ fn the_wrong_form_after_as() {
             "{\"ttl\": ttl as seconds}",
             "{\"ttl\": ttl as unix seconds}"
         ),
-        "sessions.pbt:35:58: error: `as unix seconds` converts a time, but this is a duration; a duration is written `as seconds`\n   |\n35 |   request http POST \"/sessions\" on api with body {\"ttl\": ttl as unix seconds}\n   |                                                          ^^^^^^^^^^^^^^^^^^^\n"
+        "sessions.pbt:35:53: error: `as unix seconds` converts a time, but this is a duration; a duration is written `as seconds`\n   |\n35 |   do http POST \"/sessions\" on api with body {\"ttl\": ttl as unix seconds}\n   |                                                     ^^^^^^^^^^^^^^^^^^^\n"
     );
 }
 
 #[test]
-fn an_integer_added_to_a_time() {
+fn time_advanced_by_an_integer() {
     assert_eq!(
-        sessions_errors("now becomes now + delay", "now becomes now + 5"),
-        "sessions.pbt:26:26: error: cannot add an integer to a time; an amount of time is a duration, such as `5s`\n   |\n26 |   afterwards now becomes now + 5\n   |                          ^^^^^^^\n"
+        sessions_errors("do clock advance delay", "do clock advance 5"),
+        "sessions.pbt:26:20: error: `do clock advance` moves time by a duration, but this is an integer\n   |\n26 |   do clock advance 5\n   |                    ^\n"
     );
 }
 
 #[test]
-fn an_action_without_a_request_that_changes_the_model() {
+fn a_time_step_that_changes_the_model() {
     assert_eq!(
         sessions_errors(
-            "  afterwards now becomes now + delay\n",
-            "  afterwards now becomes now + delay\n  afterwards lifetime becomes empty map\n"
+            "  do clock advance delay\n",
+            "  do clock advance delay\n  afterwards lifetime becomes empty map\n"
         ),
-        "sessions.pbt:27:3: error: `timestep` sends no request, so it can only set `now`; a change to the model needs a request whose response shows it\n   |\n27 |   afterwards lifetime becomes empty map\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "sessions.pbt:27:3: error: `timestep` moves time, which the service does not answer and the model does not change by; its only line is `do clock advance`\n   |\n27 |   afterwards lifetime becomes empty map\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+    );
+}
+
+#[test]
+fn time_set_by_an_afterwards_line() {
+    assert_eq!(
+        first_lines(&sessions_errors(
+            "  do clock advance delay\n",
+            "  afterwards now becomes now + delay\n"
+        )),
+        [
+            "sessions.pbt:25:8: error: `timestep` has no `do` line; an action starts with the one thing it does, such as `do http GET \"/\" on api` or `do clock advance delay`",
+            "sessions.pbt:25:8: error: `timestep` has no expectation; add an `expect` line",
+            "sessions.pbt:26:14: error: time is moved by an action of its own, `do clock advance <duration>`, not by an `afterwards` line (ADR 0039)",
+        ]
+    );
+}
+
+#[test]
+fn a_request_line_written_before_do() {
+    assert_eq!(
+        first_lines(&sessions_errors("  do http POST", "  request http POST")),
+        [
+            "sessions.pbt:35:3: error: an action's request starts with `do`, as in `do http GET \"/\" on api` (ADR 0039)"
+        ]
     );
 }
 
@@ -661,7 +686,7 @@ fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
         (
             r#"expect data {"deleteProject": project}"#,
             r#"expect data {"deleteProject": project, "deleted": true}"#,
-            "projects.pbt:240:44: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
+            "projects.pbt:255:44: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
         ),
         (
             r#"when viewer in emails -> expect data {"me": {"name": viewer, "email": emails[viewer]}}"#,
@@ -671,7 +696,7 @@ fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
         (
             r#"""query { me { name } }""" on api"#,
             r#"""subscription { me { name } }""" on api"#,
-            "projects.pbt:55:22: error: `subscription` root operation type is not defined",
+            "projects.pbt:55:17: error: `subscription` root operation type is not defined",
         ),
         (
             "  schema = \"schema.graphql\"",
@@ -679,9 +704,9 @@ fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
             "projects.pbt:13:3: error: `endpont` is not a setting of `graphql`; its settings are `endpoint`, `schema`, `subscriptions` and `subscription_endpoint`",
         ),
         (
-            "request graphql",
-            "request grpc",
-            "projects.pbt:46:11: error: unknown protocol `grpc`; the protocols are `request http <METHOD> <path> on <port> [with headers …, body …]`, `request graphql <document> on <port> [with variables …, headers …, init …]`",
+            "do graphql",
+            "do grpc",
+            "projects.pbt:46:6: error: unknown protocol `grpc`; the protocols are `do http <METHOD> <path> on <port> [with headers …, body …]`, `do graphql <document> on <port> [with variables …, headers …, init …]`",
         ),
     ] {
         let lines = projects_first_lines(from, to);
@@ -742,14 +767,14 @@ fn subscription_mistakes() {
             "rooms.pbt:70:25: error: a subscription is named by the framework, so it is bound rather than written, such as `expect subscription any s`",
         ),
         (
-            "  close s\n",
-            "  close s\n  expect data null\n",
+            "  do close s\n",
+            "  do close s\n  expect data null\n",
             "rooms.pbt:142:3: error: `close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
         ),
         (
-            "action unsubscribe(s from subscriptions) {\n  close s",
-            "action unsubscribe(s from room_ids) {\n  close s",
-            "rooms.pbt:141:9: error: `close` ends a subscription, but this is text",
+            "action unsubscribe(s from subscriptions) {\n  do close s",
+            "action unsubscribe(s from room_ids) {\n  do close s",
+            "rooms.pbt:141:12: error: `close` ends a subscription, but this is text",
         ),
         (
             r#"expect event on s, data {"messageChanged": {"id": id, "text": body}}"#,
@@ -805,4 +830,124 @@ fn events_need_a_subscription() {
         ),
         "{lines:#?}"
     );
+}
+
+const FULFILMENT: &str = include_str!("../../../corpus/fulfilment/fulfilment.pbt");
+
+/// The first line of each error after replacing `from` with `to` in fulfilment.pbt (ADR 0038).
+fn fulfilment_first_lines(from: &str, to: &str) -> Vec<String> {
+    errors_in("fulfilment.pbt", FULFILMENT, from, to)
+        .lines()
+        .filter(|l| l.starts_with("fulfilment.pbt:"))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn dependency_mistakes() {
+    Spec::parse("fulfilment.pbt", FULFILMENT).unwrap();
+    let mut wrong = Vec::new();
+    for (from, to, first_line) in [
+        (
+            "imitate sqs on",
+            "imitate sns on",
+            "fulfilment.pbt:20:11: error: unknown imitation `sns`; the imitations are `sqs`",
+        ),
+        (
+            "imitate sqs on \"sqs.test:80\"",
+            "imitate sqs on \"sqs.test\"",
+            "fulfilment.pbt:20:18: error: the service reaches a dependency at `\"<host>:<port>\"`, such as `\"sqs.test:80\"`",
+        ),
+        (
+            "    visibility_timeout = 30s",
+            "    visibility_timeout = 30",
+            "fulfilment.pbt:23:26: error: `visibility_timeout` is a duration, such as `30s`",
+        ),
+        (
+            "    visibility_timeout = 30s",
+            "    visibilty_timeout = 30s",
+            "fulfilment.pbt:23:5: error: `visibilty_timeout` is not a setting of the queue `orders`; its settings are `name`, `fifo`, `visibility_timeout`, `delay`, `receive_wait`, `maximum_message_size`, `retention`, `content_based_deduplication` and `deduplication_scope`",
+        ),
+        (
+            "  queue shipments {\n    name = \"shipments.fifo\"\n    fifo = true",
+            "  queue shipments {\n    name = \"shipments.fifo\"",
+            "fulfilment.pbt:19:12: error: the queue `shipments`'s name ends with `.fifo`, which only a FIFO queue's may; add `fifo = true`",
+        ),
+        (
+            "  queue orders {",
+            "  topic orders {",
+            "fulfilment.pbt:22:3: error: `topic` is neither a setting nor a kind of resource of `sqs`; its settings are `account` and `region`, and its resources `queue`",
+        ),
+        (
+            "  queue orders {",
+            "  queue api {",
+            "fulfilment.pbt:22:9: error: `api` is already a port of the service; a resource and a port cannot share a name",
+        ),
+        (
+            "\"http://{sqs}/000000000000/orders\"",
+            "\"http://{sqss}/000000000000/orders\"",
+            "fulfilment.pbt:12:35: error: `sqss` is neither a port of the service nor a dependency; the service's ports are `api`, and its dependencies `sqs`",
+        ),
+        (
+            "do sqs send any m on orders with body placement",
+            "do sqs sned any m on orders with body placement",
+            "fulfilment.pbt:96:10: error: `sned` is not an operation of `sqs`; its operations are `send` and `deliver`",
+        ),
+        (
+            "do sqs send any m on orders with body placement",
+            "do sqs send any m on order with body placement",
+            "fulfilment.pbt:96:24: error: `order` is not a resource of `sqs`; its resources are `orders` and `shipments`",
+        ),
+        (
+            "do sqs send any m on orders with body placement",
+            "do sqs send any m with body placement",
+            "fulfilment.pbt:96:10: error: `sqs send` acts on one of the dependency's resources, such as `on orders`",
+        ),
+        (
+            "do sqs send any m on orders with body placement",
+            "do sqs send any m on orders",
+            "fulfilment.pbt:96:10: error: `sqs send` needs `with body …`",
+        ),
+        (
+            "do sqs send any m on orders with body placement",
+            "do sqs send m on orders with body placement",
+            "fulfilment.pbt:96:15: error: the message is picked by `sqs`, so it is bound rather than written, such as `any m`",
+        ),
+        (
+            "do sqs send any m on orders with body placement",
+            "do sqs send any m on orders with body placement, groop \"g\"",
+            "fulfilment.pbt:96:52: error: `groop` is not a field of `sqs send`; its fields are `body`, `group` and `deduplication`",
+        ),
+        (
+            "action placement(m from one of placed_order)",
+            "action placement(m from one of placed_order, n from skus)",
+            "fulfilment.pbt:128:10: error: an action that `sqs` delivers to has one argument: what is delivered",
+        ),
+        (
+            "action invalid_message(m from one of others)",
+            "action invalid_message(m from skus)",
+            "fulfilment.pbt:187:18: error: the message `sqs` delivers is its pick; write an argument drawn with `one of <state>`, such as `m` in `action handle(m from one of sent)`, and the action handles what can be drawn as it",
+        ),
+        (
+            "expect deleted true, within 3s",
+            "expect delted true, within 3s",
+            "fulfilment.pbt:188:10: error: `delted` is not a field of the `sqs deliver` response; its fields are `deleted`",
+        ),
+        (
+            "expect sqs send on shipments with body s, group placed_order[m]\n      for each s in placed_shipments[m]",
+            "expect sqs sent on shipments with body s, group placed_order[m]\n      for each s in placed_shipments[m]",
+            "fulfilment.pbt:142:16: error: `sent` is not something `sqs` observes the service doing; it observes `send`",
+        ),
+        (
+            "expect deleted (s in sqs.shipments for each s in placed_shipments[m])",
+            "expect deleted (s in sqs.shipment for each s in placed_shipments[m])",
+            "fulfilment.pbt:141:30: error: `shipment` is not a resource of `sqs`; its resources are `orders` and `shipments`",
+        ),
+    ] {
+        let lines = fulfilment_first_lines(from, to);
+        if lines.first().map(String::as_str) != Some(first_line) {
+            wrong.push(format!("{to:?}:\n  {}", lines.join("\n  ")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

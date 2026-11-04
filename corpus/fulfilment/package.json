@@ -1,0 +1,9 @@
+{
+  "name": "pbt-corpus-fulfilment",
+  "private": true,
+  "description": "A pbt-dsl corpus entry: a warehouse that consumes orders from an SQS queue and sends shipment requests to a FIFO queue, with the AWS SDK for JavaScript v3.",
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-sqs": "^3"
+  }
+}
