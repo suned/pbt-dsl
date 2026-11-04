@@ -214,6 +214,20 @@ starting points, not recommendations.
   time step, with `now` the clock's state, which the framework may also move on its own, as ADR 0037
   allows. When it may (always, only when the specification has a time step, or within a bound it states)
   is decided with the faults of imitated infrastructure.
+- **Alternatives in patterns.** Whether a response's or an effect's pattern can allow one of several
+  values, such as a `status` field that is `"open"` or `"closed"`. `or` cannot be its spelling: it already
+  combines values in a `random` definition and conditions in an expression, which agree and never stand
+  in the same place, but a JSON value in a pattern can be a condition, so `{"ok": a or b}` would be either
+  the condition or two alternatives. A symbol of its own, `|` as in grammars and TypeScript's unions, is
+  the direction discussed for [ADR 0040](adr/0040-make-the-dsl-s-syntax-consistent.md); if it is chosen,
+  `random` definitions and arguments may move to it too, leaving `or` to logic.
+- **Binding the rest of an object.** Whether a pattern can bind the fields it does not name, as
+  JavaScript's `const {id, ...rest} = o` does. `...` already means the rest of the fields: taken from a
+  value when one is built, `{...basics, "shipping": "pickup"}`, and anything at all in a pattern,
+  `{"id": id, ...}`. In a pattern, `...o` with an existing `o` would expect `o`'s fields, so a bare
+  `...rest` would bind or spread depending on whether `rest` is defined, the trap [ADR
+  0040](adr/0040-make-the-dsl-s-syntax-consistent.md) avoids by binding names only with `any` and `new`.
+  The direction discussed: `...any rest`.
 - **Matching text with regular expressions.** Whether `matching /<regex>/`, which draws text in a `random`
   definition, also checks text the service produced. The direction discussed for
   [ADR 0021](adr/0021-effects-in-the-dsl.md): `<text> matching /<regex>/` as a condition, so a value inside

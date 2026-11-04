@@ -48,11 +48,12 @@ jobs:
   `expect end on s, within 100ms for each s in listening where listening[s] = room`.
 
 `for each` binds most loosely, so in `fulfilment.pbt`'s rule it takes the whole `and` to its left, and the
-expectation needs parentheses to keep it inside `expect deleted`. Only the last job is not a value. A
-repeated `expect` line expects one effect for each element, so two equal shipments expect two sends, where
-two equal conditions are one. An `afterwards` line is one of a few forms from which pbt computes the next
-state, not a condition. Neither can be an operation's argument. At the end of a line, `for each` also reads
-as part of the clause before it, here `within 100ms`.
+expectation needs parentheses to keep it inside `expect deleted`. Only the last job is not a value. A repeated
+`expect` line is an expectation of an effect, matched against what the service did: a file or an HTTP line
+matches exactly one effect, so two equal files expect two, where two equal conditions are one (ADR 0021); a
+dependency's line matches every call it describes (ADR 0038). An `afterwards` line is one of a few forms from
+which pbt computes the next state, not a condition. Neither can be an operation's argument. At the end of a
+line, `for each` also reads as part of the clause before it, here `within 100ms`.
 
 [ADR 0031](0031-imitated-dependencies-in-the-dsl.md), proposed, adds `json(v)` and `hmac_sha256(key, text)`
 as function calls.
@@ -156,6 +157,31 @@ something else picks. `any` does two jobs:
   `expect subscription any s` (ADR 0034), the subscription the response opens. Nothing is matched and
   nothing can be constrained, and `send any m` reads as sending some message, drawn at random.
 
+### `where`
+
+`where` does two jobs. After an `expect` line it is a condition the line must meet, on what the line
+bound: `expect status 201, body {"id": any id} where id > 0`, which fails the action when it does not hold.
+After `for each … in` it filters ([ADR 0019](0019-check-invariants-after-every-action.md)):
+`for each s in listening where listening[s] = room` skips the elements for which it does not hold. With
+`for each` blocks around `expect` lines, the two stand a line apart.
+
+### `do close`
+
+Every `do` line names what it acts on, then what it does: `do http GET …`, `do graphql """…"""`,
+`do sqs send …`, `do clock advance …` ([ADR 0039](0039-mark-an-action-s-stimulus-with-do.md)). The one
+exception is `do close s`, which ends a GraphQL subscription (ADR 0034, ADR 0039 option 4b): its first
+word is the operation, and the protocol it belongs to is not named.
+
+### Header patterns
+
+An object in a pattern matches an object with exactly those fields, unless it ends with `...`
+([ADR 0015](0015-syntax-of-the-dsl-version-2.md)). A response's `headers` (HTTP, and GraphQL's, which are
+HTTP's) is an object too, but lists the headers that must be present and allows any others, without `...`.
+[ADR 0031](0031-imitated-dependencies-in-the-dsl.md), proposed, gives the reason for its own header
+patterns: every HTTP client and server adds headers of its own, such as `Date` and `Content-Length`. The
+same braces then mean two things by the field they follow. No corpus specification checks a response's
+headers.
+
 ## Options considered
 
 1. **Operations on values.**
@@ -182,9 +208,10 @@ something else picks. `any` does two jobs:
    - (a) Kept as it is: a trailing `for each` on the line. One line, but the same words as the argument form
      of `[…]`, `sum(…)` and `all(…)`, in the same place at the end, and easily read as part of the line's
      last clause.
-   - (b) `all(…)` around the lines. Wrong for both: `all` is a condition, which counts equal expectations
-     once, and suggests that any condition can follow `afterwards`.
-   - (c) **A block, `for each k in x [where …] { … }`**, before the lines it repeats. The braces show what
+   - (b) `all(…)` around the lines. Wrong for both: `all` is a condition, which an effect line is not, and
+     which counts equal expectations once where a file or an HTTP line counts each; and it suggests that
+     any condition can follow `afterwards`.
+   - (c) **A block, `for each k in x [if …] { … }`**, before the lines it repeats. The braces show what
      repeats, as they show what a rule covers, and several lines share one binding. Three lines where one
      did.
 4. **The preposition before a place.**
@@ -258,16 +285,32 @@ something else picks. `any` does two jobs:
     - (d) Positional with one argument, named with several: `count(store)`,
       `hmac_sha256(key secret, text payload)`. Names where they help, but a call's form then depends on its
       arity, and a user-defined operation passed names that match its parameters repeats them.
+14. **Filtering the elements of `for each`.**
+    - (a) `where`, as now, for both jobs.
+    - (b) **`if`**, as Python's comprehensions filter, `[x for x in xs if c]`, and `where` only for a
+      condition a line must meet. A reader of Python reads it at once.
+    - (c) `such that`. Exact, and two words.
+15. **Ending a subscription.**
+    - (a) `do close s`, as now. Short, and the only `do` line that does not start with what it acts on.
+    - (b) **`do graphql close s`**: the protocol, then its operation, as every other `do` line is. A
+      protocol other than GraphQL with subscriptions has its own `close`.
+16. **A headers pattern.**
+    - (a) Open, as now: the headers listed must be present, others are allowed.
+    - (b) **As every object in a pattern is**: exactly those headers, unless it ends with `...`. One rule
+      for braces in a pattern. Almost every headers pattern will end with `...`, since a server sends
+      headers of its own; the `...` then says so where it is written.
 
 ## Decision
 
-1c, 2c, 3c, 4b, 5c, 6c, 7c, 8b, 9b, 10b, 11c, 12b and 13a, if accepted. This amends ADR 0019's `sum of` and
-its condition on every element, ADR 0020's `as`, the trailing `for each` on effect lines (ADR 0034) and
-`afterwards` lines (ADR 0038), the request line's `on <port>` (ADRs 0012 and 0039), the effect line's `on
-"<host>:<port>"` (ADR 0021), and the `on` of ADR 0038's queue operations and `imitate` line; and the form of
-every `expect` line: the response line (ADRs 0012, 0032, 0033), effect lines (ADR 0021), event lines (ADR
-0034), result lines (ADR 0038), and `within` (ADRs 0021, 0034); the layout `pbt fmt` writes; ADR 0028's
-`expect` line outside every action; and `any` for a handle, in ADR 0034's subscriptions and ADR 0038's sends.
+1c, 2c, 3c, 4b, 5c, 6c, 7c, 8b, 9b, 10b, 11c, 12b, 13a, 14b, 15b and 16b, if accepted. This amends ADR 0019's
+`sum of` and its condition on every element, ADR 0020's `as`, the trailing `for each` on effect lines (ADR
+0034) and `afterwards` lines (ADR 0038), the request line's `on <port>` (ADRs 0012 and 0039), the effect
+line's `on "<host>:<port>"` (ADR 0021), and the `on` of ADR 0038's queue operations and `imitate` line; and
+the form of every `expect` line: the response line (ADRs 0012, 0032, 0033), effect lines (ADR 0021), event
+lines (ADR 0034), result lines (ADR 0038), and `within` (ADRs 0021, 0034); the layout `pbt fmt` writes; ADR
+0028's `expect` line outside every action; and `any` for a handle, in ADR 0034's subscriptions and ADR 0038's
+sends; and `where` as the filter of `for each` (ADR 0019 and later records); `do close` (ADR 0039); and the
+open headers pattern (`docs/language.md`, since ADR 0033's implementation).
 
 ### Operations on values are function calls
 
@@ -280,21 +323,24 @@ every `expect` line: the response line (ADRs 0012, 0032, 0033), effect lines (AD
   mistake in the specification, and a time or a duration in a JSON value, a path or interpolated text
   needs one of them. Later forms, such as milliseconds or ISO 8601 text, are further functions.
 - **`sum(<integer> for each k in x)`** adds the integers, in place of `sum of <integer> for each k in x`.
-  Its argument is written as the list form `[<expr> for each k in x]` is, with the same `where`:
-  `sum(balances[k] for each k in balances where k != id)`. The parentheses end the sum, so
+  Its argument is written as the list form `[<expr> for each k in x]` is, with the same filter:
+  `sum(balances[k] for each k in balances if k != id)`. The parentheses end the sum, so
   `sum(width[n] * height[n] for each n in width) + w * h > 4194304` says what it means.
 - **`all(<condition> for each k in x)`** holds when the condition holds for every key, element or list
-  element, with the same `where`, in place of `<condition> for each k in x`. It is written so wherever a
+  element, with the same filter, in place of `<condition> for each k in x`. It is written so wherever a
   condition is: an invariant, a rule, an expectation. `all` of nothing holds.
-- **`<expr> for each k in x [where …]`** is the one argument form, written inside `[…]`, `sum(…)` and
+- **`<expr> for each k in x [if …]`** is the one argument form, written inside `[…]`, `sum(…)` and
   `all(…)` and nowhere else in an expression. The brackets show what it covers, so ADR 0019's rule that
   `for each` binds most loosely goes away, and so does its rule that the collection after `in` is a name
   without operators.
-- **`for each k in x [where …] { … }` repeats the lines in its braces** once for each key, element or list
+- **`for each k in x [if …] { … }` repeats the lines in its braces** once for each key, element or list
   element that meets the condition, with it bound to `k` in those lines. It holds `expect` and `afterwards`
   lines, and stands wherever they may: in an action, or in a rule's block. Its meaning is that of ADR
   0019's and later records' trailing `for each`, which is no longer a form: each repeated `expect` line
-  expects its own effect, and each `afterwards` line sets its own part of the state.
+  is matched as a line written out would be, and each `afterwards` line sets its own part of the state.
+- **`if <condition>` filters** the elements of `for each`, in every form: `[…]`, `sum(…)`, `all(…)` and a
+  block. **`where`** is only a condition a line must meet, after an `expect` line, on what it bound.
+  `where` after `for each … in` is reported with a message that names `if`.
 - **`as` is no longer a keyword**, and `sum of` and the bare condition on every element no longer forms.
   The parser reports each with a message that names the new form.
 - **A built-in's name stays free** for a state, an argument or a bound value, as ADR 0020 kept `seconds`
@@ -318,6 +364,20 @@ every `expect` line: the response line (ADRs 0012, 0032, 0033), effect lines (AD
 - **`at`** an address something listens at: `imitate <imitation> at "<host>:<port>"`.
 - A later operation of a dependency, or of the clock, takes the word that fits it by the same rule.
 - The parser reports `on` where another word belongs, with a message that names it.
+
+### A headers pattern is an object pattern
+
+- **A `headers` pattern matches as any object in a pattern does**: exactly the headers it lists, unless it
+  ends with `...`, as in `headers {"Location": "/orders/{any id}", ...}`. Names are still matched without
+  regard to case, and values are text patterns, as now. This holds wherever headers are matched: a
+  response's, and, if ADR 0031 is accepted, a call's to an imitation.
+- Headers sent, after `with headers`, are unchanged: they are added to those the framework sends.
+
+### `do graphql close`
+
+- **`do graphql close <handle>`** ends a subscription, in place of `do close <handle>`, with ADR 0034's
+  meaning. It has no `to`: the handle is the subscription's, and so is its connection. `do close` is
+  reported with a message that names the new form.
 
 ### Every `expect` line has a head
 
@@ -455,7 +515,7 @@ action delete_room(viewer from viewers, room from room_ids) {
   …
   otherwise                  -> {
     expect response with data {"deleteRoom": true}
-    for each s in listening where listening[s] = room {
+    for each s in listening if listening[s] = room {
       expect end on s within 100ms
     }
     afterwards room not in owner
@@ -536,6 +596,8 @@ dependency sqs {
 - Every `expect` line reads the same way, head first, and says what it checks; what a line is no longer
   depends on its place. A response line grows by `response with`: 126 in the corpus.
 - A comma means one thing, the next item of a list.
+- Braces in a pattern mean one thing, whatever field they follow; a headers pattern gains `...`.
+- `where` means one thing, a condition a line must meet; `if` filters, as it does in Python.
 - This settles the open question on addressing services, which is removed from `docs/open-questions.md`
   when the record is accepted, apart from whether port names stay in the `service` block, which belongs
   to naming values.
@@ -550,9 +612,9 @@ dependency sqs {
 - Corpus specifications change mechanically, in the same change as the parser: `sessions.pbt` (four
   conversions and an invariant), `accounts.pbt` (an invariant and a sum), `canvases.pbt` and `orders.pbt` (a
   sum each), `projects.pbt` (an invariant), `fulfilment.pbt` (a rule's condition, two expectations and four
-  repeated lines) and `rooms.pbt` (three repeated lines); and in every file, the prepositions of the request
-  lines, five effect lines to an address, nine queue lines and the `imitate` line; every response and result
-  line; the file, connection and event lines; and every `within`. `fulfilment.pbt`, `orders.pbt`,
-  `projects.pbt` and `rooms.pbt` lose their line outside every action.
+  repeated lines) and `rooms.pbt` (three repeated lines, filtered with `if`, and `do graphql close`); and in
+  every file, the prepositions of the request lines, five effect lines to an address, nine queue lines and the
+  `imitate` line; every response and result line; the file, connection and event lines; and every `within`.
+  `fulfilment.pbt`, `orders.pbt`, `projects.pbt` and `rooms.pbt` lose their line outside every action.
 - `docs/language.md` is updated in the same change. ADRs 0012, 0019, 0020, 0021, 0028, 0034, 0038 and 0039
   keep their old forms, as they are immutable; their status lines note this amendment once it is accepted.
