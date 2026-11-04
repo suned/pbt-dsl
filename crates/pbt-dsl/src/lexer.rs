@@ -33,6 +33,8 @@ pub enum Tok {
     Colon,
     /// `...`, the rest of a JSON object.
     Ellipsis,
+    /// `.`, between a dependency and one of its resources (ADR 0038).
+    Dot,
     Eq,
     Ne,
     Lt,
@@ -210,6 +212,7 @@ impl Lexer<'_> {
                             self.bump();
                             Tok::Ellipsis
                         }
+                        '.' => Tok::Dot,
                         '=' => Tok::Eq,
                         '!' if self.peek() == Some('=') => {
                             self.bump();

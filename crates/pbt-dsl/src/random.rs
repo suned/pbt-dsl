@@ -729,7 +729,7 @@ mod tests {
     #[test]
     fn invalid_changes_one_place() {
         let defs = defs(
-            "service s { image = \"i\" port api = 1 }\nrandom items = {\"sku\": text matching /[A-Z]{3}/, \"n\": integer between 1 and 9}\nrandom xs = list of items unique by \"sku\" with length between 1 and 3\naction a(x from xs) { request http POST \"/\" on api with body x\n expect status 200 }\n",
+            "service s { image = \"i\" port api = 1 }\nrandom items = {\"sku\": text matching /[A-Z]{3}/, \"n\": integer between 1 and 9}\nrandom xs = list of items unique by \"sku\" with length between 1 and 3\naction a(x from xs) { do http POST \"/\" on api with body x\n expect status 200 }\n",
         );
         let state = no_state();
         let sources = Sources {

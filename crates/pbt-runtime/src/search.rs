@@ -19,6 +19,9 @@ pub enum Kind {
     /// Not a violation by the SUT: the specification contradicts itself or cannot be evaluated in this
     /// test case. It is shrunk like a violation, so that the case that shows it is small.
     Specification,
+    /// Not a violation of the specification either: the SUT used imitated infrastructure outside what its
+    /// imitation implements (ADR 0037).
+    Imitation,
 }
 
 impl Kind {
@@ -30,6 +33,7 @@ impl Kind {
             Kind::Resource => "resource",
             Kind::Timeout => "timeout",
             Kind::Specification => "specification",
+            Kind::Imitation => "imitation",
         }
     }
 }

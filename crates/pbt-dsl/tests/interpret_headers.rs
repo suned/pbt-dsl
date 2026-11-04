@@ -20,7 +20,7 @@ impl Handler for Ok {
 
 fn run(expect: &str) -> RunResult {
     let src = format!(
-        "service s {{\n  image = \"i\"\n  port api = 1\n}}\n\naction get() {{\n  request http GET \"/\" on api with headers {{\"Accept\": \"text/plain\"}}\n  {expect}\n}}\n"
+        "service s {{\n  image = \"i\"\n  port api = 1\n}}\n\naction get() {{\n  do http GET \"/\" on api with headers {{\"Accept\": \"text/plain\"}}\n  {expect}\n}}\n"
     );
     let spec = Spec::parse("s.pbt", &src).unwrap_or_else(|e| panic!("{e}"));
     let config = Config {

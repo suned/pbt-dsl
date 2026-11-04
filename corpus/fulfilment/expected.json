@@ -1,0 +1,466 @@
+{
+  "service": "fulfilment",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "duplicate-reserve": {
+      "description": "A placement delivered again for an order that is already reserved takes its stock again, so a message delivered twice reserves the order twice. Its shipments are sent again too, and the FIFO queue drops them as duplicates, so only the stock shows it.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "a",
+          "quantity": 2
+        },
+        {
+          "op": "send",
+          "id": "m0",
+          "body": {
+            "type": "placed",
+            "order": "o",
+            "lines": [
+              {
+                "sku": "a",
+                "quantity": 1
+              }
+            ]
+          }
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0"
+            }
+          ]
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0"
+            }
+          ]
+        },
+        {
+          "op": "get_stock",
+          "sku": "a"
+        }
+      ],
+      "failure": {
+        "step": 4,
+        "expected": {
+          "status": 200,
+          "body": {
+            "sku": "a",
+            "available": 1
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "sku": "a",
+            "available": 0
+          }
+        }
+      }
+    },
+    "cancel-before-place": {
+      "description": "A cancellation for an order the service has not seen is dropped instead of remembered, which holds only while the queue delivers a placement before its cancellation, as a standard queue usually does but does not promise. The placement that arrives later is applied.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "send",
+          "id": "m0",
+          "body": {
+            "type": "cancelled",
+            "order": "o"
+          }
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0"
+            }
+          ]
+        },
+        {
+          "op": "get_order",
+          "order": "o"
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 200,
+          "body": {
+            "id": "o",
+            "status": "cancelled"
+          }
+        },
+        "observed": {
+          "status": 404,
+          "body": {
+            "error": "not_found"
+          }
+        }
+      }
+    },
+    "first-of-batch": {
+      "description": "Only the first message of a batch is applied, and every message of the batch is deleted, which holds only while each receive returns one message, as it usually does when messages arrive one at a time.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "send",
+          "id": "m0",
+          "body": {
+            "type": "placed",
+            "order": "o",
+            "lines": [
+              {
+                "sku": "a",
+                "quantity": 1
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "id": "m1",
+          "body": {
+            "type": "placed",
+            "order": "p",
+            "lines": [
+              {
+                "sku": "a",
+                "quantity": 1
+              }
+            ]
+          }
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0"
+            },
+            {
+              "id": "m1"
+            }
+          ]
+        },
+        {
+          "op": "get_order",
+          "order": "p"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "status": 200,
+          "body": {
+            "id": "p",
+            "status": "rejected"
+          }
+        },
+        "observed": {
+          "status": 404,
+          "body": {
+            "error": "not_found"
+          }
+        }
+      }
+    },
+    "delete-before-send": {
+      "description": "Messages are deleted as soon as they are received, before they are applied, so when the shipments queue fails both attempts to send an order's shipments, the order is never delivered again and its shipments are lost.",
+      "violation": "effect",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "a",
+          "quantity": 1
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0",
+              "body": {
+                "type": "placed",
+                "order": "o",
+                "lines": [
+                  {
+                    "sku": "a",
+                    "quantity": 1
+                  }
+                ]
+              }
+            }
+          ],
+          "sends": [
+            "500",
+            "500"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "deleted": [],
+          "shipments": [],
+          "receiving": true
+        },
+        "observed": {
+          "deleted": [
+            "m0"
+          ],
+          "shipments": [],
+          "receiving": true
+        }
+      }
+    },
+    "failed-entries-ignored": {
+      "description": "A SendMessageBatch answered with 200 is taken as every entry sent, though entries listed in Failed were not, so a shipment that fails alone is lost.",
+      "violation": "effect",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "a",
+          "quantity": 1
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0",
+              "body": {
+                "type": "placed",
+                "order": "o",
+                "lines": [
+                  {
+                    "sku": "a",
+                    "quantity": 1
+                  }
+                ]
+              }
+            }
+          ],
+          "sends": [
+            "fail:0"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "deleted": [
+            "m0"
+          ],
+          "shipments": [
+            {
+              "order": "o",
+              "sku": "a",
+              "quantity": 1
+            }
+          ],
+          "receiving": true
+        },
+        "observed": {
+          "deleted": [
+            "m0"
+          ],
+          "shipments": [],
+          "receiving": true
+        }
+      }
+    },
+    "skip-seen-messages": {
+      "description": "A message whose id the service has received before is deleted without being applied, on the assumption that any delivery again is a duplicate. When the first delivery could not send its shipments, the delivery again after the visibility timeout is the retry, and its shipments are lost.",
+      "violation": "effect",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "a",
+          "quantity": 1
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0",
+              "body": {
+                "type": "placed",
+                "order": "o",
+                "lines": [
+                  {
+                    "sku": "a",
+                    "quantity": 1
+                  }
+                ]
+              }
+            }
+          ],
+          "sends": [
+            "500",
+            "500"
+          ]
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0"
+            }
+          ]
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "deleted": [
+            "m0"
+          ],
+          "shipments": [
+            {
+              "order": "o",
+              "sku": "a",
+              "quantity": 1
+            }
+          ],
+          "receiving": true
+        },
+        "observed": {
+          "deleted": [
+            "m0"
+          ],
+          "shipments": [],
+          "receiving": true
+        }
+      }
+    },
+    "content-dedup": {
+      "description": "A shipment's deduplication id is its SKU and quantity rather than its order and line, so the FIFO queue drops the shipment of a second order for the same quantity of the same SKU within five minutes.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "a",
+          "quantity": 2
+        },
+        {
+          "op": "send",
+          "id": "m0",
+          "body": {
+            "type": "placed",
+            "order": "o",
+            "lines": [
+              {
+                "sku": "a",
+                "quantity": 1
+              }
+            ]
+          }
+        },
+        {
+          "op": "send",
+          "id": "m1",
+          "body": {
+            "type": "placed",
+            "order": "p",
+            "lines": [
+              {
+                "sku": "a",
+                "quantity": 1
+              }
+            ]
+          }
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0"
+            },
+            {
+              "id": "m1"
+            }
+          ]
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "deleted": [
+            "m0",
+            "m1"
+          ],
+          "shipments": [
+            {
+              "order": "o",
+              "sku": "a",
+              "quantity": 1
+            },
+            {
+              "order": "p",
+              "sku": "a",
+              "quantity": 1
+            }
+          ],
+          "receiving": true
+        },
+        "observed": {
+          "deleted": [
+            "m0",
+            "m1"
+          ],
+          "shipments": [
+            {
+              "order": "o",
+              "sku": "a",
+              "quantity": 1
+            }
+          ],
+          "receiving": true
+        }
+      }
+    },
+    "poison-stops-consumer": {
+      "description": "A message whose body is not JSON throws out of the consumer's loop, so the service never deletes it and never receives another message.",
+      "violation": "timeout",
+      "minimal_case": [
+        {
+          "op": "send",
+          "id": "m0",
+          "text": "x"
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            {
+              "id": "m0"
+            }
+          ]
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "deleted": [
+            "m0"
+          ],
+          "shipments": [],
+          "receiving": true
+        },
+        "observed": {
+          "deleted": [],
+          "shipments": [],
+          "receiving": false
+        }
+      }
+    }
+  }
+}

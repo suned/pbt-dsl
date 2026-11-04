@@ -15,6 +15,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`deposits`](deposits/SPEC.md) | a third-party dependency imitated from its contract: answers that matter, idempotency, faults, signed webhooks delivered at least once and in any order, a destination that is only allowed | Python (stdlib) |
 | [`projects`](projects/SPEC.md) | a GraphQL API: aliases, partial data with errors at a path, errors that leave `data` unchanged, nested fields of a mutation's result, error codes, HTTP status and an `Authorization` header | Node, Apollo Server |
 | [`rooms`](rooms/SPEC.md) | GraphQL subscriptions held open across actions: who may subscribe, events caused by other actions, delivery to exactly the right subscriptions, closing and ending | Node, Apollo Server, graphql-ws |
+| [`fulfilment`](fulfilment/SPEC.md) | infrastructure the framework imitates: an SQS queue that delivers at least once, in any order and in batches, a FIFO queue that deduplicates, calls and batch entries that fail, visibility timeouts, bodies that are not JSON | Node, AWS SDK v3 |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -57,6 +58,20 @@ and mutation correctly, and shows only in a subscription: one that should have b
 missing, sent twice, sent after closing, or with stale data, or a subscription that never ends. Its
 packages are installed as `projects`' are. The framework reads subscriptions itself, so its bugs are
 caught with plain processes too.
+
+`fulfilment` uses infrastructure the framework imitates: SQS
+([ADR 0025](../docs/adr/0025-control-the-service-s-infrastructure-within-its-contract.md),
+[ADR 0037](../docs/adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) and
+[ADR 0038](../docs/adr/0038-imitated-infrastructure-in-the-dsl.md)). Every one of its bugs passes the happy path, where each message is delivered once, alone and in
+order, and every call to SQS succeeds. Each shows only when SQS does something else its contract allows: a
+message delivered twice, out of order, in a batch, or again after its visibility timeout; a send, or one
+entry of a batch, that fails; a FIFO queue that drops a duplicate; or a body that is not JSON. The service
+uses the real AWS SDK for JavaScript v3, and finds SQS and its queues through its environment, so that the imitation is
+checked against the requests an SDK sends. Its packages are installed as `projects`' are. Its self-check
+stands in for SQS with a local server that speaks the SDK's JSON protocol and answers each call as the
+step says. The imitation runs on the host, so its bugs are caught with plain processes too. Three of them,
+`delete-before-send`, `failed-entries-ignored` and `skip-seen-messages`, need calls that fail, which wait
+for the record on faults; the acceptance tests leave them out.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

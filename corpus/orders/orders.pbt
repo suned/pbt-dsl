@@ -42,7 +42,7 @@ random ids = one of placed or integer between 1 and 1000
 expect status any code where code < 500
 
 action create(order from orders or invalid orders) {
-  request http POST "/orders" on api with body order
+  do http POST "/orders" on api with body order
   when order not in orders -> expect status 400, body {"error": "invalid_request"}
   otherwise                -> {
     expect status 201, body {"id": any id, "status": "open", "total": any total}
@@ -53,13 +53,13 @@ action create(order from orders or invalid orders) {
 }
 
 action get(id from ids) {
-  request http GET "/orders/{id}" on api
+  do http GET "/orders/{id}" on api
   when id in placed -> expect status 200, body placed[id]
   otherwise         -> expect status 404, body {"error": "not_found"}
 }
 
 action cancel(id from ids) {
-  request http POST "/orders/{id}/cancel" on api
+  do http POST "/orders/{id}/cancel" on api
   when id not in placed                   -> expect status 404, body {"error": "not_found"}
   when placed[id]["status"] = "cancelled" -> expect status 409, body {"error": "already_cancelled"}
   otherwise                               -> {
@@ -69,7 +69,7 @@ action cancel(id from ids) {
 }
 
 action list() {
-  request http GET "/orders" on api
+  do http GET "/orders" on api
   expect status 200, body {
     "orders": [
       {"id": id, "status": placed[id]["status"], "total": placed[id]["total"]} for each id in placed

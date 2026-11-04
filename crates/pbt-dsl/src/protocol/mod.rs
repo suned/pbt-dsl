@@ -106,7 +106,7 @@ pub struct SessionDeclaration {
 impl Declaration {
     /// The protocol's request line, as messages show it.
     pub fn form(&self) -> String {
-        let mut s = format!("request {}", self.name);
+        let mut s = format!("do {}", self.name);
         for part in &self.head {
             s.push(' ');
             match part {

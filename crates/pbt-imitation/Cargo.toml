@@ -1,0 +1,9 @@
+[package]
+name = "pbt-imitation"
+description = "The interface an imitation of infrastructure implements, which the framework drives (ADR 0037, 0038)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"

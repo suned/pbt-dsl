@@ -161,6 +161,8 @@ crates/
   pbt/               the `pbt` command and the library behind `pbt run` (ADR 0014)
   pbt-dsl/           the specification language: parser, checker, interpreter, formatter, protocol adapters
   pbt-http/          HTTP/1.1 as a codec in both directions, used by the `http` protocol adapter
+  pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037)
+  pbt-sqs/           Amazon SQS, imitated against that interface only
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
@@ -182,6 +184,7 @@ corpus/              reference services with planted bugs, the framework's accep
   deposits/          deposits paid through a payment provider with webhooks (Python); its bugs need an imitated dependency, not yet specified
   projects/          projects and tasks over GraphQL (Node, Apollo Server), specified in projects.pbt; its bugs need GraphQL's data and errors
   rooms/             chat rooms over GraphQL (Node, Apollo Server, graphql-ws), specified in rooms.pbt; its bugs show only in subscriptions
+  fulfilment/        a warehouse fed by an SQS queue (Node, AWS SDK v3), specified in fulfilment.pbt; its bugs need an imitated queue
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

@@ -9,13 +9,15 @@
 //! - it accepts connections to the endpoints it is given: for one with a protocol it reads one request
 //!   and answers it, both through the protocol's adapter (ADR 0026), and for any other it reads until the
 //!   guest closes its side;
+//! - it forwards connections to an endpoint with a host address to that address, byte for byte: an imitated
+//!   dependency listening on the host (ADR 0038). They are not effects, so they are not logged;
 //! - it answers connections to mocks, by address, with a fixed reply (the virtualization tests' mocks).
 //!
 //! Connections anywhere else are refused.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,6 +75,9 @@ pub struct Endpoint {
     /// How the guest's requests to it are read and answered, when it speaks a protocol the framework
     /// reads: one request, and its answer. Without one, what the guest sends is read until it closes.
     pub server: Option<Arc<dyn Server>>,
+    /// Where on the host its connections are forwarded to, for an imitated dependency (ADR 0038), in place
+    /// of `server`.
+    pub forward: Option<SocketAddr>,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -81,6 +86,7 @@ impl std::fmt::Debug for Endpoint {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("server", &self.server.is_some())
+            .field("forward", &self.forward)
             .finish()
     }
 }
@@ -208,6 +214,62 @@ enum Serve {
     Request(Arc<dyn Server>),
     /// Read until the guest closes its side, then close.
     Bytes,
+    /// Pass bytes both ways between the guest and a connection on the host, until both have closed.
+    Forward(Forwarded),
+}
+
+/// A connection forwarded to the host, with what is still to be passed on each way.
+struct Forwarded {
+    stream: TcpStream,
+    to_host: Vec<u8>,
+    to_guest: Vec<u8>,
+    host_closed: bool,
+    guest_closed: bool,
+}
+
+impl Forwarded {
+    /// Passes on what each side has sent; whether both sides are done.
+    fn pump(&mut self, socket: &mut tcp::Socket) -> bool {
+        while socket.can_recv() {
+            let _ = socket.recv(|data| {
+                self.to_host.extend_from_slice(data);
+                (data.len(), ())
+            });
+        }
+        if !self.to_host.is_empty() {
+            match self.stream.write(&self.to_host) {
+                Ok(n) => {
+                    self.to_host.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => self.host_closed = true,
+            }
+        }
+        if !self.guest_closed && socket.state() == tcp::State::CloseWait && self.to_host.is_empty()
+        {
+            self.guest_closed = true;
+            let _ = self.stream.shutdown(std::net::Shutdown::Write);
+        }
+        let mut buf = [0; 16384];
+        while !self.host_closed && self.to_guest.len() < 65536 {
+            match self.stream.read(&mut buf) {
+                Ok(0) => self.host_closed = true,
+                Ok(n) => self.to_guest.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => self.host_closed = true,
+            }
+        }
+        if !self.to_guest.is_empty()
+            && socket.can_send()
+            && let Ok(n) = socket.send_slice(&self.to_guest)
+        {
+            self.to_guest.drain(..n);
+        }
+        if self.host_closed && self.to_guest.is_empty() {
+            socket.close();
+        }
+        self.host_closed && self.to_guest.is_empty() && !socket.is_active()
+    }
 }
 
 /// A connection the gateway accepted, from listen to close.
@@ -323,18 +385,24 @@ fn run(
                         endpoints
                             .iter()
                             .find(|e| e.host == host && e.port == dest.port())
-                            .map(|e| match &e.server {
-                                Some(server) => Serve::Request(server.clone()),
-                                None => Serve::Bytes,
+                            .and_then(|e| match (&e.forward, &e.server) {
+                                (Some(to), _) => forward(*to).map(Serve::Forward),
+                                (None, Some(server)) => Some(Serve::Request(server.clone())),
+                                (None, None) => Some(Serve::Bytes),
                             })
                     };
-                    log.connections.push(Connection {
-                        destination: format!("{host}:{}", dest.port()),
-                        received: Received::Refused,
-                        opened,
-                        complete: serve.is_none().then_some(opened),
-                    });
-                    let entry = log.connections.len() - 1;
+                    // A forwarded connection is not an effect of the service's (ADR 0038).
+                    let entry = if matches!(serve, Some(Serve::Forward(_))) {
+                        usize::MAX
+                    } else {
+                        log.connections.push(Connection {
+                            destination: format!("{host}:{}", dest.port()),
+                            received: Received::Refused,
+                            opened,
+                            complete: serve.is_none().then_some(opened),
+                        });
+                        log.connections.len() - 1
+                    };
                     // Listen just before the SYN reaches the stack, so that the connection finds a
                     // listening socket. Without one, the stack refuses it.
                     if let Some(serve) = serve {
@@ -388,6 +456,12 @@ fn run(
             {
                 listening.remove(&conn.destination);
             }
+            if let Serve::Forward(f) = &mut conn.serve {
+                if socket.state() != tcp::State::Listen && f.pump(socket) {
+                    finished.push(handle);
+                }
+                continue;
+            }
             while socket.can_recv() {
                 let _ = socket.recv(|data| {
                     conn.read.extend_from_slice(data);
@@ -432,6 +506,21 @@ fn run(
         }
         iface.poll(now(), &mut device, &mut sockets);
     }
+}
+
+/// A connection to `to` on the host, to forward a guest's connection to; `None` when nothing listens there,
+/// so that the guest's is refused.
+fn forward(to: SocketAddr) -> Option<Forwarded> {
+    let stream = TcpStream::connect_timeout(&to, Duration::from_secs(1)).ok()?;
+    stream.set_nonblocking(true).ok()?;
+    let _ = stream.set_nodelay(true);
+    Some(Forwarded {
+        stream,
+        to_host: Vec::new(),
+        to_guest: Vec::new(),
+        host_closed: false,
+        guest_closed: false,
+    })
 }
 
 /// The answer to a DNS query: for an `A` question, an address of the gateway's own for the name; for any

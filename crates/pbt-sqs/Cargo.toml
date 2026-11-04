@@ -1,0 +1,11 @@
+[package]
+name = "pbt-sqs"
+description = "Amazon SQS, imitated over the AWS JSON 1.0 protocol, written against pbt-imitation only (ADR 0037)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pbt-imitation = { path = "../pbt-imitation" }
+serde_json = "1"
+md-5 = "0.10"

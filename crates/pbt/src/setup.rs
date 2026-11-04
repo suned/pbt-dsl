@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pbt_dsl::{Ports, ServiceConfig, Spec};
+use pbt_dsl::{Names, Ports, ServiceConfig, Spec};
 use pbt_runner::{Launch, Process};
 
 use crate::RunOptions;
@@ -113,18 +113,32 @@ fn process<'a>(
         } else {
             service.port_numbers()
         };
-        let mut argv = service.command(&ports).expect("checked above");
+        // The imitated dependencies listen before the service starts, which may use them at once
+        // (ADR 0038).
+        let infra = spec.start_infra().unwrap_or_else(|e| {
+            std::panic::panic_any(SetupFailure(format!(
+                "the imitated dependencies could not be started: {e}"
+            )))
+        });
+        let names = Names {
+            dependencies: infra
+                .as_ref()
+                .map(|i| spec.dependency_addresses(i))
+                .unwrap_or_default(),
+            ports,
+        };
+        let mut argv = service.command(&names).expect("checked above");
         argv.extend(extra.iter().cloned());
         let launch = Launch {
             argv,
             cwd: cwd.clone(),
-            env: service.env(&ports),
-            port: ports[&service.ports[0].0],
+            env: service.env(&names),
+            port: names.ports[&service.ports[0].0],
             ready_timeout: service.ready_timeout,
         };
         let process = Process::start(&launch)
             .unwrap_or_else(|e| std::panic::panic_any(SetupFailure(e.to_string())));
-        spec.ports(Box::new(process))
+        spec.ports_with(Box::new(process), infra)
     };
     Ok((
         Box::new(factory),
@@ -187,8 +201,17 @@ fn vm<'a>(
     let image = pbt_image::prepare(&pinned, "linux/arm64", &layers, &cache.join("images"))
         .map_err(|e| setup(format!("image {pinned}: {e}")))?;
 
-    let ports = service.port_numbers();
-    let mut argv = service.command(&ports).unwrap_or_else(|| image.cmd.clone());
+    // In a VM, the service reaches a dependency where the specification says, which the VM's network
+    // forwards to its imitation on the host (ADR 0038).
+    let names = Names {
+        ports: service.port_numbers(),
+        dependencies: spec
+            .dependencies()
+            .iter()
+            .map(|d| (d.name.clone(), format!("{}:{}", d.host, d.port)))
+            .collect(),
+    };
+    let mut argv = service.command(&names).unwrap_or_else(|| image.cmd.clone());
     argv.extend(options.extra_args.iter().cloned());
     if argv.is_empty() {
         return Err(SetupError::Spec(format!(
@@ -197,7 +220,7 @@ fn vm<'a>(
         )));
     }
     let mut env: Vec<String> = image.env.clone();
-    for (name, value) in service.env(&ports) {
+    for (name, value) in service.env(&names) {
         env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != name);
         env.push(format!("{name}={value}"));
     }
@@ -249,6 +272,7 @@ fn vm<'a>(
             server: d
                 .http
                 .then(|| pbt_dsl::server("http").expect("http is built in")),
+            forward: None,
         })
         .collect();
     let factory = move || {
@@ -256,11 +280,29 @@ fn vm<'a>(
         let fail = |e: std::io::Error| -> ! {
             std::panic::panic_any(SetupFailure(format!("restore {}: {e}", state.display())))
         };
-        let mut vm = pbt_vm::Vm::restore(&config, state, Vec::new(), endpoints.clone())
-            .unwrap_or_else(|e| fail(e));
+        // Each test case's imitated dependencies listen on ports of their own, which the VM's network
+        // forwards to. The service, saved while it started, finds them when it next connects.
+        let infra = spec.start_infra().unwrap_or_else(|e| {
+            std::panic::panic_any(SetupFailure(format!(
+                "the imitated dependencies could not be started: {e}"
+            )))
+        });
+        let mut endpoints = endpoints.clone();
+        if let Some(infra) = &infra {
+            for (i, d) in spec.dependencies().iter().enumerate() {
+                endpoints.push(pbt_vm::Endpoint {
+                    host: d.host.clone(),
+                    port: d.port,
+                    server: None,
+                    forward: Some(infra.addr(i)),
+                });
+            }
+        }
+        let mut vm =
+            pbt_vm::Vm::restore(&config, state, Vec::new(), endpoints).unwrap_or_else(|e| fail(e));
         // What the service did while it started is not an effect of the first request (ADR 0021).
         pbt_runner::Sut::effects(&mut vm).unwrap_or_else(|e| fail(e));
-        spec.ports(Box::new(vm))
+        spec.ports_with(Box::new(vm), infra)
     };
     Ok((
         Box::new(factory),

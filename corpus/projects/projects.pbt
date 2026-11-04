@@ -43,7 +43,7 @@ random task_ids = one of made_tasks or "none"
 expect status any code where code < 500
 
 action me(viewer from viewers) {
-  request graphql """query { me { name email } }""" on api with headers {
+  do graphql """query { me { name email } }""" on api with headers {
     "Authorization": "Bearer {viewer}",
   }
   when viewer in emails -> expect data {"me": {"name": viewer, "email": emails[viewer]}}
@@ -52,12 +52,12 @@ action me(viewer from viewers) {
 
 // A request without the header is refused before it is executed.
 action anonymous() {
-  request graphql """query { me { name } }""" on api
+  do graphql """query { me { name } }""" on api
   expect status 401, errors [{"extensions": {"code": "UNAUTHENTICATED"}, ...}]
 }
 
 action set_email(viewer from viewers, email from email_texts or invalid email_texts) {
-  request graphql """
+  do graphql """
     mutation($email: String!) {
       setEmail(email: $email) { name email }
     }
@@ -73,7 +73,7 @@ action set_email(viewer from viewers, email from email_texts or invalid email_te
 }
 
 action create_project(viewer from viewers, name from project_names) {
-  request graphql """
+  do graphql """
     mutation($name: String!) {
       createProject(name: $name) { id name owner { name } openTasks }
     }
@@ -91,7 +91,7 @@ action create_project(viewer from viewers, name from project_names) {
 
 // A name of the wrong length is refused by the service, a value that is not text by Apollo.
 action create_project_invalid(viewer from viewers, name from invalid project_names) {
-  request graphql """
+  do graphql """
     mutation($name: String!) {
       createProject(name: $name) { id }
     }
@@ -101,7 +101,7 @@ action create_project_invalid(viewer from viewers, name from invalid project_nam
 
 // Anyone's email but the viewer's own is refused, with an error at its path.
 action add_task(viewer from viewers, project from project_ids, title from titles, assignee from viewers) {
-  request graphql """
+  do graphql """
     mutation($project: ID!, $title: String!, $assignee: String!) {
       addTask(projectId: $project, title: $title, assignee: $assignee) {
         id
@@ -128,7 +128,12 @@ action add_task(viewer from viewers, project from project_ids, title from titles
       },
     }, errors [{"path": ["addTask", "assignee", "email"], "extensions": {"code": "FORBIDDEN"}, ...}]
       where id not in issued
-    afterwards tasks[id] becomes {"title": title, "done": false, "assignee": assignee, "project": project}
+    afterwards tasks[id] becomes {
+      "title": title,
+      "done": false,
+      "assignee": assignee,
+      "project": project,
+    }
     afterwards open[project] becomes open[project] + 1
     afterwards id in issued
     afterwards id in made_tasks
@@ -144,7 +149,12 @@ action add_task(viewer from viewers, project from project_ids, title from titles
       },
     }
       where id not in issued
-    afterwards tasks[id] becomes {"title": title, "done": false, "assignee": assignee, "project": project}
+    afterwards tasks[id] becomes {
+      "title": title,
+      "done": false,
+      "assignee": assignee,
+      "project": project,
+    }
     afterwards open[project] becomes open[project] + 1
     afterwards id in issued
     afterwards id in made_tasks
@@ -160,7 +170,12 @@ action add_task(viewer from viewers, project from project_ids, title from titles
       },
     }
       where id not in issued
-    afterwards tasks[id] becomes {"title": title, "done": false, "assignee": assignee, "project": project}
+    afterwards tasks[id] becomes {
+      "title": title,
+      "done": false,
+      "assignee": assignee,
+      "project": project,
+    }
     afterwards open[project] becomes open[project] + 1
     afterwards id in issued
     afterwards id in made_tasks
@@ -170,7 +185,7 @@ action add_task(viewer from viewers, project from project_ids, title from titles
 // A title of the wrong length, or an assignee that is not a user name, is refused once the project is found;
 // a variable that is not text is refused by Apollo before anything else.
 action add_task_invalid(viewer from viewers, project from project_ids, title from invalid titles, assignee from assignees) {
-  request graphql """
+  do graphql """
     mutation($project: ID!, $title: String!, $assignee: String!) {
       addTask(projectId: $project, title: $title, assignee: $assignee) { id }
     }
@@ -189,7 +204,7 @@ action add_task_invalid(viewer from viewers, project from project_ids, title fro
 }
 
 action complete_task(viewer from viewers, task from task_ids) {
-  request graphql """
+  do graphql """
     mutation($task: ID!) {
       completeTask(id: $task) { id title done assignee { name } project { id openTasks } }
     }
@@ -228,7 +243,7 @@ action complete_task(viewer from viewers, task from task_ids) {
 }
 
 action delete_project(viewer from viewers, project from project_ids) {
-  request graphql """
+  do graphql """
     mutation($project: ID!) {
       deleteProject(id: $project)
     }
@@ -243,7 +258,7 @@ action delete_project(viewer from viewers, project from project_ids) {
 }
 
 action get_project(viewer from viewers, project from project_ids) {
-  request graphql """
+  do graphql """
     query($project: ID!) {
       project(id: $project) { id name owner { name } openTasks }
     }
@@ -263,7 +278,7 @@ action get_project(viewer from viewers, project from project_ids) {
 
 // A task is visible while its project exists and belongs to the viewer.
 action get_task(viewer from viewers, task from task_ids) {
-  request graphql """
+  do graphql """
     query($task: ID!) {
       task(id: $task) { id title done assignee { name } project { id openTasks } }
     }
@@ -286,7 +301,7 @@ action get_task(viewer from viewers, task from task_ids) {
 
 // Two projects in one operation, under two aliases: each is the viewer's, or null.
 action two_projects(viewer from viewers, a from project_ids, b from project_ids) {
-  request graphql """
+  do graphql """
     query($a: ID!, $b: ID!) {
       a: project(id: $a) { id name }
       b: project(id: $b) { id name }
@@ -295,16 +310,13 @@ action two_projects(viewer from viewers, a from project_ids, b from project_ids)
   when (a not in owner or owner[a] != viewer) and (b not in owner or owner[b] != viewer) -> {
     expect data {"a": null, "b": null}
   }
-  when a not in owner or owner[a] != viewer                                              -> {
+  when a not in owner or owner[a] != viewer -> {
     expect data {"a": null, "b": {"id": b, "name": names[b]}}
   }
-  when b not in owner or owner[b] != viewer                                              -> {
+  when b not in owner or owner[b] != viewer -> {
     expect data {"a": {"id": a, "name": names[a]}, "b": null}
   }
-  otherwise                                                                              -> expect data {
-    "a": {"id": a, "name": names[a]},
-    "b": {"id": b, "name": names[b]},
-  }
+  otherwise -> expect data {"a": {"id": a, "name": names[a]}, "b": {"id": b, "name": names[b]}}
 }
 
 invariant open_tasks_are_counted {

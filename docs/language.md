@@ -9,12 +9,15 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 [0028](adr/0028-generate-structured-and-invalid-input.md) (structured and invalid input),
 [0030](adr/0030-resources-in-the-dsl.md) (resources),
 [0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) (protocols),
-[0033](adr/0033-graphql-in-the-dsl.md) (GraphQL) and [0034](adr/0034-graphql-subscriptions-in-the-dsl.md)
-(subscriptions). The examples come from the corpus:
+[0033](adr/0033-graphql-in-the-dsl.md) (GraphQL), [0034](adr/0034-graphql-subscriptions-in-the-dsl.md)
+(subscriptions), [0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) and
+[0038](adr/0038-imitated-infrastructure-in-the-dsl.md) (imitated infrastructure) and
+[0039](adr/0039-mark-an-action-s-stimulus-with-do.md) (`do`). The examples come from the corpus:
 [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt),
 [`sessions.pbt`](../corpus/sessions/sessions.pbt), [`attachments.pbt`](../corpus/attachments/attachments.pbt),
 [`orders.pbt`](../corpus/orders/orders.pbt), [`canvases.pbt`](../corpus/canvases/canvases.pbt),
-[`projects.pbt`](../corpus/projects/projects.pbt) and [`rooms.pbt`](../corpus/rooms/rooms.pbt).
+[`projects.pbt`](../corpus/projects/projects.pbt), [`rooms.pbt`](../corpus/rooms/rooms.pbt) and
+[`fulfilment.pbt`](../corpus/fulfilment/fulfilment.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
@@ -22,7 +25,8 @@ statement about the service; `=` always means "is equal to", and nothing is assi
 ## Structure
 
 A file has one `service` block, at most one `protocol` block for each protocol (see
-[Protocols](#protocols)), and any number of `state`, `random`, `action` and `invariant` declarations and
+[Protocols](#protocols)), any number of `dependency` blocks (see
+[Imitated infrastructure](#imitated-infrastructure)), and any number of `state`, `random`, `action` and `invariant` declarations and
 `expect` lines (see [Every response](#every-response)), in any order. Comments start with `//` and stand
 on a line of their own.
 
@@ -65,7 +69,9 @@ service kv_store {
 | `ready_timeout = <duration>` | how long to wait for every port to accept a connection (`500ms`, `10s`, `2m`, `1h`) | `30s` |
 | `memory_limit = <size>` | a hard limit on the service's memory, as a container's (see [Resources](#resources)) | the VM's memory |
 
-Strings in `command` and `env` may name a port, as in `"{api}"`, which stands for its number. With
+Strings in `command` and `env` may name a port, as in `"{api}"`, which stands for its number, or a
+dependency, as in `"http://{sqs}"`, which stands for where the service reaches it (see
+[Imitated infrastructure](#imitated-infrastructure)). With
 `pbt run --no-isolation`, the command runs on the host; a `workdir` inside a layer's path is that layer's
 directory there.
 
@@ -137,12 +143,12 @@ an error.
 
 ## Actions
 
-An action is one thing that can be done to the service, told in full: the request, what the response must
-be, and how the state changes.
+An action is one step, told in full: the one thing pbt does, on its `do` line, what must follow from it,
+and how the state changes.
 
 ```text
 action withdraw(id from ids, amount from amounts) {
-  request http POST "/accounts/{id}/withdraw" on api with body {"amount": amount}
+  do http POST "/accounts/{id}/withdraw" on api with body {"amount": amount}
   when id not in balances    -> expect status 404, body {"error": "not_found"}
   when amount > balances[id] -> expect status 409, body {"error": "insufficient_funds"}
   otherwise                  -> {
@@ -154,9 +160,10 @@ action withdraw(id from ids, amount from amounts) {
 
 - **Arguments** are `<name> from <random>`, or `<name> from <alternative> or …` with the alternatives
   written in place, as in `order from orders or invalid orders`.
-- **`request`**: `request <protocol> <head> on <port> [with <field> <value>, …]`. The head is the
+- **`do`**: every action has exactly one `do` line, its first. A request to the service is
+  `do <protocol> <head> on <port> [with <field> <value>, …]`. The head is the
   protocol's own; what follows `with` are the request's fields, written as an `expect` line's are. For
-  HTTP: `request http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`. `{…}` in the path
+  HTTP: `do http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`. `{…}` in the path
   inserts a value, URL-encoded. A body is text, or JSON (below), which is sent as `application/json`.
   Requests are built from the arguments only. Each protocol's form is in [Protocols](#protocols).
 - **Expectations**: one `expect` line, or rules. Each `when <condition>` is tried in order against the state
@@ -170,14 +177,15 @@ action that only reads, such as kv-store's `size`, has no `afterwards` lines:
 
 ```text
 action size() {
-  request http GET "/size" on api
+  do http GET "/size" on api
   expect status 200, body "{count(store)}"
 }
 ```
 
-An action without a `request` changes the environment rather than the service. It has no expectations,
-and its `afterwards` lines may only set `now` (see [Time](#time)); a change to the model needs a request
-whose response shows it.
+The other `do` lines are `do close <handle>`, which ends a subscription (see
+[Subscriptions](#subscriptions)), and `do clock advance <duration>`, which moves time (see [Time](#time)).
+An action that moves time has no other lines: a change to the model needs a request whose response shows
+it.
 
 Besides the response, `expect` lines can state what a request does to files and which requests it sends
 (see [Effects](#effects)).
@@ -220,7 +228,7 @@ expect status 200, body {"id": id, "balance": balances[id]}
 
 ```text
 action open() {
-  request http POST "/accounts" on api
+  do http POST "/accounts" on api
   expect status 201, body {"id": any id, "balance": 0} where id > 0 and id not in issued
   afterwards balances[id] becomes 0
   afterwards id in issued
@@ -242,6 +250,7 @@ means the state **before** the action; only what the line describes is the state
 | `afterwards x[k]["f"] becomes e` | the field `f` of the object that is the entry `k` of `x` has that value; the rest of the entry is unchanged |
 | `afterwards k not in x` | `k` is not a key of the map `x`, or not an element of the set `x` |
 | `afterwards k in s` | `k` is an element of the set `s` |
+| `afterwards x[e] becomes v for each l in c` | one such line for each element `l` of `c`, which both sides may read |
 
 Everything the lines do not mention keeps its value. Lines that contradict each other are an error. When
 they contradict each other only in some test cases, such as a transfer whose two accounts are the same, the
@@ -249,7 +258,7 @@ run reports a mistake in the specification with the smallest such case, and `pbt
 
 ```text
 action transfer(source from ids, target from ids, amount from amounts) {
-  request http POST "/transfers" on api with body {"from": source, "to": target, "amount": amount}
+  do http POST "/transfers" on api with body {"from": source, "to": target, "amount": amount}
   when source not in balances    -> expect status 404, body {"error": "not_found"}
   when target not in balances    -> expect status 404, body {"error": "not_found"}
   when amount > balances[source] -> expect status 409, body {"error": "insufficient_funds"}
@@ -313,7 +322,7 @@ Together they state what the service does with any invalid input in one rule:
 
 ```text
 action create(order from orders or invalid orders) {
-  request http POST "/orders" on api with body order
+  do http POST "/orders" on api with body order
   when order not in orders -> expect status 400, body {"error": "invalid_request"}
   otherwise                -> { … }
 }
@@ -338,7 +347,7 @@ and test them with `where`, and cannot use arguments or the model's state.
 
 ## Protocols
 
-A request line is `request <protocol> <head> on <port> [with <field> <value>, …]`, and an `expect` line
+A request line is `do <protocol> <head> on <port> [with <field> <value>, …]`, and an `expect` line
 names the response's fields. Each protocol declares its head, its request and response fields and its
 settings ([ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md)); `pbt check`
 reports a field a protocol does not have, with the ones it has.
@@ -355,7 +364,7 @@ A setting's value is text, written out. One that names a file is relative to the
 
 ### HTTP
 
-`request http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`
+`do http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`
 
 | Field | In | Meaning |
 |---|---|---|
@@ -374,7 +383,7 @@ normally as `"""…"""` text, and values reach it only through variables:
 
 ```text
 action get_task(viewer from viewers, task from task_ids) {
-  request graphql """
+  do graphql """
     query($task: ID!) {
       task(id: $task) { id title done }
     }
@@ -421,11 +430,11 @@ action get_task(viewer from viewers, task from task_ids) {
 A GraphQL `subscription` stays open across actions, and other actions cause its events
 ([ADR 0034](adr/0034-graphql-subscriptions-in-the-dsl.md)). An action opens one, and its `expect` line binds
 a handle for it, which the model keeps like an id. The actions that cause events state them as effect
-lines, one for each subscription that should hear of them, and an action with `close` ends one.
+lines, one for each subscription that should hear of them, and an action with `do close` ends one.
 
 ```text
 action subscribe(viewer from viewers, room from room_ids) {
-  request graphql """
+  do graphql """
     subscription($room: ID!) {
       messageChanged(room: $room) { id text }
     }
@@ -441,7 +450,7 @@ action subscribe(viewer from viewers, room from room_ids) {
 }
 
 action post(viewer from viewers, room from room_ids, body from texts) {
-  request graphql """…""" on api with variables {"room": room, "text": body}, headers {…}
+  do graphql """…""" on api with variables {"room": room, "text": body}, headers {…}
   …
   otherwise -> {
     expect data {"post": {"id": any id, "text": body}} where id not in room_of
@@ -452,7 +461,7 @@ action post(viewer from viewers, room from room_ids, body from texts) {
 }
 
 action unsubscribe(s from subscriptions) {
-  close s
+  do close s
   afterwards s not in listening
 }
 ```
@@ -493,7 +502,7 @@ action unsubscribe(s from subscriptions) {
   the response has, which an event rarely has. `data` patterns are checked against the subscription's
   selection. An event line cannot bind a value with `any`, since the model has moved on by the time its
   event is checked; write the value the event must have.
-- **`close <handle>`** takes the place of an action's `request`. It sends `complete`, and gets no
+- **`do close <handle>`** takes the place of an action's request. It sends `complete`, and gets no
   response, so the action has only effect lines and `afterwards` lines. The subscription's connection stays
   open, so that anything the service still sends on it is seen. Closing a subscription that has ended does
   nothing.
@@ -516,11 +525,11 @@ random delays = duration between 1s and 28h or earlier ttls
 
 // Time passes between requests.
 action timestep(delay from delays) {
-  afterwards now becomes now + delay
+  do clock advance delay
 }
 
 action create(ttl from ttls) {
-  request http POST "/sessions" on api with body {"ttl": ttl as seconds}
+  do http POST "/sessions" on api with body {"ttl": ttl as seconds}
   expect status 201, body {"token": any token, "expires_at": (now + ttl) as unix seconds}
     where token not in issued
   afterwards expiry[token] becomes now + ttl
@@ -531,10 +540,11 @@ action create(ttl from ttls) {
 
 - **Durations** are amounts of time: a whole number and a unit, `ms`, `s`, `m` or `h`, such as `10s`.
 - **Times** are instants. `now` is the current time of the test case; there are no time literals.
-- **`now`** is a built-in state. Every test case starts at 2030-01-01 00:00:00 UTC, which `pbt run`
-  reports. Time stands still unless an action sets `now`, as `timestep` above does. `now` is always a
-  whole number of seconds; setting it to anything else is a mistake in the specification. It can also
-  move backwards, as a wall clock does when it is corrected.
+- **`now`** is a built-in state, the clock's, which the specification reads but does not set. Every test
+  case starts at 2030-01-01 00:00:00 UTC, which `pbt run` reports. Time stands still unless an action
+  moves it with `do clock advance <duration>`, as `timestep` above does; the duration is longer than
+  nothing. `now` is always a whole number of seconds; moving it by anything else is a mistake in the
+  specification. `afterwards now becomes …` is not allowed.
 - **The service's clock** is set to `now` before every request.
 - **`as`** writes a time or a duration in the form the service uses: `<duration> as seconds` and
   `<time> as unix seconds` are integers. A time or a duration in a JSON value, a path or interpolated text
@@ -551,7 +561,7 @@ an event line (see [Subscriptions](#subscriptions)), which the framework reads i
 
 ```text
 action put(key from keys, value from values) {
-  request http PUT "/attachments/{key}" on api with body value
+  do http PUT "/attachments/{key}" on api with body value
   when key not in store   -> {
     expect status 201, body ""
     expect file created at "/data/{any name}", contents value
@@ -621,7 +631,7 @@ service canvases {
 }
 
 action put(name from names, w from sides, h from sides) {
-  request http PUT "/canvases/{name}" on api with body {"width": w, "height": h}
+  do http PUT "/canvases/{name}" on api with body {"width": w, "height": h}
   when sum of width[n] * height[n] for each n in width + w * h > 4194304 -> {
     expect status 507, body {"error": "full"}, within 50ms
   }
@@ -679,16 +689,133 @@ case is replayed three times; if any replay does not fail the same way, the case
 it are replayed, from the smallest up, and the report gives the first that fails every time, and how many
 steps back it is.
 
+## Imitated infrastructure
+
+A service that uses infrastructure, such as a message queue, is tested with the framework playing it
+([ADR 0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md),
+[ADR 0038](adr/0038-imitated-infrastructure-in-the-dsl.md)). The framework decides when another service
+sends a message and when one is delivered, and whatever the infrastructure's contract leaves open, such as
+a message delivered twice, out of order or with others, is a choice of the test case: it is replayed and
+shrunk like any other, and a shrunk failure keeps only the departures it needs. The examples are from
+[`fulfilment.pbt`](../corpus/fulfilment/fulfilment.pbt), whose service consumes orders from an SQS queue.
+
+```text
+service fulfilment {
+  …
+  env AWS_ENDPOINT_URL_SQS = "http://{sqs}"
+  env ORDERS_QUEUE_URL = "http://{sqs}/000000000000/orders"
+}
+
+dependency sqs {
+  imitate sqs on "sqs.test:80"
+
+  queue orders {
+    visibility_timeout = 30s
+  }
+
+  queue shipments {
+    name = "shipments.fifo"
+    fifo = true
+  }
+}
+
+action place(placement from placed) {
+  do sqs send any m on orders with body placement
+  afterwards placed_order[m] becomes placement["order"]
+  …
+}
+
+action placement(m from one of placed_order) {
+  do sqs deliver m on orders
+  when … -> {
+    expect deleted (s in sqs.shipments for each s in placed_shipments[m])
+    expect sqs send on shipments with body s, group placed_order[m] for each s in placed_shipments[m]
+    afterwards stock[l["sku"]] becomes stock[l["sku"]] - l["quantity"] for each l in placed_lines[m]
+    …
+  }
+  …
+}
+```
+
+- **`dependency <name> { imitate <imitation> on "<host>:<port>" … }`** declares a dependency and the
+  imitation that plays it. Its other lines are the imitation's settings, `<setting> = <value>`, and its
+  resources, `<kind> <name> { <setting> = <value> … }`; each value is a literal of the setting's type.
+  `pbt check` reports a kind or a setting the imitation does not have. A resource cannot share a name with
+  a port.
+- **`{<dependency>}`** in `command` and `env` stands for the address the service reaches it at: in a VM,
+  the one after `on`, whose connections the VM's network passes to the imitation; without isolation, the
+  host port the imitation listens on. An imitation runs on the host, so `pbt run --no-isolation` runs a
+  specification with one.
+- **`do <dependency> <operation> … on <resource> [with <field> <value>, …]`** is an action's stimulus. The
+  operation, its head and its fields are the imitation's. A value in the head is an argument, or
+  `any <name>` for one the imitation picks, such as the message a send creates, which the rest of the
+  action reads as an argument. Values are built from the arguments.
+- **An operation that does not involve the service**, such as `send`, is performed on the imitation at
+  once. Values the infrastructure refuses from anyone, such as an empty message, are drawn again.
+- **An operation that delivers to the service**, such as `deliver`, is chosen only when the contract
+  allows a delivery, as when a queue has a message to deliver. What is delivered is the imitation's pick,
+  and reaches the service when it next asks, so that what may happen next never depends on when its
+  requests arrive: each thing goes to the action whose argument can be drawn as it, with `one of <state>`, and such
+  an action has that one argument. Several things delivered at once, such as messages in one receive, are
+  that many actions in one step, in the order delivered, each seeing the model as the one before left it;
+  a report shows them on one line, with the choice points at which the infrastructure departed from what
+  it usually does, such as `(redelivery)`. A thing no action handles, or more than one would, is a mistake
+  in the specification.
+- **The step ends when the service is done**: every imitation has nothing left to do, such as no message
+  delivered and not yet deleted, and the service has sent nothing new for a moment. The first `expect`
+  line's `within` bounds how long that may take, 5 s without it; a service that is not done in time fails
+  with `timeout`. Every action waits so, whatever its stimulus, since a request can make the service use
+  its dependencies too.
+- **The first `expect` line after a `do` line on a dependency** checks the operation's result fields,
+  which the imitation declares, as a response's are checked, once the step has ended. `expect` lines
+  outside the actions do not apply to it. An operation may have no `expect` line.
+- **`expect <dependency> <observation> … on <resource> [with <field> <value>, …]`**, in any action, is an
+  effect line for calls the service made to the dependency. It matches every call it describes, whatever
+  the infrastructure did with it, so a call and its retry are one line; fields it leaves out are not
+  checked. Every call needs a line and every line a call, among all the actions of the step, or it is an
+  `effect` violation. It takes `for each`, and cannot bind with `any`.
+- **`<dependency>.<resource>`** is what the dependency holds of a resource, read as it is once the step
+  has ended, in rules, `expect` lines and invariants.
+- **A handle**, such as a message, is a value of its own kind: it can be compared, kept in the state and
+  drawn with `one of`, and is shown as `message#0`, `message#1`, in the order they were made. It is never
+  sent.
+- **A request the imitation does not implement** is an `imitation` finding, reported with the smallest
+  case that shows it, not a violation of the specification. It is answered `501`, never with a made-up
+  success.
+
+### SQS
+
+`imitate sqs` is Amazon SQS over the AWS JSON 1.0 protocol that current AWS SDKs use: `GetQueueUrl`,
+`SendMessage`, `SendMessageBatch`, `ReceiveMessage`, `DeleteMessage`, `DeleteMessageBatch`,
+`ChangeMessageVisibility`, `ChangeMessageVisibilityBatch` and `GetQueueAttributes`, with any credentials.
+
+| | |
+|---|---|
+| Settings | `account` (`"000000000000"`), `region` (`"eu-west-1"`) |
+| Resource | `queue`, with `name` (the resource's), `fifo` (`false`), `visibility_timeout` (`30s`), `delay` (`0s`), `receive_wait` (`0s`), `maximum_message_size` (`262144`), `retention`, `content_based_deduplication` (`false`), `deduplication_scope` (`"queue"` or `"message_group"`) |
+| `do sqs send any <message> on <queue> with body <value>[, group <text>][, deduplication <text>]` | another service sends a message; text is sent as it is, anything else as JSON |
+| `do sqs deliver <message> on <queue>` | the service's receive gets messages; result field `deleted`: whether the service deleted the message before it was done with the step |
+| `expect sqs send on <queue> [with body <value>][, group <text>][, deduplication <text>]` | the service sent a message, alone or in a batch |
+| `sqs.<queue>` | the bodies of the messages in the queue, oldest first, those in flight included; a body that is JSON is read as its value |
+
+A receive waits, as a long poll does, until a delivery answers it, or its wait time passes on the service's
+clock. A delivery's choices: which visible message comes first (the oldest), whether a message already
+deleted is delivered again (standard queues only, and always when nothing else is visible), and how many
+more come with it, up to ten; those beyond what a receive asks for come with the next. A FIFO queue delivers each group in order, with one batch of a group in flight at a time, and
+drops a message whose deduplication id it has seen within five minutes. Faults, message attributes,
+dead-letter queues and SNS are not imitated yet.
+
 ## Expressions
 
 | Kind | Forms |
 |---|---|
 | Values | text `"…"` with `{…}` interpolation; text `"""…"""` without escapes or interpolation, which may span lines and loses the indentation its lines have in common (a first and a last line that are blank are dropped); integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
 | Names | arguments, bound values, states, and `now` |
+| Infrastructure | `sqs.shipments`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)) |
 | Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Conversion | `d as seconds`, `t as unix seconds` (see [Time](#time)) |
-| Collections | `x[k]` (a map's entry), `o["f"]` (an object's field), `xs[i]` (a list's element, from 0), `k in x`, `k not in x`, `count(x)` |
+| Collections | `x[k]` (a map's entry), `o["f"]` (an object's field), `xs[i]` (a list's element, from 0), `k in x`, `k not in x` (a map's key, a set's element, or a list's element equal to `k`), `count(x)` |
 | Objects | `{...o, "f": e}`: the fields of `o`, with those written after it replacing fields of the same name |
 | Membership | `v in <random>`, `v not in <random>`: whether the definition can draw the value (see [Invalid input](#invalid-input)) |
 | List of values | `[<expr> for each k in x]`: the expression's value for each key, element or list element |

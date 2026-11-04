@@ -9,6 +9,8 @@ publish.workspace = true
 pbt-runtime.workspace = true
 pbt-http.workspace = true
 pbt-runner.workspace = true
+pbt-imitation = { path = "../pbt-imitation" }
+pbt-sqs = { path = "../pbt-sqs" }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Tests whether text is a value of `text matching /…/` (ADR 0028).
 regex = "1"

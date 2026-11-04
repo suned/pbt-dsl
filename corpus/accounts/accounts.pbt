@@ -20,20 +20,20 @@ random amounts = earlier amounts or integer between 1 and 2000
 random non_positive = integer between -1000 and 0
 
 action open() {
-  request http POST "/accounts" on api
+  do http POST "/accounts" on api
   expect status 201, body {"id": any id, "balance": 0} where id > 0 and id not in issued
   afterwards balances[id] becomes 0
   afterwards id in issued
 }
 
 action get(id from ids) {
-  request http GET "/accounts/{id}" on api
+  do http GET "/accounts/{id}" on api
   when id in balances -> expect status 200, body {"id": id, "balance": balances[id]}
   otherwise           -> expect status 404, body {"error": "not_found"}
 }
 
 action deposit(id from ids, amount from amounts) {
-  request http POST "/accounts/{id}/deposit" on api with body {"amount": amount}
+  do http POST "/accounts/{id}/deposit" on api with body {"amount": amount}
   when id not in balances -> expect status 404, body {"error": "not_found"}
   otherwise               -> {
     expect status 200, body {"balance": balances[id] + amount}
@@ -44,12 +44,12 @@ action deposit(id from ids, amount from amounts) {
 
 // Amounts are checked before the account, so the answer does not depend on it.
 action deposit_nothing(id from ids, amount from non_positive) {
-  request http POST "/accounts/{id}/deposit" on api with body {"amount": amount}
+  do http POST "/accounts/{id}/deposit" on api with body {"amount": amount}
   expect status 400, body {"error": "invalid_amount"}
 }
 
 action withdraw(id from ids, amount from amounts) {
-  request http POST "/accounts/{id}/withdraw" on api with body {"amount": amount}
+  do http POST "/accounts/{id}/withdraw" on api with body {"amount": amount}
   when id not in balances    -> expect status 404, body {"error": "not_found"}
   when amount > balances[id] -> expect status 409, body {"error": "insufficient_funds"}
   otherwise                  -> {
@@ -60,7 +60,7 @@ action withdraw(id from ids, amount from amounts) {
 }
 
 action transfer(source from ids, target from ids, amount from amounts) {
-  request http POST "/transfers" on api with body {"from": source, "to": target, "amount": amount}
+  do http POST "/transfers" on api with body {"from": source, "to": target, "amount": amount}
   when source not in balances    -> expect status 404, body {"error": "not_found"}
   when target not in balances    -> expect status 404, body {"error": "not_found"}
   when amount > balances[source] -> expect status 409, body {"error": "insufficient_funds"}
@@ -79,7 +79,7 @@ action transfer(source from ids, target from ids, amount from amounts) {
 }
 
 action close(id from ids) {
-  request http DELETE "/accounts/{id}" on api
+  do http DELETE "/accounts/{id}" on api
   when id not in balances -> expect status 404, body {"error": "not_found"}
   when balances[id] != 0  -> expect status 409, body {"error": "balance_not_zero"}
   otherwise               -> {

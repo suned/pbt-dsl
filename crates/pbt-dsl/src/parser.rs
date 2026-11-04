@@ -6,7 +6,17 @@ use crate::protocol::{self, Declaration, HeadPart};
 use crate::syntax::*;
 
 pub fn parse(src: &str) -> std::result::Result<File, Diagnostic> {
-    let mut p = Parser::new(src, lex(src)?);
+    let tokens = lex(src)?;
+    // A line that starts with a dependency's name is about it (ADR 0038), wherever it is declared.
+    let dependencies = tokens
+        .windows(2)
+        .filter_map(|w| match (&w[0].tok, &w[1].tok) {
+            (Tok::Ident(d), Tok::Ident(name)) if d == "dependency" => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut p = Parser::new(src, tokens);
+    p.dependencies = dependencies;
     p.file()
 }
 
@@ -14,6 +24,8 @@ pub(crate) struct Parser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    /// The names of the file's dependencies.
+    dependencies: Vec<String>,
 }
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -24,6 +36,7 @@ impl<'a> Parser<'a> {
             src,
             tokens,
             pos: 0,
+            dependencies: Vec::new(),
         }
     }
 
@@ -179,6 +192,8 @@ impl<'a> Parser<'a> {
                     value: self.expr()?,
                 });
             }
+        } else if self.eat_word("dependency") {
+            self.dependency()
         } else if self.eat_word("state") {
             let name = self.ident("a state name")?;
             self.expect_tok(Tok::Eq, "`=`")?;
@@ -240,7 +255,7 @@ impl<'a> Parser<'a> {
             }
         } else {
             Err(self.unexpected(
-                "`service`, `protocol`, `state`, `random`, `action`, `invariant` or `expect`",
+                "`service`, `protocol`, `dependency`, `state`, `random`, `action`, `invariant` or `expect`",
             ))
         }
     }
@@ -248,7 +263,7 @@ impl<'a> Parser<'a> {
     /// An action's line in an invariant, which only holds conditions on the model (ADR 0019).
     fn not_in_invariant(&self, name: &Ident) -> Option<Diagnostic> {
         let span = self.peek().span.clone();
-        if self.is_word("request") {
+        if self.is_word("do") || self.is_word("request") {
             Some(Diagnostic::new(
                 span,
                 format!(
@@ -266,6 +281,71 @@ impl<'a> Parser<'a> {
             ))
         } else {
             None
+        }
+    }
+
+    /// A `dependency` block, after its keyword (ADR 0038).
+    fn dependency(&mut self) -> Result<ItemKind> {
+        let name = self.ident("a dependency name")?;
+        self.expect_tok(Tok::LBrace, "`{`")?;
+        let comments = self.comments();
+        if !comments.is_empty() {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "a dependency's first line is `imitate <imitation> on \"<host>:<port>\"`; put comments about it above the block",
+            ));
+        }
+        self.expect_word("imitate")?;
+        let imitation = self.ident("an imitation, such as `sqs`")?;
+        self.expect_word("on")?;
+        let at = self.expr()?;
+        let mut entries = Vec::new();
+        loop {
+            let comments = self.comments();
+            if self.peek().tok == Tok::RBrace {
+                self.next();
+                return Ok(ItemKind::Dependency(Dependency {
+                    name,
+                    imitation,
+                    at,
+                    entries,
+                    trailing: comments,
+                }));
+            }
+            let word = self.ident("a setting, a resource, or `}`")?;
+            if self.peek().tok == Tok::Eq {
+                self.next();
+                entries.push(DependencyEntry::Setting(SettingLine {
+                    comments,
+                    name: word,
+                    value: self.expr()?,
+                }));
+                continue;
+            }
+            let resource = self.ident("a resource name after its kind, or `=` after a setting")?;
+            self.expect_tok(Tok::LBrace, "`{`")?;
+            let mut settings = Vec::new();
+            let trailing = loop {
+                let comments = self.comments();
+                if self.peek().tok == Tok::RBrace {
+                    self.next();
+                    break comments;
+                }
+                let setting = self.ident("a setting, or `}`")?;
+                self.expect_tok(Tok::Eq, "`=`")?;
+                settings.push(SettingLine {
+                    comments,
+                    name: setting,
+                    value: self.expr()?,
+                });
+            };
+            entries.push(DependencyEntry::Resource(ResourceBlock {
+                comments,
+                kind: word,
+                name: resource,
+                settings,
+                trailing,
+            }));
         }
     }
 
@@ -592,31 +672,14 @@ impl<'a> Parser<'a> {
     }
 
     fn stmt(&mut self) -> Result<StmtKind> {
-        if self.eat_word("request") {
-            let protocol = self.ident("a protocol")?;
-            let Some(adapter) = protocol::adapter(&protocol.name) else {
-                return Err(Diagnostic::new(
-                    protocol.span.clone(),
-                    format!(
-                        "unknown protocol `{}`; the protocols are {}",
-                        protocol.name,
-                        protocol::known()
-                    ),
-                ));
-            };
-            let head = self.head(adapter.declaration())?;
-            self.expect_word("on")?;
-            let port = self.ident("a port name")?;
-            let with = self.with_fields()?;
-            Ok(StmtKind::Request(Request {
-                protocol,
-                head,
-                port,
-                with,
-            }))
-        } else if self.eat_word("close") {
-            // `close` starts a statement only here, so it stays usable as a name (ADR 0034).
-            Ok(StmtKind::Close(self.line_value()?))
+        if self.is_word("request") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "an action's request starts with `do`, as in `do http GET \"/\" on api` (ADR 0039)",
+            ));
+        }
+        if self.eat_word("do") {
+            self.stimulus()
         } else if self.eat_word("expect") {
             if self.effect_follows() {
                 Ok(StmtKind::Effect(self.effect()?))
@@ -633,15 +696,113 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("afterwards") {
             let e = self.expr()?;
             if self.eat_word("becomes") {
-                Ok(StmtKind::Afterwards(Post::Becomes(e, self.expr()?)))
+                let value = self.line_value()?;
+                if self.is_word("for") {
+                    self.next();
+                    self.expect_word("each")?;
+                    let name = self.ident("a name for each element")?;
+                    self.expect_word("in")?;
+                    let collection = self.postfix()?;
+                    let filter = if self.eat_word("where") {
+                        Some(self.line_value()?)
+                    } else {
+                        None
+                    };
+                    return Ok(StmtKind::Afterwards(Post::BecomesEach(
+                        e,
+                        value,
+                        Box::new(Each {
+                            name,
+                            collection,
+                            filter,
+                        }),
+                    )));
+                }
+                Ok(StmtKind::Afterwards(Post::Becomes(e, value)))
             } else {
                 Ok(StmtKind::Afterwards(Post::Fact(e)))
             }
         } else {
-            Err(self.unexpected(
-                "`request`, `close`, `expect`, `when`, `otherwise`, `afterwards` or `}`",
-            ))
+            Err(self.unexpected("`do`, `expect`, `when`, `otherwise`, `afterwards` or `}`"))
         }
+    }
+
+    /// What follows `do`: the one thing pbt does in an action (ADR 0039).
+    fn stimulus(&mut self) -> Result<StmtKind> {
+        // `close` and `clock` follow `do` only here, so they stay usable as names (ADR 0034).
+        if self.eat_word("close") {
+            return Ok(StmtKind::Close(self.line_value()?));
+        }
+        if self.eat_word("clock") {
+            self.expect_word("advance")?;
+            return Ok(StmtKind::Advance(self.line_value()?));
+        }
+        if let Tok::Ident(w) = &self.peek().tok
+            && self.dependencies.contains(w)
+        {
+            return Ok(StmtKind::Operation(self.operation(false)?));
+        }
+        let protocol = self.ident("a protocol, a dependency, `close` or `clock`")?;
+        let Some(adapter) = protocol::adapter(&protocol.name) else {
+            return Err(Diagnostic::new(
+                protocol.span.clone(),
+                format!(
+                    "unknown protocol `{}`; the protocols are {}",
+                    protocol.name,
+                    protocol::known()
+                ),
+            ));
+        };
+        let head = self.head(adapter.declaration())?;
+        self.expect_word("on")?;
+        let port = self.ident("a port name")?;
+        let with = self.with_fields()?;
+        Ok(StmtKind::Request(Request {
+            protocol,
+            head,
+            port,
+            with,
+        }))
+    }
+
+    /// `<dependency> <name> <head> [on <resource>] [with <field> <value>, …]` (ADR 0038). In an effect line,
+    /// the fields' values leave a `for each` after them to the line.
+    fn operation(&mut self, effect: bool) -> Result<Operation> {
+        let dependency = self.ident("a dependency")?;
+        let name = self.ident("one of the dependency's operations")?;
+        let mut head = Vec::new();
+        let ends = |p: &Self| {
+            matches!(p.peek().tok, Tok::Comma | Tok::RBrace | Tok::Eof)
+                || [
+                    "on",
+                    "with",
+                    "expect",
+                    "when",
+                    "otherwise",
+                    "afterwards",
+                    "for",
+                    "where",
+                    "do",
+                ]
+                .iter()
+                .any(|w| p.is_word(w))
+        };
+        while !ends(self) {
+            head.push(self.line_value()?);
+        }
+        let resource = if self.eat_word("on") {
+            Some(self.ident("a resource of the dependency")?)
+        } else {
+            None
+        };
+        let with = self.with_fields_of_line(effect)?;
+        Ok(Operation {
+            dependency,
+            name,
+            head,
+            resource,
+            with,
+        })
     }
 
     /// What follows a rule's `->`.
@@ -668,6 +829,7 @@ impl<'a> Parser<'a> {
         ["file", "connection", "http"]
             .iter()
             .any(|w| self.is_word(w))
+            || self.dependencies.iter().any(|d| self.is_word(d))
             || (["event", "end"].iter().any(|w| self.is_word(w))
                 && *self.peek_at(1) == Tok::Ident("on".into()))
     }
@@ -691,7 +853,11 @@ impl<'a> Parser<'a> {
 
     /// An effect line, after `expect`.
     fn effect(&mut self) -> Result<Effect> {
-        let kind = if self.eat_word("file") {
+        let kind = if let Tok::Ident(w) = &self.peek().tok
+            && self.dependencies.contains(w)
+        {
+            EffectKind::Dependency(Box::new(self.operation(true)?))
+        } else if self.eat_word("file") {
             let word = self.ident("`created`, `changed` or `deleted`")?;
             let change = match word.name.as_str() {
                 "created" => pbt_runner::FileChange::Created,
@@ -1028,6 +1194,25 @@ impl<'a> Parser<'a> {
 
     fn postfix(&mut self) -> Result<Expr> {
         let mut e = self.primary()?;
+        if self.peek().tok == Tok::Dot {
+            let ExprKind::Name(dependency) = &e.kind else {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    "`.` follows a dependency's name, as in `sqs.shipments`",
+                ));
+            };
+            let dependency = Ident {
+                name: dependency.clone(),
+                span: e.span.clone(),
+            };
+            self.next();
+            let resource = self.ident("a resource of the dependency")?;
+            let span = e.span.start..resource.span.end;
+            e = Expr {
+                kind: ExprKind::Read(dependency, Box::new(resource)),
+                span,
+            };
+        }
         while self.peek().tok == Tok::LBracket {
             self.next();
             let index = self.expr()?;
@@ -1248,6 +1433,7 @@ impl<'a> Parser<'a> {
             t.span = t.span.start + span.start..t.span.end + span.start;
         }
         let mut p = Parser::new(self.src, tokens);
+        p.dependencies = self.dependencies.clone();
         if p.peek().tok == Tok::Eof {
             return Err(Diagnostic::new(
                 span.start.saturating_sub(1)..span.end + 1,
@@ -1336,7 +1522,7 @@ mod tests {
     #[test]
     fn rule_blocks_patterns_and_becomes() {
         let src = r#"action a(x from xs) {
-  request http POST "/a" on api with body {"x": x}
+  do http POST "/a" on api with body {"x": x}
   when x > 0 -> {
     expect status 201, body {"id": any id, ...} where id > 0
     afterwards s[id] becomes x
@@ -1417,7 +1603,7 @@ mod tests {
     #[test]
     fn within_is_the_last_field() {
         let src = r#"action a() {
-  request http GET "/a" on api
+  do http GET "/a" on api
   expect status 200, body "", within 10ms + 1ms * n where n > 0
   expect http POST "/e" on "h.test:80" with body "x", within 50ms
   expect file created at "/d/x", contents "x", within 100ms

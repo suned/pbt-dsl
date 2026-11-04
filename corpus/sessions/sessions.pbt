@@ -23,7 +23,7 @@ random invalid_ttls = integer between -1000 and 0 or integer between 86401 and 1
 
 // Time passes between requests.
 action timestep(delay from delays) {
-  afterwards now becomes now + delay
+  do clock advance delay
 }
 
 // No session lasts longer than its lifetime from now.
@@ -32,7 +32,7 @@ invariant within_lifetime {
 }
 
 action create(ttl from ttls) {
-  request http POST "/sessions" on api with body {"ttl": ttl as seconds}
+  do http POST "/sessions" on api with body {"ttl": ttl as seconds}
   expect status 201, body {"token": any token, "expires_at": (now + ttl) as unix seconds}
     where token not in issued
   afterwards expiry[token] becomes now + ttl
@@ -41,20 +41,20 @@ action create(ttl from ttls) {
 }
 
 action create_invalid(ttl from invalid_ttls) {
-  request http POST "/sessions" on api with body {"ttl": ttl}
+  do http POST "/sessions" on api with body {"ttl": ttl}
   expect status 400, body {"error": "invalid_ttl"}
 }
 
 // A session expires at its expiry time, not after it.
 action get(token from tokens) {
-  request http GET "/sessions/{token}" on api
+  do http GET "/sessions/{token}" on api
   when token not in expiry  -> expect status 404, body {"error": "not_found"}
   when now >= expiry[token] -> expect status 401, body {"error": "expired"}
   otherwise                 -> expect status 200, body {"expires_at": expiry[token] as unix seconds}
 }
 
 action refresh(token from tokens) {
-  request http POST "/sessions/{token}/refresh" on api
+  do http POST "/sessions/{token}/refresh" on api
   when token not in expiry  -> expect status 404, body {"error": "not_found"}
   when now >= expiry[token] -> expect status 401, body {"error": "expired"}
   otherwise                 -> {
@@ -64,7 +64,7 @@ action refresh(token from tokens) {
 }
 
 action delete(token from tokens) {
-  request http DELETE "/sessions/{token}" on api
+  do http DELETE "/sessions/{token}" on api
   when token not in expiry -> expect status 404, body {"error": "not_found"}
   otherwise                -> {
     expect status 204

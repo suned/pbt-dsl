@@ -4,6 +4,8 @@
 mod check;
 pub mod diag;
 pub mod format;
+mod imitation;
+mod infra;
 mod interpret;
 mod lexer;
 pub mod parser;
@@ -14,8 +16,9 @@ mod sessions;
 pub mod syntax;
 mod value;
 
-pub use check::{ServiceConfig, Template, TemplatePart};
-pub use interpret::{Call, Model, Ports, Response, START, Spec, SpecMistake};
+pub use check::{Names, ServiceConfig, Template, TemplatePart};
+pub use infra::Infra;
+pub use interpret::{Call, Delivery, InfraStep, Model, Ports, Response, START, Spec, SpecMistake};
 pub use protocol::server;
 pub use value::Value;
 

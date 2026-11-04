@@ -35,6 +35,38 @@ pub struct Program {
     pub destinations: Vec<Destination>,
     /// The settings of every protocol, as the `protocol` blocks give them or by default (ADR 0032).
     pub settings: BTreeMap<String, Settings>,
+    /// The imitated dependencies (ADR 0038).
+    pub dependencies: Vec<DependencyDef>,
+}
+
+/// An imitated dependency, with its settings and resources checked against its imitation's declaration
+/// (ADR 0038).
+#[derive(Debug, Clone)]
+pub struct DependencyDef {
+    pub name: String,
+    pub imitation: String,
+    /// Where the service reaches it in a VM: the host name and the port after `imitate … on`.
+    pub host: String,
+    pub port: u16,
+    /// Its settings, with the defaults for those not given.
+    pub settings: Vec<(String, pbt_imitation::Val)>,
+    pub resources: Vec<pbt_imitation::Resource>,
+}
+
+/// An operation of a dependency, as an action's stimulus (ADR 0038).
+#[derive(Debug, Clone)]
+pub struct OperationDef {
+    pub dependency: String,
+    pub imitation: String,
+    pub operation: String,
+    pub resource: String,
+    /// The values of the head's slots and of the fields, by name, built from the arguments.
+    pub args: Vec<(String, Expr)>,
+    /// The names the head's `any` slots bind, in order, which the rest of the action reads as arguments.
+    pub binds: Vec<String>,
+    /// For an operation that delivers: the argument that is what is delivered, and the state it is drawn
+    /// from with `one of`.
+    pub delivers: Option<(String, String)>,
 }
 
 /// A destination the service may connect to (ADR 0021).
@@ -80,16 +112,27 @@ pub struct Template(pub Vec<TemplatePart>);
 pub enum TemplatePart {
     Lit(String),
     Port(String),
+    /// The address the service reaches a dependency at, `<host>:<port>` (ADR 0038).
+    Dependency(String),
+}
+
+/// What the names in `command` and `env` stand for: each port's number, and each dependency's address
+/// (ADR 0038).
+#[derive(Debug, Clone, Default)]
+pub struct Names {
+    pub ports: BTreeMap<String, u16>,
+    pub dependencies: BTreeMap<String, String>,
 }
 
 impl Template {
-    /// The string with each port replaced by its number in `ports`.
-    pub fn render(&self, ports: &BTreeMap<String, u16>) -> String {
+    /// The string with each port replaced by its number, and each dependency by its address.
+    pub fn render(&self, names: &Names) -> String {
         self.0
             .iter()
             .map(|p| match p {
                 TemplatePart::Lit(s) => s.clone(),
-                TemplatePart::Port(name) => ports[name].to_string(),
+                TemplatePart::Port(name) => names.ports[name].to_string(),
+                TemplatePart::Dependency(name) => names.dependencies[name].clone(),
             })
             .collect()
     }
@@ -105,18 +148,19 @@ impl ServiceConfig {
         self.ports.iter().cloned().collect()
     }
 
-    /// The command with the given port numbers, if the specification sets one.
-    pub fn command(&self, ports: &BTreeMap<String, u16>) -> Option<Vec<String>> {
+    /// The command with the given port numbers and dependency addresses, if the specification sets one.
+    pub fn command(&self, names: &Names) -> Option<Vec<String>> {
         self.command
             .as_ref()
-            .map(|c| c.iter().map(|t| t.render(ports)).collect())
+            .map(|c| c.iter().map(|t| t.render(names)).collect())
     }
 
-    /// The environment variables the specification sets, with the given port numbers.
-    pub fn env(&self, ports: &BTreeMap<String, u16>) -> Vec<(String, String)> {
+    /// The environment variables the specification sets, with the given port numbers and dependency
+    /// addresses.
+    pub fn env(&self, names: &Names) -> Vec<(String, String)> {
         self.env
             .iter()
-            .map(|(n, t)| (n.clone(), t.render(ports)))
+            .map(|(n, t)| (n.clone(), t.render(names)))
             .collect()
     }
 
@@ -151,6 +195,8 @@ pub struct ActionDef {
     pub request: Option<RequestDef>,
     /// The handle after `close`, for an action that ends a subscription from the client's side (ADR 0034).
     pub close: Option<Expr>,
+    /// The operation of an imitated dependency the action performs (ADR 0038).
+    pub operation: Option<OperationDef>,
     pub rules: Vec<Rule>,
     pub updates: Vec<Update>,
     /// Effect lines outside the rules of an action with `when` rules, which apply whatever rule matched.
@@ -244,6 +290,14 @@ pub enum EffectDefKind {
         end: bool,
         fields: Vec<(String, Expr)>,
     },
+    /// What the service did to an imitated dependency (ADR 0038): an observation on a resource, with the
+    /// head's slots and the fields to match, by name. A field left out is not checked.
+    Dependency {
+        dependency: String,
+        observation: String,
+        resource: Option<String>,
+        fields: Vec<(String, Expr)>,
+    },
 }
 
 /// A path to match: text, values inserted with `{…}`, names bound with `{any …}`, which match within one
@@ -277,6 +331,8 @@ pub enum Update {
     Remove(String, Expr),
     /// `k in s`, for a set
     Insert(String, Expr),
+    /// An update for each element of a collection, with the element as `name` (ADR 0038).
+    Each(EachDef, Box<Update>),
 }
 
 /// How long a service may take to accept connections when `ready_timeout` is not set (ADR 0013).
@@ -374,6 +430,13 @@ struct Checker {
     /// known; and where the first event line is.
     event_patterns: Vec<(String, Expr)>,
     first_event_line: Option<Span>,
+    /// The imitated dependencies, checked (ADR 0038).
+    dependencies: Vec<DependencyDef>,
+    /// The names of every `dependency` block, checked or not.
+    dependency_names: Vec<String>,
+    /// Values ranged over or tested with `in` before their kind of collection was known, with the type of
+    /// their keys or elements.
+    collections: Vec<(Ty, Ty)>,
 }
 
 /// A check that waits until the types it needs are known.
@@ -530,6 +593,31 @@ fn alt_produces(a: &Alt, produces: &[bool]) -> bool {
             .all(|(_, alts)| alts.iter().any(|a| alt_produces(a, produces))),
         Alt::List { element, lo, .. } => *lo == 0 || alt_produces(element, produces),
         _ => true,
+    }
+}
+
+/// The fields of an operation's result, as a protocol declares a response's, for its `expect` lines
+/// (ADR 0038).
+fn operation_declaration(op: &OperationDef) -> Declaration {
+    let results = crate::imitation::imitation(&op.imitation)
+        .and_then(|i| i.declaration().operation(&op.operation))
+        .map(|o| o.results.as_slice())
+        .unwrap_or_default();
+    Declaration {
+        name: format!("{} {}", op.dependency, op.operation),
+        head: Vec::new(),
+        request_fields: Vec::new(),
+        response_fields: results
+            .iter()
+            .map(|f| protocol::ResponseField {
+                name: f.name.to_string(),
+                ty: crate::imitation::field_type(f.ty),
+                left_out: None,
+            })
+            .collect(),
+        settings: Vec::new(),
+        beneath: None,
+        session: None,
     }
 }
 
@@ -710,9 +798,20 @@ impl Checker {
                 }
             }
         }
+        // Dependencies first: `command` and `env` name them (ADR 0038).
+        for item in &file.items {
+            if let ItemKind::Dependency(d) = &item.kind {
+                declare(self, &d.name, "a dependency");
+                self.dependency_names.push(d.name.name.clone());
+                if let Some(def) = self.dependency_block(d) {
+                    self.dependencies.push(def);
+                }
+            }
+        }
         // Declarations first, so that order in the file does not matter.
         for item in &file.items {
             match &item.kind {
+                ItemKind::Dependency(_) => {}
                 ItemKind::Service { name, entries, .. } => {
                     if service.is_some() {
                         self.error(
@@ -760,6 +859,25 @@ impl Checker {
                 ItemKind::Invariant { name, .. } => declare(self, name, "an invariant"),
                 ItemKind::Protocol { name, settings, .. } => self.protocol_block(name, settings),
                 ItemKind::Expect(_) => {}
+            }
+        }
+
+        // A resource is named where a port is, after `on`, so the two share their names (ADR 0038).
+        for item in &file.items {
+            if let ItemKind::Dependency(d) = &item.kind {
+                for entry in &d.entries {
+                    if let DependencyEntry::Resource(r) = entry
+                        && self.ports.contains(&r.name.name)
+                    {
+                        self.error(
+                            r.name.span.clone(),
+                            format!(
+                                "`{}` is already a port of the service; a resource and a port cannot share a name",
+                                r.name.name
+                            ),
+                        );
+                    }
+                }
             }
         }
 
@@ -957,12 +1075,28 @@ impl Checker {
             uses_effects: self.uses_effects,
             destinations,
             settings,
+            dependencies: std::mem::take(&mut self.dependencies),
         }
     }
 
     /// Settles the deferred checks, now that the whole file is checked. Arithmetic whose types are still
     /// open after every check has had its say takes the first combination that fits, integers if they do.
     fn solve_deferred(&mut self) {
+        for (ty, element) in std::mem::take(&mut self.collections) {
+            match self.resolve(&ty) {
+                Ty::Map(k, _) => {
+                    self.unify(&k, &element);
+                }
+                Ty::Set(e) | Ty::List(e) => {
+                    self.unify(&e, &element);
+                }
+                Ty::Var(_) => {
+                    let map = Ty::Map(Box::new(element), Box::new(self.fresh()));
+                    self.unify(&ty, &map);
+                }
+                _ => {}
+            }
+        }
         let mut open: Vec<Deferred> = std::mem::take(&mut self.deferred);
         loop {
             let before = open.len();
@@ -1435,6 +1569,10 @@ impl Checker {
                     ExprKind::Name(n) if self.ports.contains(n) => {
                         out.push(TemplatePart::Port(n.clone()))
                     }
+                    // A dependency whose block has a mistake is reported there.
+                    ExprKind::Name(n) if self.dependency_names.contains(n) => {
+                        out.push(TemplatePart::Dependency(n.clone()))
+                    }
                     ExprKind::Name(n) => {
                         let known = self
                             .ports
@@ -1447,16 +1585,22 @@ impl Checker {
                         } else {
                             format!("the service's ports are {known}")
                         };
-                        self.error(
-                            inner.span.clone(),
-                            format!("`{n}` is not a port of the service; {hint}"),
-                        );
+                        let message = if self.dependency_names.is_empty() {
+                            format!("`{n}` is not a port of the service; {hint}")
+                        } else {
+                            let deps =
+                                protocol::names(self.dependency_names.iter().map(String::as_str));
+                            format!(
+                                "`{n}` is neither a port of the service nor a dependency; {hint}, and its dependencies {deps}"
+                            )
+                        };
+                        self.error(inner.span.clone(), message);
                         ok = false;
                     }
                     _ => {
                         self.error(
                             inner.span.clone(),
-                            "only a port name can be used inside `{…}` here, such as `{api}`",
+                            "only a port's or a dependency's name can be used inside `{…}` here, such as `{api}`",
                         );
                         ok = false;
                     }
@@ -1911,10 +2055,11 @@ impl Checker {
         match self.resolve(ty) {
             Ty::Map(k, _) => Some(*k),
             Ty::Set(e) | Ty::List(e) => Some(*e),
+            // What kind of collection it is may be stated later in the file; until the end, its elements
+            // are only known to be one type. Unstated, it is a map.
             Ty::Var(_) => {
                 let key = self.fresh();
-                let map = Ty::Map(Box::new(key.clone()), Box::new(self.fresh()));
-                self.unify(ty, &map);
+                self.collections.push((ty.clone(), key.clone()));
                 Some(key)
             }
             _ => None,
@@ -1980,6 +2125,25 @@ impl Checker {
             };
             param_types.insert(p.name.name.clone(), ty);
         }
+        // An operation of a dependency is checked first: the names its `any` slots bind are read by the rest
+        // of the action as its arguments are (ADR 0038).
+        let mut operation = None;
+        let operates = body
+            .stmts
+            .iter()
+            .any(|s| matches!(s.kind, StmtKind::Operation(_)));
+        if let Some(op) = body.stmts.iter().find_map(|s| match &s.kind {
+            StmtKind::Operation(op) => Some(op),
+            _ => None,
+        }) {
+            // The rest of the action depends on what the operation is, so a mistake in it is the only
+            // one reported.
+            let (def, binds) = self.operation(op, params, &param_types)?;
+            for (n, ty, _) in binds {
+                param_types.insert(n, ty);
+            }
+            operation = Some(def);
+        }
         let scope = Scope {
             params: &param_types,
             bindings: None,
@@ -1990,6 +2154,8 @@ impl Checker {
         let what = "an action";
         let mut request = None;
         let mut close: Option<&Expr> = None;
+        let mut advance: Option<&Expr> = None;
+        let mut stimulus_seen = false;
         let mut rules: Vec<RuleSource> = Vec::new();
         let mut single_expect = false;
         let mut otherwise = false;
@@ -2001,11 +2167,47 @@ impl Checker {
         for stmt in &body.stmts {
             let span = stmt.span.clone();
             match &stmt.kind {
+                StmtKind::Advance(d) => {
+                    if stimulus_seen {
+                        self.error(span, format!("{what} has exactly one `do` line"));
+                    } else if !rules.is_empty() || in_afterwards || !outside_effects.is_empty() {
+                        self.error(span, format!("the `do` line comes first in {what}"));
+                    } else {
+                        let advance_scope = Scope {
+                            params: &param_types,
+                            bindings: None,
+                            states: false,
+                            context: "`do clock advance`, which moves time by a duration from the action's arguments",
+                        };
+                        let ty = self.infer(d, &advance_scope);
+                        if !self.unify(&ty, &Ty::Duration) {
+                            let found = self.describe(&ty);
+                            self.error(
+                                d.span.clone(),
+                                format!("`do clock advance` moves time by a duration, but this is {found}"),
+                            );
+                        }
+                        if let ExprKind::Duration(0, _) = d.kind {
+                            self.error(d.span.clone(), "time moves forward by more than nothing");
+                        }
+                        self.uses_time = true;
+                        advance = Some(d);
+                    }
+                    stimulus_seen = true;
+                }
+                StmtKind::Operation(_) => {
+                    if stimulus_seen {
+                        self.error(span, format!("{what} has exactly one `do` line"));
+                    } else if !rules.is_empty() || in_afterwards || !outside_effects.is_empty() {
+                        self.error(span, format!("the `do` line comes first in {what}"));
+                    }
+                    stimulus_seen = true;
+                }
                 StmtKind::Close(h) => {
-                    if request.is_some() || close.is_some() {
-                        self.error(span, format!("{what} has exactly one `request` or `close`"));
+                    if stimulus_seen {
+                        self.error(span, format!("{what} has exactly one `do` line"));
                     } else if !rules.is_empty() || in_afterwards {
-                        self.error(span, format!("the `close` comes first in {what}"));
+                        self.error(span, format!("the `do` line comes first in {what}"));
                     } else {
                         let request_scope = Scope {
                             params: &param_types,
@@ -2023,12 +2225,13 @@ impl Checker {
                         }
                         close = Some(h);
                     }
+                    stimulus_seen = true;
                 }
                 StmtKind::Request(r) => {
-                    if request.is_some() || close.is_some() {
-                        self.error(span, format!("{what} has exactly one `request`"));
+                    if stimulus_seen {
+                        self.error(span, format!("{what} has exactly one `do` line"));
                     } else if !rules.is_empty() || in_afterwards {
-                        self.error(span, format!("the `request` comes first in {what}"));
+                        self.error(span, format!("the `do` line comes first in {what}"));
                     } else {
                         let request_scope = Scope {
                             params: &param_types,
@@ -2038,6 +2241,7 @@ impl Checker {
                         };
                         request = self.request(r, &request_scope, &name.name);
                     }
+                    stimulus_seen = true;
                 }
                 StmtKind::Expect(_) | StmtKind::When(..) | StmtKind::Otherwise(_) => {
                     if in_afterwards {
@@ -2123,10 +2327,19 @@ impl Checker {
             }
         }
 
-        let has_request = body
+        if body
             .stmts
             .iter()
-            .any(|s| matches!(s.kind, StmtKind::Request(_) | StmtKind::Close(_)));
+            .any(|s| matches!(s.kind, StmtKind::Advance(_)))
+        {
+            return self.clock_action(name, checked_params, advance, body, errors_before);
+        }
+        let has_request = body.stmts.iter().any(|s| {
+            matches!(
+                s.kind,
+                StmtKind::Request(_) | StmtKind::Close(_) | StmtKind::Operation(_)
+            )
+        });
         let closes = body
             .stmts
             .iter()
@@ -2140,13 +2353,10 @@ impl Checker {
                 ),
             );
         }
-        if !has_request && rules.is_empty() && !posts.is_empty() {
-            return self.environment_action(name, checked_params, &posts, &scope, errors_before);
-        }
         if request.is_none() && !has_request {
             self.error(
                 name.span.clone(),
-                format!("`{}` has no `request`; {what} starts with one, such as `request http GET \"/\" on api`, or, without one, only sets `now`, such as `afterwards now becomes now + delay`", name.name),
+                format!("`{}` has no `do` line; {what} starts with the one thing it does, such as `do http GET \"/\" on api` or `do clock advance delay`", name.name),
             );
         }
         if closes {
@@ -2168,12 +2378,15 @@ impl Checker {
                 );
             }
         } else if rules.is_empty() {
-            if !body.stmts.iter().any(|s| {
-                matches!(
-                    s.kind,
-                    StmtKind::Expect(_) | StmtKind::When(..) | StmtKind::Otherwise(_)
-                )
-            }) {
+            // An operation of a dependency need not expect anything of its result (ADR 0038).
+            if !operates
+                && !body.stmts.iter().any(|s| {
+                    matches!(
+                        s.kind,
+                        StmtKind::Expect(_) | StmtKind::When(..) | StmtKind::Otherwise(_)
+                    )
+                })
+            {
                 self.error(
                     name.span.clone(),
                     format!("`{}` has no expectation; add an `expect` line", name.name),
@@ -2259,6 +2472,15 @@ impl Checker {
                 &opening
             }
             _ => decl,
+        };
+        // An operation's result fields are its imitation's (ADR 0038).
+        let operation_decl;
+        let decl = match &operation {
+            Some(op) => {
+                operation_decl = operation_declaration(op);
+                &operation_decl
+            }
+            None => decl,
         };
         let mut shapes: Vec<(String, Shape)> = request
             .as_ref()
@@ -2470,12 +2692,13 @@ impl Checker {
         if self.errors.len() > errors_before {
             return None;
         }
-        if let Some(handle) = close {
+        if close.is_some() || (operation.is_some() && checked_rules.is_empty()) {
             return Some(ActionDef {
                 name: name.name.clone(),
                 params: checked_params,
                 request: None,
-                close: Some(handle.clone()),
+                close: close.cloned(),
+                operation,
                 rules: vec![Rule {
                     when: None,
                     fields: Vec::new(),
@@ -2491,43 +2714,58 @@ impl Checker {
                 effects: action_effects,
             });
         }
+        let request = match (request, &operation) {
+            (Some((r, _)), _) => Some(r),
+            (None, Some(_)) => None,
+            (None, None) => return None,
+        };
         Some(ActionDef {
             name: name.name.clone(),
             params: checked_params,
-            request: Some(request?.0),
+            request,
             close: None,
+            operation,
             rules: checked_rules,
             updates: action_updates.into_iter().map(|(u, _)| u).collect(),
             effects: action_effects,
         })
     }
 
-    /// An action without a request: it changes only the environment, which is `now` for now (ADR 0020). A
+    /// An action that moves time, with `do clock advance` (ADR 0039). It changes only the environment: a
     /// change to the model without a request would make the model disagree with the service unseen.
-    fn environment_action(
+    fn clock_action(
         &mut self,
         name: &Ident,
         params: Vec<(String, usize)>,
-        posts: &[(&Post, Span)],
-        scope: &Scope,
+        advance: Option<&Expr>,
+        body: &Block,
         errors_before: usize,
     ) -> Option<ActionDef> {
-        let mut updates = Vec::new();
-        for (p, span) in posts {
-            let Some(u) = self.afterwards(p, scope) else {
-                continue;
-            };
-            match &u {
-                Update::Set(x, _) if x == NOW => updates.push((u, span.clone())),
-                _ => self.error(
-                    span.clone(),
+        for stmt in &body.stmts {
+            if !matches!(stmt.kind, StmtKind::Advance(_)) {
+                self.error(
+                    stmt.span.clone(),
                     format!(
-                        "`{}` sends no request, so it can only set `now`; a change to the model needs a request whose response shows it",
+                        "`{}` moves time, which the service does not answer and the model does not change by; its only line is `do clock advance`",
                         name.name
                     ),
-                ),
+                );
             }
         }
+        let updates: Vec<(Update, Span)> = advance
+            .map(|d| {
+                let now = Expr {
+                    kind: ExprKind::Name(NOW.into()),
+                    span: d.span.clone(),
+                };
+                let later = Expr {
+                    kind: ExprKind::Binary(BinOp::Add, Box::new(now), Box::new(d.clone())),
+                    span: d.span.clone(),
+                };
+                (Update::Set(NOW.into(), later), d.span.clone())
+            })
+            .into_iter()
+            .collect();
         self.contradictions(&[], &updates);
         if self.errors.len() > errors_before {
             return None;
@@ -2537,6 +2775,7 @@ impl Checker {
             params,
             request: None,
             close: None,
+            operation: None,
             rules: vec![Rule {
                 when: None,
                 fields: Vec::new(),
@@ -2619,7 +2858,19 @@ impl Checker {
                 x.clone(),
                 Some(format!("{}{}", format::expr(k), path.join("."))),
             ),
+            // One line for each element: what it updates depends on the elements.
+            Update::Each(_, inner) => (key_state(inner), None),
         };
+        fn key_state(u: &Update) -> String {
+            match u {
+                Update::Set(x, _)
+                | Update::Put(x, _, _)
+                | Update::PutField(x, _, _, _)
+                | Update::Remove(x, _)
+                | Update::Insert(x, _) => x.clone(),
+                Update::Each(_, inner) => key_state(inner),
+            }
+        }
         for (i, (u, span)) in new.iter().enumerate() {
             let (state, k) = key(u);
             let clash = old.iter().chain(&new[..i]).any(|(o, _)| {
@@ -2635,6 +2886,551 @@ impl Checker {
                 );
             }
         }
+    }
+
+    /// Checks a `dependency` block (ADR 0038) against its imitation's declaration: the address, the
+    /// settings and the resources, each setting a literal of its type.
+    fn dependency_block(&mut self, d: &Dependency) -> Option<DependencyDef> {
+        let name = &d.name;
+        if protocol::adapter(&name.name).is_some()
+            || ["close", "clock"].contains(&name.name.as_str())
+        {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "`{}` follows `do` with a meaning of its own; choose another name for the dependency",
+                    name.name
+                ),
+            );
+        }
+        let Some(imitation) = crate::imitation::imitation(&d.imitation.name) else {
+            self.error(
+                d.imitation.span.clone(),
+                format!(
+                    "unknown imitation `{}`; the imitations are {}",
+                    d.imitation.name,
+                    crate::imitation::known()
+                ),
+            );
+            return None;
+        };
+        let decl = imitation.declaration();
+        let at = match &d.at.kind {
+            ExprKind::Str(parts) => match parts.as_slice() {
+                [StrPart::Lit(s)] => s.rsplit_once(':').and_then(|(h, p)| {
+                    let port = p.parse::<u16>().ok().filter(|p| *p > 0)?;
+                    (!h.is_empty()).then(|| (h.to_string(), port))
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((host, port)) = at else {
+            self.error(
+                d.at.span.clone(),
+                "the service reaches a dependency at `\"<host>:<port>\"`, such as `\"sqs.test:80\"`",
+            );
+            return None;
+        };
+        let mut lines = Vec::new();
+        let mut resources = Vec::new();
+        for entry in &d.entries {
+            match entry {
+                DependencyEntry::Setting(line) => lines.push(line),
+                DependencyEntry::Resource(r) => {
+                    let Some(kind) = decl.resource(&r.kind.name) else {
+                        let kinds: Vec<&str> = decl.resources.iter().map(|k| k.name).collect();
+                        self.error(
+                            r.kind.span.clone(),
+                            format!(
+                                "`{}` is neither a setting nor a kind of resource of `{}`; its settings are {}, and its resources {}",
+                                r.kind.name,
+                                decl.name,
+                                protocol::names(decl.settings.iter().map(|s| s.name)),
+                                protocol::names(kinds)
+                            ),
+                        );
+                        continue;
+                    };
+                    if resources
+                        .iter()
+                        .any(|x: &pbt_imitation::Resource| x.name == r.name.name)
+                    {
+                        self.error(
+                            r.name.span.clone(),
+                            format!("`{}` already has a resource `{}`", name.name, r.name.name),
+                        );
+                        continue;
+                    }
+                    let what = format!("the {} `{}`", kind.name, r.name.name);
+                    let lines: Vec<&SettingLine> = r.settings.iter().collect();
+                    let settings =
+                        self.imitation_settings(&kind.settings, &lines, &what, &r.name.span);
+                    resources.push(pbt_imitation::Resource {
+                        kind: kind.name.to_string(),
+                        name: r.name.name.clone(),
+                        settings,
+                    });
+                }
+            }
+        }
+        let what = format!("`{}`", decl.name);
+        let settings = self.imitation_settings(&decl.settings, &lines, &what, &name.span);
+        // The imitation checks what the declaration cannot say, such as a FIFO queue's name.
+        if let Err(e) = imitation.create(&settings, &resources) {
+            self.error(name.span.clone(), e);
+            return None;
+        }
+        Some(DependencyDef {
+            name: name.name.clone(),
+            imitation: decl.name.to_string(),
+            host,
+            port,
+            settings,
+            resources,
+        })
+    }
+
+    /// The settings `lines` give, each a literal of its declared type, and the defaults of those they do
+    /// not. `what` names their owner, which `span` points at, for messages.
+    fn imitation_settings(
+        &mut self,
+        declared: &[pbt_imitation::Setting],
+        lines: &[&SettingLine],
+        what: &str,
+        span: &Span,
+    ) -> Vec<(String, pbt_imitation::Val)> {
+        use pbt_imitation::{Type, Val};
+        let mut out: Vec<(String, Val)> = Vec::new();
+        for line in lines {
+            let key = &line.name.name;
+            let Some(setting) = declared.iter().find(|s| s.name == key) else {
+                self.error(
+                    line.name.span.clone(),
+                    format!(
+                        "`{key}` is not a setting of {what}; its settings are {}",
+                        protocol::names(declared.iter().map(|s| s.name))
+                    ),
+                );
+                continue;
+            };
+            if out.iter().any(|(n, _)| n == key) {
+                self.error(line.name.span.clone(), format!("`{key}` is given twice"));
+                continue;
+            }
+            let value = match (setting.ty, &line.value.kind) {
+                (Type::Bool, ExprKind::Bool(b)) => Some(Val::Bool(*b)),
+                (Type::Integer, ExprKind::Num(n)) => Some(Val::Int(*n)),
+                (Type::Duration, ExprKind::Duration(n, unit)) => {
+                    Some(Val::Duration((*n * unit.millis()) as i64))
+                }
+                (Type::Text, ExprKind::Str(parts)) => match parts.as_slice() {
+                    [StrPart::Lit(s)] => Some(Val::Text(s.clone())),
+                    [] => Some(Val::Text(String::new())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(value) = value else {
+                let want = match setting.ty {
+                    Type::Bool => "`true` or `false`",
+                    Type::Integer => "an integer",
+                    Type::Duration => "a duration, such as `30s`",
+                    _ => "text, without `{…}`",
+                };
+                self.error(line.value.span.clone(), format!("`{key}` is {want}"));
+                continue;
+            };
+            out.push((key.clone(), value));
+        }
+        for setting in declared {
+            if out.iter().any(|(n, _)| n == setting.name) {
+                continue;
+            }
+            match &setting.default {
+                Some(v) => out.push((setting.name.to_string(), v.clone())),
+                None if setting.required => {
+                    self.error(span.clone(), format!("{what} needs `{} = …`", setting.name))
+                }
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// The type a value of an imitation's type has in the model.
+    fn imitation_type(&mut self, ty: pbt_imitation::Type) -> Ty {
+        use pbt_imitation::Type;
+        match ty {
+            Type::Bool => Ty::Bool,
+            Type::Integer => Ty::Num,
+            Type::Text => Ty::Text,
+            Type::Duration => Ty::Duration,
+            Type::Handle => Ty::Handle,
+            Type::Body => self.fresh(),
+        }
+    }
+
+    /// Checks a value given for a slot or a field of an imitation's type `ty`, named `what`.
+    fn imitation_value(&mut self, ty: pbt_imitation::Type, e: &Expr, scope: &Scope, what: &str) {
+        let found = self.infer(e, scope);
+        if ty == pbt_imitation::Type::Body {
+            // Text is sent as it is, anything else as JSON; neither a time nor a handle has a form of its own.
+            self.wire(found, e);
+            return;
+        }
+        let want = self.imitation_type(ty);
+        if !self.unify(&found, &want) {
+            let (want, found) = (self.describe(&want), self.describe(&found));
+            self.error(
+                e.span.clone(),
+                format!("{what} is {want}, but this is {found}"),
+            );
+        }
+    }
+
+    /// The dependency an operation or an observation names, its imitation's declaration, and the resource
+    /// it names, all checked.
+    fn dependency_of(
+        &mut self,
+        op: &Operation,
+    ) -> Option<(
+        DependencyDef,
+        &'static pbt_imitation::Declaration,
+        Option<String>,
+    )> {
+        // A dependency whose block failed to check has been reported there.
+        let dep = self
+            .dependencies
+            .iter()
+            .find(|d| d.name == op.dependency.name)?
+            .clone();
+        let decl = crate::imitation::imitation(&dep.imitation)
+            .expect("checked: a known imitation")
+            .declaration();
+        let resource = match &op.resource {
+            Some(r) if dep.resources.iter().any(|x| x.name == r.name) => Some(r.name.clone()),
+            Some(r) => {
+                self.error(
+                    r.span.clone(),
+                    format!(
+                        "`{}` is not a resource of `{}`; its resources are {}",
+                        r.name,
+                        dep.name,
+                        protocol::names(dep.resources.iter().map(|x| x.name.as_str()))
+                    ),
+                );
+                return None;
+            }
+            None if decl.resources.is_empty() => None,
+            None => {
+                let example = dep.resources.first().map_or("…", |r| r.name.as_str());
+                self.error(
+                    op.name.span.clone(),
+                    format!(
+                        "`{} {}` acts on one of the dependency's resources, such as `on {example}`",
+                        op.dependency.name, op.name.name
+                    ),
+                );
+                return None;
+            }
+        };
+        Some((dep, decl, resource))
+    }
+
+    #[allow(clippy::type_complexity)]
+    /// Checks a `do` line on a dependency (ADR 0038) against its imitation's declaration. Its values are
+    /// built from the action's arguments. Returns the operation, and the names its `any` slots bind with
+    /// their types.
+    fn operation(
+        &mut self,
+        op: &Operation,
+        params: &[Param],
+        param_types: &BTreeMap<String, Ty>,
+    ) -> Option<(OperationDef, Vec<(String, Ty, Span)>)> {
+        use pbt_imitation::{Part, Type};
+        let errors = self.errors.len();
+        let (dep, decl, resource) = self.dependency_of(op)?;
+        let Some(od) = decl.operation(&op.name.name) else {
+            self.error(
+                op.name.span.clone(),
+                format!(
+                    "`{}` is not an operation of `{}`; its operations are {}",
+                    op.name.name,
+                    dep.name,
+                    protocol::names(decl.operations.iter().map(|o| o.name))
+                ),
+            );
+            return None;
+        };
+        let form = |dep: &str| {
+            let mut s = format!("do {dep} {}", od.name);
+            for part in &od.head {
+                s.push(' ');
+                match part {
+                    Part::Word(w) => s.push_str(w),
+                    Part::Slot { name, .. } => s.push_str(&format!("<{name}>")),
+                    Part::Binds { name, .. } => s.push_str(&format!("any <{name}>")),
+                }
+            }
+            if !decl.resources.is_empty() {
+                s.push_str(" on <resource>");
+            }
+            if !od.fields.is_empty() {
+                let fields: Vec<String> =
+                    od.fields.iter().map(|f| format!("{} …", f.name)).collect();
+                s.push_str(&format!(" [with {}]", fields.join(", ")));
+            }
+            s
+        };
+        if op.head.len() != od.head.len() {
+            self.error(
+                op.name.span.clone(),
+                format!(
+                    "`{} {}` is written `{}`",
+                    dep.name,
+                    od.name,
+                    form(&dep.name)
+                ),
+            );
+            return None;
+        }
+        let scope = Scope {
+            params: param_types,
+            bindings: None,
+            states: false,
+            context: "an operation, which is built from the action's arguments",
+        };
+        let mut args = Vec::new();
+        let mut binds = Vec::new();
+        let mut delivers = None;
+        for (part, e) in od.head.iter().zip(&op.head) {
+            match part {
+                Part::Word(w) => {
+                    if !matches!(&e.kind, ExprKind::Name(n) if n == w) {
+                        self.error(
+                            e.span.clone(),
+                            format!(
+                                "`{} {}` is written `{}`",
+                                dep.name,
+                                od.name,
+                                form(&dep.name)
+                            ),
+                        );
+                    }
+                }
+                Part::Binds { name, ty } => match &e.kind {
+                    ExprKind::Any(id) => {
+                        if param_types.contains_key(&id.name)
+                            || self.states.contains_key(&id.name)
+                            || self.randoms.contains_key(&id.name)
+                        {
+                            self.error(
+                                id.span.clone(),
+                                format!("`{}` is already defined; choose another name", id.name),
+                            );
+                        }
+                        let ty = self.imitation_type(*ty);
+                        binds.push((id.name.clone(), ty, id.span.clone()));
+                    }
+                    _ => {
+                        self.error(
+                            e.span.clone(),
+                            format!(
+                                "the {name} is picked by `{}`, so it is bound rather than written, such as `any m`",
+                                dep.name
+                            ),
+                        );
+                    }
+                },
+                Part::Slot { name, ty } if od.delivers && *ty == Type::Handle => {
+                    // What is delivered is the imitation's pick, which the action whose argument can be drawn
+                    // as it handles (ADR 0038).
+                    let drawn = match &e.kind {
+                        ExprKind::Name(n) => {
+                            params.iter().find(|p| p.name.name == *n).and_then(|p| {
+                                match p.from.as_slice() {
+                                    [
+                                        Source {
+                                            kind: SourceKind::OneOf(state),
+                                            ..
+                                        },
+                                    ] => Some((n.clone(), state.name.clone())),
+                                    _ => None,
+                                }
+                            })
+                        }
+                        _ => None,
+                    };
+                    match drawn {
+                        Some(d) => delivers = Some(d),
+                        None => self.error(
+                            e.span.clone(),
+                            format!(
+                                "the {name} `{}` delivers is its pick; write an argument drawn with `one of <state>`, such as `m` in `action handle(m from one of sent)`, and the action handles what can be drawn as it",
+                                dep.name
+                            ),
+                        ),
+                    }
+                }
+                Part::Slot { name, ty } => {
+                    self.imitation_value(*ty, e, &scope, &format!("`{name}`"));
+                    args.push((name.to_string(), e.clone()));
+                }
+            }
+        }
+        for (field, value) in &op.with {
+            let Some(f) = od.fields.iter().find(|f| f.name == field.name) else {
+                self.infer(value, &scope);
+                self.error(
+                    field.span.clone(),
+                    format!(
+                        "`{}` is not a field of `{} {}`; its fields are {}",
+                        field.name,
+                        dep.name,
+                        od.name,
+                        protocol::names(od.fields.iter().map(|f| f.name))
+                    ),
+                );
+                continue;
+            };
+            if args.iter().any(|(n, _)| *n == field.name) {
+                self.error(
+                    field.span.clone(),
+                    format!("`{}` is given twice", field.name),
+                );
+                continue;
+            }
+            self.imitation_value(f.ty, value, &scope, &format!("`{}`", field.name));
+            args.push((field.name.clone(), value.clone()));
+        }
+        for f in od.fields.iter().filter(|f| f.required) {
+            if !op.with.iter().any(|(n, _)| n.name == f.name) {
+                self.error(
+                    op.name.span.clone(),
+                    format!("`{} {}` needs `with {} …`", dep.name, od.name, f.name),
+                );
+            }
+        }
+        if od.delivers && params.len() != 1 {
+            self.error(
+                op.name.span.clone(),
+                format!(
+                    "an action that `{}` delivers to has one argument: what is delivered",
+                    dep.name
+                ),
+            );
+        }
+        if self.errors.len() > errors {
+            return None;
+        }
+        Some((
+            OperationDef {
+                dependency: dep.name.clone(),
+                imitation: dep.imitation.clone(),
+                operation: od.name.to_string(),
+                resource: resource.unwrap_or_default(),
+                args,
+                binds: binds.iter().map(|(n, _, _)| n.clone()).collect(),
+                delivers,
+            },
+            binds,
+        ))
+    }
+
+    /// Checks an effect line about an imitated dependency (ADR 0038): one of its observations, with values
+    /// to match for the head's slots and the fields given.
+    fn dependency_effect(
+        &mut self,
+        op: &Operation,
+        scope: &Scope,
+        bound: &mut Vec<(String, Ty, Span)>,
+    ) -> Option<EffectDefKind> {
+        use pbt_imitation::Part;
+        let (dep, decl, resource) = self.dependency_of(op)?;
+        let Some(od) = decl.observation(&op.name.name) else {
+            self.error(
+                op.name.span.clone(),
+                format!(
+                    "`{}` is not something `{}` observes the service doing; it observes {}",
+                    op.name.name,
+                    dep.name,
+                    protocol::names(decl.observations.iter().map(|o| o.name))
+                ),
+            );
+            return None;
+        };
+        let start = bound.len();
+        let mut fields = Vec::new();
+        if op.head.len() != od.head.len() {
+            self.error(
+                op.name.span.clone(),
+                format!(
+                    "`expect {} {}` has {} values before `on`",
+                    dep.name,
+                    od.name,
+                    od.head.len()
+                ),
+            );
+            return None;
+        }
+        for (part, e) in od.head.iter().zip(&op.head) {
+            match part {
+                Part::Word(w) => {
+                    if !matches!(&e.kind, ExprKind::Name(n) if n == w) {
+                        self.error(e.span.clone(), format!("expected `{w}`"));
+                    }
+                }
+                Part::Slot { name, ty } | Part::Binds { name, ty } => {
+                    self.imitation_value(*ty, e, scope, &format!("`{name}`"));
+                    fields.push((name.to_string(), e.clone()));
+                }
+            }
+        }
+        for (field, value) in &op.with {
+            if !od.fields.iter().any(|f| f.name == field.name) {
+                self.infer(value, scope);
+                self.error(
+                    field.span.clone(),
+                    format!(
+                        "`{}` is not a field of `{} {}`; its fields are {}",
+                        field.name,
+                        dep.name,
+                        od.name,
+                        protocol::names(od.fields.iter().map(|f| f.name))
+                    ),
+                );
+                continue;
+            }
+            let ty = od
+                .fields
+                .iter()
+                .find(|f| f.name == field.name)
+                .expect("checked above")
+                .ty;
+            if let ExprKind::Any(id) = &value.kind {
+                bound.push((id.name.clone(), self.fresh(), id.span.clone()));
+            } else {
+                self.imitation_value(ty, value, scope, &format!("`{}`", field.name));
+            }
+            fields.push((field.name.clone(), value.clone()));
+        }
+        if let Some((n, _, span)) = bound.get(start) {
+            self.error(
+                span.clone(),
+                format!(
+                    "a line about `{}` matches every call it describes, so it cannot bind `{n}` with `any`; write the value it must have",
+                    dep.name
+                ),
+            );
+            return None;
+        }
+        Some(EffectDefKind::Dependency {
+            dependency: dep.name.clone(),
+            observation: od.name.to_string(),
+            resource,
+            fields,
+        })
     }
 
     /// Checks a `protocol` block (ADR 0032): known settings, each a literal, files read relative to the
@@ -3208,7 +4004,11 @@ impl Checker {
         bound: &mut Vec<(String, Ty, Span)>,
     ) -> Option<EffectDef> {
         // Events are read from connections the framework holds, so they need no observing (ADR 0034).
-        if !matches!(e.kind, EffectKind::Event { .. } | EffectKind::End { .. }) {
+        // Nor are what the service does to an imitated dependency, which the imitation reports (ADR 0038).
+        if !matches!(
+            e.kind,
+            EffectKind::Event { .. } | EffectKind::End { .. } | EffectKind::Dependency(_)
+        ) {
             self.uses_effects = true;
         }
         let start = bound.len();
@@ -3273,6 +4073,7 @@ impl Checker {
             }
         };
         let kind = match &e.kind {
+            EffectKind::Dependency(op) => self.dependency_effect(op, scope, bound)?,
             EffectKind::Event { handle, fields } | EffectKind::End { handle, fields } => {
                 let end = matches!(e.kind, EffectKind::End { .. });
                 self.event(handle, fields, end, scope, bound)?
@@ -3728,6 +4529,60 @@ impl Checker {
             );
         };
         match post {
+            Post::BecomesEach(target, value, each) => {
+                let collection = self.infer(&each.collection, scope);
+                let element = match self.element(&collection) {
+                    Some(t) => t,
+                    None => {
+                        let found = self.describe(&collection);
+                        self.error(
+                            each.collection.span.clone(),
+                            format!("`for each` needs a map, a set or a list after `in`, but this is {found}"),
+                        );
+                        return None;
+                    }
+                };
+                let n = &each.name.name;
+                if scope.params.contains_key(n)
+                    || scope.bindings.is_some_and(|b| b.contains_key(n))
+                    || self.states.contains_key(n)
+                    || self.randoms.contains_key(n)
+                {
+                    self.error(
+                        each.name.span.clone(),
+                        format!("`{n}` is already defined; choose another name for each element"),
+                    );
+                    return None;
+                }
+                let mut params = scope.params.clone();
+                params.insert(n.clone(), element);
+                let inner = Scope {
+                    params: &params,
+                    bindings: scope.bindings,
+                    states: scope.states,
+                    context: scope.context,
+                };
+                if let Some(f) = &each.filter {
+                    self.condition(f, &inner, "`where`");
+                }
+                let update =
+                    self.afterwards(&Post::Becomes(target.clone(), value.clone()), &inner)?;
+                Some(Update::Each(
+                    EachDef {
+                        name: n.clone(),
+                        collection: each.collection.clone(),
+                        filter: each.filter.clone(),
+                    },
+                    Box::new(update),
+                ))
+            }
+            Post::Becomes(target, _) if matches!(&target.kind, ExprKind::Name(x) if x == NOW) => {
+                self.error(
+                    target.span.clone(),
+                    "time is moved by an action of its own, `do clock advance <duration>`, not by an `afterwards` line (ADR 0039)",
+                );
+                None
+            }
             Post::Becomes(target, value) => {
                 let (state, span, update) = match &target.kind {
                     ExprKind::Name(x) => (
@@ -3849,6 +4704,41 @@ impl Checker {
 
     fn infer(&mut self, e: &Expr, scope: &Scope) -> Ty {
         match &e.kind {
+            ExprKind::Read(dependency, resource) => {
+                if !scope.states {
+                    self.error(
+                        e.span.clone(),
+                        format!(
+                            "`{}.{}` cannot be used in {}",
+                            dependency.name, resource.name, scope.context
+                        ),
+                    );
+                    return self.fresh();
+                }
+                let Some(dep) = self.dependencies.iter().find(|d| d.name == dependency.name) else {
+                    // A dependency whose block has a mistake is reported there.
+                    if !self.dependency_names.contains(&dependency.name) {
+                        self.error(
+                            dependency.span.clone(),
+                            format!("`{}` is not a dependency", dependency.name),
+                        );
+                    }
+                    return self.fresh();
+                };
+                if !dep.resources.iter().any(|r| r.name == resource.name) {
+                    let known = protocol::names(dep.resources.iter().map(|r| r.name.as_str()));
+                    self.error(
+                        resource.span.clone(),
+                        format!(
+                            "`{}` is not a resource of `{}`; its resources are {known}",
+                            resource.name, dependency.name
+                        ),
+                    );
+                    return self.fresh();
+                }
+                // What a queue holds: the bodies of its messages (ADR 0038).
+                Ty::List(Box::new(self.fresh()))
+            }
             ExprKind::Num(_) => Ty::Num,
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Raw { .. } => Ty::Text,

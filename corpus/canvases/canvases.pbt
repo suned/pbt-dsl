@@ -26,7 +26,7 @@ random colours = text matching /#[0-9a-f]{6}/
 
 // A PUT or fill that succeeds touches every pixel of a canvas. Everything else is quick.
 action put(name from names, w from sides, h from sides) {
-  request http PUT "/canvases/{name}" on api with body {"width": w, "height": h}
+  do http PUT "/canvases/{name}" on api with body {"width": w, "height": h}
   // The canvases hold 4,194,304 pixels in all. A canvas being replaced still counts.
   when sum of width[n] * height[n] for each n in width + w * h > 4194304 -> {
     expect status 507, body {"error": "full"}, within 50ms
@@ -51,12 +51,12 @@ action put(name from names, w from sides, h from sides) {
 }
 
 action put_invalid(name from invalid_names) {
-  request http PUT "/canvases/{name}" on api with body {"width": 1, "height": 1}
+  do http PUT "/canvases/{name}" on api with body {"width": 1, "height": 1}
   expect status 400, body {"error": "invalid_name"}, within 50ms
 }
 
 action fill(name from names, c from colours) {
-  request http POST "/canvases/{name}/fill" on api with body {"colour": c}
+  do http POST "/canvases/{name}/fill" on api with body {"colour": c}
   when name not in width -> expect status 404, body {"error": "not_found"}, within 50ms
   otherwise              -> {
     expect status 204, within 100ms
@@ -65,7 +65,7 @@ action fill(name from names, c from colours) {
 }
 
 action get(name from names, x from coordinates, y from coordinates) {
-  request http GET "/canvases/{name}/pixels/{x}/{y}" on api
+  do http GET "/canvases/{name}/pixels/{x}/{y}" on api
   when name not in width                     -> expect status 404, body {"error": "not_found"},
     within 50ms
   when x >= width[name] or y >= height[name] -> expect status 404, body {"error": "not_found"},
@@ -75,7 +75,7 @@ action get(name from names, x from coordinates, y from coordinates) {
 }
 
 action delete(name from names) {
-  request http DELETE "/canvases/{name}" on api
+  do http DELETE "/canvases/{name}" on api
   when name not in width -> expect status 404, body {"error": "not_found"}, within 50ms
   otherwise              -> {
     expect status 204, within 50ms
