@@ -42,7 +42,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0003](0003-black-box-testing-over-network-protocols.md) | Test the SUT as a black box over network protocols, inside a controlled environment | Accepted |
 | [0004](0004-verify-framework-with-planted-bug-corpus.md) | Verify the framework against a corpus of reference services with planted bugs | Accepted |
 | [0005](0005-manage-development-dependencies-with-devbox.md) | Manage development dependencies with devbox | Accepted |
-| [0006](0006-layout-of-a-reference-corpus-entry.md) | Layout of a reference corpus entry | Accepted |
+| [0006](0006-layout-of-a-reference-corpus-entry.md) | Layout of a reference corpus entry | Accepted; amended by [0041](0041-run-several-services-together.md) |
 | [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md) | Run each SUT in a microVM behind a per-platform VM driver | Proposed |
 | [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) | Write the PBT runtime with choice-sequence shrinking | Accepted |
 | [0009](0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md) | Pin the Rust toolchain with rustup inside devbox | Accepted |
@@ -77,4 +77,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0038](0038-imitated-infrastructure-in-the-dsl.md) | Imitated infrastructure in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0039](0039-mark-an-action-s-stimulus-with-do.md) | Mark an action's stimulus with `do` | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted |
-| [0041](0041-run-several-services-together.md) | Run several services together | Proposed |
+| [0041](0041-run-several-services-together.md) | Run several services together | Accepted |

@@ -312,7 +312,7 @@ starting points, not recommendations.
   already has (Compose, Kubernetes manifests), so that it is not stated twice. A deployment described in
   Terraform states cloud resources rather than how they are wired locally, so at most the names of
   queues, topics and tables could be taken from it.
-  [ADR 0041](adr/0041-run-several-services-together.md) proposes several `service` blocks in one
+  [ADR 0041](adr/0041-run-several-services-together.md) decides several `service` blocks in one
   specification for services run together, each reaching the others at an address the framework names
   after the block. Still open: replicas, infrastructure run beside the services, importing a project's own
   files, and a service with another's address baked in under a name that is not that service's block's.

@@ -1,6 +1,6 @@
 # 0041. Run several services together
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-05
 - **Deciders:** project owner
 - **Related:** [0006](0006-layout-of-a-reference-corpus-entry.md), [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
@@ -88,7 +88,7 @@ framework does with the traffic between them.
 
 ## Decision
 
-Options 1 (b), 2 (a), 3 (b), 4 (b) and 5 (b), if accepted. A specification may declare several services.
+Options 1 (b), 2 (a), 3 (b), 4 (b) and 5 (b). A specification may declare several services.
 Each runs in a VM of its own, from its own image; the framework is the network between them, and tells
 each where the others are. The traffic between them is not an effect. The specification describes the
 system they make up.
@@ -365,5 +365,5 @@ Until then the acceptance tests leave that bug out.
   receives a delivery from a queue they share, and how a specification states something about traffic
   between services when it needs to (a time budget for one hop, a call made once, a header passed on)
   without giving up this record's default.
-- If accepted, `docs/language.md` describes several services when the first step is implemented, and ADR
+- `docs/language.md` describes several services when the first step is implemented, and ADR
   0006's status line records the amendment to its layout.

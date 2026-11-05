@@ -75,7 +75,7 @@ step says. The imitation runs on the host, so its bugs are caught with plain pro
 for the record on faults; the acceptance tests leave them out.
 
 `shop` is not yet specified. It is the target for running several services together
-([ADR 0041](../docs/adr/0041-run-several-services-together.md), proposed): checkout, in Node, takes orders
+([ADR 0041](../docs/adr/0041-run-several-services-together.md)): checkout, in Node, takes orders
 and calls inventory and payments, in Python, over HTTP, each with only its standard library and each in a
 directory of its own. Every one of its bugs is invisible from any one service's interface: each shows only
 in a service other than the one the request went to (stock still reserved after a refused order, a balance
