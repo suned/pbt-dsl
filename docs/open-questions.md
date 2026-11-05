@@ -60,15 +60,12 @@ starting points, not recommendations.
   imitation is, behind an interface users can implement, with SQS first over the AWS JSON protocol and
   `corpus/fulfilment` as its target. Open with it: SQS's older query protocol, which older SDKs speak, and
   how an imitation's conformance check against real infrastructure is run in CI.
-- **Services packaged as serverless functions.** A service deployed as functions (AWS Lambda) has no
-  server that listens on a port: each entry point is a handler invoked with an event, such as an HTTP
-  request in the shape of the gateway in front of it (a function URL, or an API gateway with the claims
-  its authorizer adds), a batch of queue messages, a scheduled event, or database stream records.
-  Undecided: whether the framework speaks the function runtime's own interface (the Lambda runtime API)
-  or the service's image carries an adapter that turns HTTP into events; how one service exposes several
-  entry points, which [ADR 0013](adr/0013-run-configuration.md)'s single port does not allow; and how such
-  a service is packaged as an image when its build produces archives and runtime layers rather than an
-  image ([ADR 0010](adr/0010-package-suts-as-oci-images.md)).
+- **Functions packaged as archives.** [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)
+  runs AWS Lambda functions by serving the Runtime API to the function's own program, from an image or a
+  layer. Undecided: how a function is packaged when its build produces archives and runtime layers rather
+  than an image ([ADR 0010](adr/0010-package-suts-as-oci-images.md)), and how a layer that holds a
+  compiled function for one operating system only is named (a Linux build in a VM, a host build without
+  isolation). Joins the question on local images.
 - **Event buses and delivery to functions.** Between functions, messages often go through a bus that
   routes by rules on the event's fields (EventBridge) into queues, from which a poller the platform runs
   invokes the handler in batches, retries a failed message and moves it to a dead-letter queue after a
@@ -78,6 +75,8 @@ starting points, not recommendations.
   delivery order, duplication and delay become choices within their contract
   ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)). Extends the message
   queues question above from a broker's protocol to the routing around it.
+  [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md) decides the poller between an SQS
+  queue and a function; asynchronous invocation (a bus's rules, SNS, schedules) and its retries stay open.
 - **Creating the infrastructure's resources.** A database or queue run beside the service starts empty,
   but the service expects its tables (with their names, secondary indexes, streams and expiry), queues
   and buckets to exist, sometimes under names fixed in its code. Undecided: who creates them and from
@@ -262,7 +261,10 @@ starting points, not recommendations.
   values, not in the service's configuration. The framework still needs to know the port, to wait for it
   and to forward requests to it. The ADR on naming values should supersede ADR 0013's port declarations
   (and the `{api}` interpolation, which `--no-isolation --free-ports` relies on) rather than add a second
-  way.
+  way. [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md) argues the
+  other way: it moves `port` lines into `platform server`, where a port's name is the name of an entry
+  point, as a function URL's is on `lambda`, and actions and other services reach both by that name. This
+  question now weighs whether entry point names stay.
 - **Effect lines that pair with effects in more than one way.** The framework pairs each effect line with
   one observed effect that it matches, searching for a pairing that accounts for every line and every
   effect ([ADR 0021](adr/0021-effects-in-the-dsl.md)). Two lines that differ only in the names they bind,
@@ -457,7 +459,20 @@ starting points, not recommendations.
   the others can provide it. Best decided when there is a real user protocol to load.
   [ADR 0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) decides
   imitations of infrastructure that users write against a public interface, and leaves their loading to
-  this question, which makes it more pressing.
+  this question, which makes it more pressing. Decided with it: how the declarations the framework ships
+  (`imitate sqs`, and [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)'s
+  `platform lambda`) and those users write are kept from clashing, such as a prefix or a namespace for
+  every AWS declaration (`aws.sqs`, `aws.lambda`).
+- **A public interface for platforms.** [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)
+  puts `platform <name> { … }` in every `service` block, with two platforms built in and their
+  declarations internal: `server`, for a service that listens on ports, and `lambda`. Undecided: an interface users can implement for other platforms, as ADR 0032 gives protocols
+  and [ADR 0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) gives
+  imitations. It must cover platforms where the service connects to the platform and asks for work
+  (Lambda) and those where the platform connects to a server the service runs, on a port it chooses
+  (Cloud Run, Azure Functions' custom handlers): who connects to whom, whether the service has ports, what
+  an entry point is, and starting and stopping environments. Whether it is ADR 0037's interface with calls
+  for the service's lifecycle, or a kind of component of its own. Best decided with a third platform,
+  between the two built in.
 - **Command-line programs as SUTs.** Whether the framework tests non-interactive command-line programs
   (one action per invocation: arguments, input and files in; exit status, output streams and file effects
   out) as well as network services, which would let `pbt` test itself. ADR 0003 allows only network

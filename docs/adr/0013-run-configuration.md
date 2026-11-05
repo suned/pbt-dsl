@@ -1,6 +1,7 @@
 # 0013. Run configuration
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) (every `service` block names its platform, and its `port` lines are
+  resources of `platform server`)
 - **Date:** 2026-10-27
 - **Deciders:** project owner
 - **Related:** [0006](0006-layout-of-a-reference-corpus-entry.md), [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),

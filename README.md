@@ -189,6 +189,7 @@ corpus/              reference services with planted bugs, the framework's accep
   rooms/             chat rooms over GraphQL (Node, Apollo Server, graphql-ws), specified in rooms.pbt; its bugs show only in subscriptions
   fulfilment/        a warehouse fed by an SQS queue (Node, AWS SDK v3), specified in fulfilment.pbt; its bugs need an imitated queue
   shop/              three services that call each other (Node and Python), specified in shop.pbt; its bugs show only across services
+  referrals/         two AWS Lambda functions and two services they use (Go, aws-lambda-go); its bugs show only on Lambda, not yet specified
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
