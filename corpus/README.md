@@ -16,6 +16,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`projects`](projects/SPEC.md) | a GraphQL API: aliases, partial data with errors at a path, errors that leave `data` unchanged, nested fields of a mutation's result, error codes, HTTP status and an `Authorization` header | Node, Apollo Server |
 | [`rooms`](rooms/SPEC.md) | GraphQL subscriptions held open across actions: who may subscribe, events caused by other actions, delivery to exactly the right subscriptions, closing and ending | Node, Apollo Server, graphql-ws |
 | [`fulfilment`](fulfilment/SPEC.md) | infrastructure the framework imitates: an SQS queue that delivers at least once, in any order and in batches, a FIFO queue that deduplicates, calls and batch entries that fail, visibility timeouts, bodies that are not JSON | Node, AWS SDK v3 |
+| [`shop`](shop/SPEC.md) | several of the team's own services run together, each from its own image: checkout calling inventory and payments over HTTP, compensation of a refused order, a price read from another service, idempotency relied on across services, a retry whose first answer was lost between two services | Node and Python (standard libraries) |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -72,6 +73,19 @@ stands in for SQS with a local server that speaks the SDK's JSON protocol and an
 step says. The imitation runs on the host, so its bugs are caught with plain processes too. Three of them,
 `delete-before-send`, `failed-entries-ignored` and `skip-seen-messages`, need calls that fail, which wait
 for the record on faults; the acceptance tests leave them out.
+
+`shop` runs several services together ([ADR 0041](../docs/adr/0041-run-several-services-together.md)),
+specified in `shop.pbt`: checkout, in Node, takes orders
+and calls inventory and payments, in Python, over HTTP, each with only its standard library and each in a
+directory of its own. Every one of its bugs is invisible from any one service's interface: each shows only
+in a service other than the one the request went to (stock still reserved after a refused order, a balance
+refunded twice), or lives in a part of a service that only another service calls (a reservation that
+oversells, a charge that equals the balance declined). Every service accepts every variant of the entry,
+and a bug is a branch in the service it belongs to. One bug, `retry-new-key`, needs the network between
+checkout and payments to lose an answer after payments applied the charge, which waits for the record on
+faults; the acceptance tests leave it out. For now several services run only as host processes, so its
+bugs are caught with plain processes, and it has no VM test yet. Its self-check runs the three services as
+processes, with a proxy between checkout and payments that loses that answer when a step says so.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

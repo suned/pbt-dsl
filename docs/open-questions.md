@@ -162,6 +162,13 @@ starting points, not recommendations.
   until then. `fulfilment`'s `duplicate-reserve` stops the same way when it is found through an order
   placed twice: one placement's line names a second SKU, whose stock is a step of its own, and removing
   that step would need the line's SKU changed and the first SKU's stock raised at once. A time bound over a sum of sizes would stall the same way.
+  `shop`'s `oversell` stops the same way: found with two units in stock, an order for one and then one for
+  two, it would need the stock and the second order lowered at once to reach one unit and two orders for
+  one. Its `charge-unit-price` shows a related stall:
+  found at a later `get_balance`, it cannot reach its smallest case, which fails at the order itself,
+  because shrinking keeps only cases that fail the same check
+  ([ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md)), and the balance that
+  would move the failure there is the next value down.
 - **Deleting a step that a later value refers to.** An `earlier` value is drawn as an index into the values
   drawn so far, so deleting the step that drew one shifts what later choices mean: deleting
   `delete-keeps-pixels`' harmless first step, a `fill` of a canvas that does not exist, turned the steps
@@ -312,6 +319,19 @@ starting points, not recommendations.
   already has (Compose, Kubernetes manifests), so that it is not stated twice. A deployment described in
   Terraform states cloud resources rather than how they are wired locally, so at most the names of
   queues, topics and tables could be taken from it.
+  [ADR 0041](adr/0041-run-several-services-together.md) decides several `service` blocks in one
+  specification for services run together, each reaching the others at an address the framework names
+  after the block. Still open: replicas, infrastructure run beside the services, importing a project's own
+  files, and a service with another's address baked in under a name that is not that service's block's.
+- **Services that must start in order.** [ADR 0041](adr/0041-run-several-services-together.md) starts
+  services run together at once, in no order, and saves them when every port of every one accepts
+  connections. A service that calls another while it starts (to load its configuration, or register
+  itself) and does not retry fails to start. Undecided: whether a service block can say it starts after
+  another, as Compose's `depends_on` does, or such a service is expected to wait.
+- **Which service receives a delivery.** When several services run together consume one imitated queue
+  ([ADR 0038](adr/0038-imitated-infrastructure-in-the-dsl.md)), which of them receives a message is a
+  choice of the infrastructure (ADR 0025). Undecided: whether a `deliver` action names the service, or
+  the framework chooses and the action's rules hold whichever service it is.
 - **Settled state.** How a specification states what holds once every pending delivery has been made
   (ADR 0025), rather than after every action as invariants are checked
   ([ADR 0019](adr/0019-check-invariants-after-every-action.md)).
@@ -385,6 +405,41 @@ starting points, not recommendations.
   everything in the action, is enough; and, if names are added, what keeps them readable (short
   definitions, few or no parameters, no nesting, a language server and failure reports that show the
   condition expanded).
+- **Expectations on traffic between services.** [ADR 0041](adr/0041-run-several-services-together.md)
+  makes the calls between services run together not effects: no line states them, and nothing checks
+  them. There are cases for stating some of them:
+  - **a time budget for one hop**, a bound on when a call from one service to another is answered, which
+    locates the slow service where `within` on the response bounds only the whole request;
+  - **that a call happens, or happens once**: a checkout that charges twice with the same idempotency key
+    looks correct from outside while payments deduplicates, and is a bug once its window ends;
+  - **what a call carries**, such as an authorization or tenant header, or a trace id, passed on to the
+    next service, which only the wire shows;
+  - **the contract between two services**, which imitating one from its specification
+    ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)) depends on anyway.
+
+  The difficulty is [ADR 0021](adr/0021-effects-in-the-dsl.md)'s closed world: a rule's effect lines are
+  everything it may do, so if lines on traffic between services meant the same, stating one call would
+  force a specification to state them all, and so fix how the work is split between services, which
+  ADR 0041 rejects. The directions discussed:
+  - **Opt-in lines that are open-world.** Traffic between services is unchecked unless a rule states it,
+    as an effect line whose destination is a declared port, `to inventory.api`, rather than an address; a
+    stated call must happen, and calls no line states are allowed. Simple to add, but a line's meaning
+    then depends on its destination: closed-world to an address, open-world to a port.
+  - **Make `expect` open-world everywhere**, for traffic between services and for files and calls that
+    leave the system alike, and add syntax for stating that nothing else happens, such as
+    `expect no network`, or none to one destination or under one path. One meaning for every line, and a
+    specification states only what it cares about; but it reverses ADR 0021's default, so a service that
+    writes or calls more than it should passes unless the specification says otherwise, and every
+    existing specification that relies on the closed world needs such a line.
+  - **Make `expect` closed-world for traffic between services too**, and add syntax for allowing traffic
+    without stating it, such as allowing any calls from one service to another, or some of them. One
+    meaning for every line, and ADR 0021's default kept; but a specification of a system then states, or
+    explicitly allows, every pair of services that talk, which is what ADR 0041 set out to avoid, and the
+    allowance is close to the open question on allowances for effects.
+
+  None of `shop`'s bugs needs this. A bug that only such a line catches would decide it, such as a
+  checkout that asks inventory for the price twice for each order, or one that does not pass on a header
+  payments ignores.
 
 ## Protocol adapters
 

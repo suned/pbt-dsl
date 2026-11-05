@@ -1,0 +1,351 @@
+{
+  "service": "shop",
+  "spec": "SPEC.md",
+  "services": [
+    "checkout",
+    "inventory",
+    "payments"
+  ],
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "no-release-on-refusal": {
+      "service": "checkout",
+      "description": "When payments refuses the charge, checkout answers the refusal but does not release the reservation, so the units stay taken from inventory's stock.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "A",
+          "quantity": 1,
+          "price": 1
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 1
+        },
+        {
+          "op": "get_stock",
+          "sku": "A"
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 200,
+          "body": {
+            "sku": "A",
+            "available": 1,
+            "price": 1
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "sku": "A",
+            "available": 0,
+            "price": 1
+          }
+        }
+      }
+    },
+    "stale-price": {
+      "service": "checkout",
+      "description": "Checkout keeps the first price it reads for each SKU, so an order placed after the price changed at inventory is charged the old price.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "A",
+          "quantity": 1,
+          "price": 1
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 1
+        },
+        {
+          "op": "stock",
+          "sku": "A",
+          "quantity": 1,
+          "price": 2
+        },
+        {
+          "op": "account",
+          "account": "a",
+          "balance": 2
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 1
+        }
+      ],
+      "failure": {
+        "step": 4,
+        "expected": {
+          "status": 201,
+          "body": {
+            "id": "new",
+            "account": "a",
+            "sku": "A",
+            "quantity": 1,
+            "amount": 2,
+            "status": "placed"
+          }
+        },
+        "observed": {
+          "status": 201,
+          "body": {
+            "id": "new",
+            "account": "a",
+            "sku": "A",
+            "quantity": 1,
+            "amount": 1,
+            "status": "placed"
+          }
+        }
+      }
+    },
+    "charge-unit-price": {
+      "service": "checkout",
+      "description": "Checkout charges the price of one unit rather than of the quantity ordered, while the order states the right amount, so payments takes too little, and accepts an order the balance does not cover.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "A",
+          "quantity": 2,
+          "price": 1
+        },
+        {
+          "op": "account",
+          "account": "a",
+          "balance": 1
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 2
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 402,
+          "body": {
+            "error": "insufficient_funds"
+          }
+        },
+        "observed": {
+          "status": 201,
+          "body": {
+            "id": "new",
+            "account": "a",
+            "sku": "A",
+            "quantity": 2,
+            "amount": 2,
+            "status": "placed"
+          }
+        }
+      }
+    },
+    "oversell": {
+      "service": "inventory",
+      "description": "Inventory checks a reservation against the quantity last set rather than the units still available, so a second order for the last unit is reserved; only checkout calls reservations.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "A",
+          "quantity": 1,
+          "price": 1
+        },
+        {
+          "op": "account",
+          "account": "a",
+          "balance": 1
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 1
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 1
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "status": 409,
+          "body": {
+            "error": "out_of_stock"
+          }
+        },
+        "observed": {
+          "status": 402,
+          "body": {
+            "error": "insufficient_funds"
+          }
+        }
+      }
+    },
+    "exact-balance-declined": {
+      "service": "payments",
+      "description": "Payments declines a charge that equals the balance, so an order that would empty the account is refused; only checkout calls charges.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "A",
+          "quantity": 1,
+          "price": 1
+        },
+        {
+          "op": "account",
+          "account": "a",
+          "balance": 1
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 1
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 201,
+          "body": {
+            "id": "new",
+            "account": "a",
+            "sku": "A",
+            "quantity": 1,
+            "amount": 1,
+            "status": "placed"
+          }
+        },
+        "observed": {
+          "status": 402,
+          "body": {
+            "error": "insufficient_funds"
+          }
+        }
+      }
+    },
+    "refund-not-idempotent": {
+      "service": "payments",
+      "description": "Payments refunds a charge again each time its order is refunded, so a second cancellation at checkout, which relies on refunds being idempotent, pays the customer twice.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "A",
+          "quantity": 1,
+          "price": 1
+        },
+        {
+          "op": "account",
+          "account": "a",
+          "balance": 1
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 1
+        },
+        {
+          "op": "cancel",
+          "order": 0
+        },
+        {
+          "op": "cancel",
+          "order": 0
+        },
+        {
+          "op": "get_account",
+          "account": "a"
+        }
+      ],
+      "failure": {
+        "step": 5,
+        "expected": {
+          "status": 200,
+          "body": {
+            "account": "a",
+            "balance": 1
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "account": "a",
+            "balance": 2
+          }
+        }
+      }
+    },
+    "retry-new-key": {
+      "service": "checkout",
+      "description": "Checkout retries a failed charge with a new idempotency key, so when payments applied the first and its answer was lost on the way back, the retry is a second charge: the customer pays twice, or the order is declined for the money its first charge took.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "stock",
+          "sku": "A",
+          "quantity": 1,
+          "price": 1
+        },
+        {
+          "op": "account",
+          "account": "a",
+          "balance": 1
+        },
+        {
+          "op": "order",
+          "account": "a",
+          "sku": "A",
+          "quantity": 1,
+          "payments": [
+            "applied-then-reset"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 201,
+          "body": {
+            "id": "new",
+            "account": "a",
+            "sku": "A",
+            "quantity": 1,
+            "amount": 1,
+            "status": "placed"
+          }
+        },
+        "observed": {
+          "status": 402,
+          "body": {
+            "error": "insufficient_funds"
+          }
+        }
+      }
+    }
+  }
+}

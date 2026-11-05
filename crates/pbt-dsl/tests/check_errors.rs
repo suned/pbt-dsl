@@ -8,6 +8,7 @@ const ACCOUNTS: &str = include_str!("../../../corpus/accounts/accounts.pbt");
 const ATTACHMENTS: &str = include_str!("../../../corpus/attachments/attachments.pbt");
 const ORDERS: &str = include_str!("../../../corpus/orders/orders.pbt");
 const CANVASES: &str = include_str!("../../../corpus/canvases/canvases.pbt");
+const SHOP: &str = include_str!("../../../corpus/shop/shop.pbt");
 
 /// The rendered errors after replacing `from` with `to` in the specification `src`, named `name`.
 fn errors_in(name: &str, src: &str, from: &str, to: &str) -> String {
@@ -31,6 +32,58 @@ fn corpus_specifications_are_correct() {
     Spec::parse("attachments.pbt", ATTACHMENTS).unwrap();
     Spec::parse("orders.pbt", ORDERS).unwrap();
     Spec::parse("canvases.pbt", CANVASES).unwrap();
+    Spec::parse("shop.pbt", SHOP).unwrap();
+}
+
+/// The first line of the error after replacing `from` with `to` in shop.pbt, which has three services
+/// (ADR 0041).
+fn shop_error(from: &str, to: &str) -> String {
+    errors_in("shop.pbt", SHOP, from, to)
+        .lines()
+        .next()
+        .expect("an error")
+        .to_string()
+}
+
+#[test]
+fn several_services_errors() {
+    assert_eq!(
+        shop_error("to inventory.api", "to inventry.api"),
+        "shop.pbt:44:33: error: `inventry` is not a service; a request goes to a port of one of `checkout`, `inventory` and `payments`"
+    );
+    assert_eq!(
+        shop_error("to inventory.api", "to inventory.apii"),
+        "shop.pbt:44:43: error: `apii` is not a port of `inventory`; its ports are `api`"
+    );
+    assert_eq!(
+        shop_error("\"http://{inventory.api}\"", "\"http://{inventry.api}\""),
+        "shop.pbt:7:78: error: `inventry` is not a service; the services are `checkout`, `inventory` and `payments`"
+    );
+    assert_eq!(
+        shop_error("\"http://{inventory.api}\"", "\"http://{inventory.apii}\""),
+        "shop.pbt:7:88: error: `apii` is not a port of `inventory`; its ports are `api`"
+    );
+    assert_eq!(
+        shop_error("\"http://{inventory.api}\"", "\"http://{inventory}\""),
+        "shop.pbt:7:78: error: `inventory` is a service; name one of its ports, as in `{inventory.api}`, for the address it is reached at"
+    );
+    let duplicate = errors_in(
+        "shop.pbt",
+        SHOP,
+        "service payments {",
+        "service inventory {",
+    );
+    assert!(
+        duplicate.contains("error: there is already a service `inventory`"),
+        "{duplicate}"
+    );
+    assert_eq!(
+        shop_error(
+            "  port api = 8080\n}\n\nservice inventory",
+            "  port api = 8080\n  port api = 8081\n}\n\nservice inventory"
+        ),
+        "shop.pbt:9:8: error: `checkout` already has a port `api`"
+    );
 }
 
 /// The first line of each error after replacing `from` with `to` in orders.pbt.
@@ -679,27 +732,27 @@ fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
         (
             "setEmail(email: $email) { name email }",
             "setEmail(email: $email) { name emial }",
-            "projects.pbt:60:38: error: type `User` does not have a field `emial`",
+            "projects.pbt:62:38: error: type `User` does not have a field `emial`",
         ),
         (
             r#"with variables {"name": name}, headers"#,
             r#"with varibles {"name": name}, headers"#,
-            "projects.pbt:78:28: error: `varibles` is not a field of the `graphql` request; its fields are `variables`, `headers` and `init`",
+            "projects.pbt:86:28: error: `varibles` is not a field of the `graphql` request; its fields are `variables`, `headers` and `init`",
         ),
         (
-            r#"expect response with data {"deleteProject": project}"#,
-            r#"expect response with data {"deleteProject": project, "deleted": true}"#,
-            "projects.pbt:272:58: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
+            r#"expect response with status 200, data {"deleteProject": project}"#,
+            r#"expect response with status 200, data {"deleteProject": project, "deleted": true}"#,
+            "projects.pbt:300:70: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
         ),
         (
-            r#"expect response with data {"me": {"name": viewer, "email": emails[viewer]}}"#,
-            r#"expect response with data {"me": null}"#,
-            "projects.pbt:46:38: error: `data.me` is never `null`: the schema makes it non-null",
+            r#"expect response with status 200, data {"me": {"name": viewer, "email": emails[viewer]}}"#,
+            r#"expect response with status 200, data {"me": null}"#,
+            "projects.pbt:46:50: error: `data.me` is never `null`: the schema makes it non-null",
         ),
         (
             r#"""query { me { name } }""" to projects.api"#,
             r#"""subscription { me { name } }""" to projects.api"#,
-            "projects.pbt:53:17: error: `subscription` root operation type is not defined",
+            "projects.pbt:55:17: error: `subscription` root operation type is not defined",
         ),
         (
             "  schema = \"schema.graphql\"",
@@ -762,54 +815,54 @@ fn subscription_mistakes() {
         (
             "expect response within 100ms with subscription new s",
             "expect response with subscription new s",
-            "rooms.pbt:67:26: error: nothing acknowledges a subscription, so this line says how long it may take to come into effect, such as `expect response within 100ms with subscription new s`",
+            "rooms.pbt:70:26: error: nothing acknowledges a subscription, so this line says how long it may take to come into effect, such as `expect response within 100ms with subscription new s`",
         ),
         (
             "expect response within 100ms with subscription new s",
             "expect response within 100ms with subscription any s",
-            "rooms.pbt:67:52: error: a subscription is opened by the response, so it is named with `new`, such as `expect response with subscription new s` (ADR 0040)",
+            "rooms.pbt:70:52: error: a subscription is opened by the response, so it is named with `new`, such as `expect response with subscription new s` (ADR 0040)",
         ),
         (
             "  do graphql close s\n",
             "  do graphql close s\n  expect response with data null\n",
-            "rooms.pbt:153:3: error: `do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+            "rooms.pbt:164:3: error: `do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
         ),
         (
             "action unsubscribe(s from subscriptions) {\n  do graphql close s",
             "action unsubscribe(s from room_ids) {\n  do graphql close s",
-            "rooms.pbt:152:20: error: `do graphql close` ends a subscription, but this is text",
+            "rooms.pbt:163:20: error: `do graphql close` ends a subscription, but this is text",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with dta {"messageChanged": {"id": id, "text": body}}"#,
-            "rooms.pbt:94:43: error: `dta` is not a field of an event; its fields are `data` and `errors`",
+            "rooms.pbt:102:43: error: `dta` is not a field of an event; its fields are `data` and `errors`",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "txt": body}}"#,
-            "rooms.pbt:94:67: error: the document also selects `text` in `data.messageChanged`, so this object never matches; add it, or end it with `...`",
+            "rooms.pbt:102:67: error: the document also selects `text` in `data.messageChanged`, so this object never matches; add it, or end it with `...`",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with data {"messageChanged": {"id": any other, "text": body}}"#,
-            "rooms.pbt:94:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other` with `any`; write the value each must have",
+            "rooms.pbt:102:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other` with `any`; write the value each must have",
         ),
         (
             "    expect response within 100ms with subscription new s\n",
             "    expect response within 100ms with subscription new s\n    expect event on s within 100ms with data {\"messageChanged\": {\"id\": any other, \"text\": \"x\"}}\n",
-            "rooms.pbt:68:76: error: events are checked while later actions run, so an event line cannot bind `other` with `any`; write the value the event must have",
+            "rooms.pbt:71:76: error: events are checked while later actions run, so an event line cannot bind `other` with `any`; write the value the event must have",
         ),
         (
             "expect end on s within 100ms",
             "expect end on room within 100ms",
-            "rooms.pbt:144:21: error: an event is on a subscription, but this is text",
+            "rooms.pbt:155:21: error: an event is on a subscription, but this is text",
         ),
         (
             r#"""" to rooms.api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
-  when room not in owner     -> expect response with data {"room": null}"#,
+  when room not in owner     -> expect response with status 200, data {"room": null}"#,
             r#"""" to rooms.api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
-  when room not in owner     -> expect response with data {"room": null}"#,
-            "rooms.pbt:45:51: error: `init` is sent when a subscription opens; this document is not a subscription",
+  when room not in owner     -> expect response with status 200, data {"room": null}"#,
+            "rooms.pbt:48:51: error: `init` is sent when a subscription opens; this document is not a subscription",
         ),
     ] {
         let lines = rooms_first_lines(from, to);

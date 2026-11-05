@@ -266,9 +266,8 @@ fn show_call(dependency: &str, o: &pbt_imitation::Observed, handle: &str) -> Str
     s
 }
 
-/// The running service, by port name, and the sessions held open on it (ADR 0034). Version 1 has one
-/// port, so this is built from one SUT; keeping the step that connects a port name to an address separate
-/// lets a run configuration replace it (ADR 0012).
+/// The running services, by port as a request names it, `<service>.<port>`, and the sessions held open on
+/// them (ADR 0034). Each service has one port for now; several services run together (ADR 0041).
 pub struct Ports {
     by_name: BTreeMap<String, Box<dyn Sut>>,
     sessions: Sessions,
@@ -421,9 +420,20 @@ impl Spec {
         &self.program.destinations
     }
 
-    /// The service the specification describes, and how to set it up (ADR 0013).
-    pub fn service(&self) -> &ServiceConfig {
-        &self.program.service
+    /// The services the specification describes, and how to set each up (ADR 0013), in the order they are
+    /// declared. Several run together (ADR 0041).
+    pub fn services(&self) -> &[ServiceConfig] {
+        &self.program.services
+    }
+
+    /// The name the specification goes by in reports: its service's, or its services' joined.
+    pub fn name(&self) -> String {
+        self.program
+            .services
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// The names of the actions, in the order they are declared.
@@ -435,7 +445,7 @@ impl Spec {
             .collect()
     }
 
-    /// Connects the service's one port to `sut`.
+    /// Connects the first service's port to `sut`.
     pub fn ports(&self, sut: Box<dyn Sut>) -> Ports {
         Ports {
             by_name: BTreeMap::from([(self.program.port.clone(), sut)]),
@@ -444,11 +454,37 @@ impl Spec {
         }
     }
 
-    /// Connects the service's one port to `sut`, with the imitated dependencies it was started with.
+    /// Connects the first service's port to `sut`, with the imitated dependencies it was started with.
     pub fn ports_with(&self, sut: Box<dyn Sut>, infra: Option<Infra>) -> Ports {
         Ports {
             infra,
             ..self.ports(sut)
+        }
+    }
+
+    /// Connects each service's port to its running service, by service name, with the imitated
+    /// dependencies they were started with (ADR 0041). Every service must have one.
+    pub fn ports_of(
+        &self,
+        mut suts: BTreeMap<String, Box<dyn Sut>>,
+        infra: Option<Infra>,
+    ) -> Ports {
+        let by_name = self
+            .program
+            .services
+            .iter()
+            .filter_map(|s| {
+                let (port, _) = s.ports.first()?;
+                let sut = suts
+                    .remove(&s.name)
+                    .expect("a running service for every service");
+                Some((format!("{}.{port}", s.name), sut))
+            })
+            .collect();
+        Ports {
+            by_name,
+            sessions: Sessions::default(),
+            infra,
         }
     }
 
@@ -2929,14 +2965,27 @@ impl Spec {
             observed,
         };
         let out_of_memory = || {
-            let limit = self
+            // The service the action's request went to, or the first.
+            let port = action
+                .request
+                .as_ref()
+                .map_or(&self.program.port, |r| &r.port);
+            let service = self
                 .program
-                .service
-                .memory_limit
+                .services
+                .iter()
+                .find(|s| port.split_once('.').is_some_and(|(name, _)| name == s.name))
+                .or(self.program.services.first());
+            let limit = service
+                .and_then(|s| s.memory_limit)
                 .map_or_else(String::new, |b| format!(" of {}", size(b)));
+            let whose = match service {
+                Some(s) if self.program.services.len() > 1 => format!("`{}`", s.name),
+                _ => "the service".to_string(),
+            };
             violation(
                 Kind::Resource,
-                format!("the service works within its `memory_limit`{limit}"),
+                format!("{whose} works within its `memory_limit`{limit}"),
                 format!(
                     "it was killed during `{}`, needing more than its `memory_limit`{limit}",
                     action.name
