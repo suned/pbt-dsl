@@ -185,6 +185,7 @@ corpus/              reference services with planted bugs, the framework's accep
   projects/          projects and tasks over GraphQL (Node, Apollo Server), specified in projects.pbt; its bugs need GraphQL's data and errors
   rooms/             chat rooms over GraphQL (Node, Apollo Server, graphql-ws), specified in rooms.pbt; its bugs show only in subscriptions
   fulfilment/        a warehouse fed by an SQS queue (Node, AWS SDK v3), specified in fulfilment.pbt; its bugs need an imitated queue
+  shop/              three services that call each other (Node and Python); its bugs show only across services, not yet specified
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

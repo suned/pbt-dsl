@@ -1,0 +1,6 @@
+{
+  "name": "pbt-corpus-shop-checkout",
+  "private": true,
+  "description": "A pbt-dsl corpus entry: the checkout service of a shop of three services, with Node's own http and fetch and no packages.",
+  "type": "module"
+}
