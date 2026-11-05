@@ -252,7 +252,7 @@ fn objects_match_exactly_unless_they_end_with_rest() {
 
 #[test]
 fn contradicting_postconditions_are_a_mistake_in_the_specification() {
-    let rule = "  when source = target           -> {\n    expect status 200, body {\"from_balance\": balances[source], \"to_balance\": balances[source]}\n  }\n";
+    let rule = "  when source = target           -> {\n    expect response with\n      status 200,\n      body {\"from_balance\": balances[source], \"to_balance\": balances[source]}\n  }\n";
     assert!(ACCOUNTS.contains(rule));
     let without = ACCOUNTS.replacen(rule, "", 1);
     let (f, steps) = failure(&without, Bug::None);
@@ -272,7 +272,7 @@ fn a_transfer_that_forgets_its_source_breaks_an_invariant() {
     assert_eq!(steps, ["open", "open", "deposit 2 1", "transfer 2 1 1"]);
     assert_eq!(
         f.violation.expected,
-        "sum of balances[id] for each id in balances = net"
+        "sum(balances[id] for each id in balances) = net"
     );
     assert_eq!(
         f.violation.observed,

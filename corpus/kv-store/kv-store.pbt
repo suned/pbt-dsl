@@ -14,26 +14,26 @@ random keys = earlier keys or text matching /[A-Za-z0-9_-]{1,64}/
 random values = text
 
 action put(key from keys, value from values) {
-  do http PUT "/kv/{key}" on api with body value
-  when key in store -> expect status 200, body ""
-  otherwise         -> expect status 201, body ""
+  do http PUT "/kv/{key}" to kv_store.api with body value
+  when key in store -> expect response with status 200, body ""
+  otherwise         -> expect response with status 201, body ""
   afterwards store[key] becomes value
 }
 
 action get(key from keys) {
-  do http GET "/kv/{key}" on api
-  when key in store -> expect status 200, body store[key]
-  otherwise         -> expect status 404
+  do http GET "/kv/{key}" to kv_store.api
+  when key in store -> expect response with status 200, body store[key]
+  otherwise         -> expect response with status 404
 }
 
 action delete(key from keys) {
-  do http DELETE "/kv/{key}" on api
-  when key in store -> expect status 204, body ""
-  otherwise         -> expect status 404
+  do http DELETE "/kv/{key}" to kv_store.api
+  when key in store -> expect response with status 204, body ""
+  otherwise         -> expect response with status 404
   afterwards key not in store
 }
 
 action size() {
-  do http GET "/size" on api
-  expect status 200, body "{count(store)}"
+  do http GET "/size" to kv_store.api
+  expect response with status 200, body "{count(store)}"
 }

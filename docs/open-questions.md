@@ -203,9 +203,10 @@ starting points, not recommendations.
   hard for arbitrary conditions. Related: whether `otherwise` becomes optional once explicit cases are
   checked, and a run-time report of rules that no test case exercised.
 - **Forms of time on the wire.** [ADR 0020](adr/0020-time-in-the-dsl.md) converts times and durations to
-  whole seconds and Unix seconds with `as`. Still open: milliseconds, ISO 8601 text, the date format of HTTP
-  headers and time zones, each as another form after `as`; and `as` in a pattern, to bind a value from the
-  wire as a time or duration (`any expires as unix seconds`), when a corpus entry needs it.
+  whole seconds and Unix seconds, which [ADR 0040](adr/0040-make-the-dsl-s-syntax-consistent.md) writes
+  `seconds(…)` and `unix_seconds(…)`. Still open: milliseconds, ISO 8601 text, the date format of HTTP
+  headers and time zones, each as another function; and reading a value from the wire as a time or
+  duration through one, `unix_seconds(any expires)`, when a corpus entry needs it.
 - **More control of time.** ADR 0020 starts every test case at a fixed instant and moves time only between
   requests. Open: a start instant chosen by the specification or drawn by the framework (to find date
   bugs); time that passes during a request, such as a request expected to time out; and behaviour that
@@ -214,6 +215,20 @@ starting points, not recommendations.
   time step, with `now` the clock's state, which the framework may also move on its own, as ADR 0037
   allows. When it may (always, only when the specification has a time step, or within a bound it states)
   is decided with the faults of imitated infrastructure.
+- **Alternatives in patterns.** Whether a response's or an effect's pattern can allow one of several
+  values, such as a `status` field that is `"open"` or `"closed"`. `or` cannot be its spelling: it already
+  combines values in a `random` definition and conditions in an expression, which agree and never stand
+  in the same place, but a JSON value in a pattern can be a condition, so `{"ok": a or b}` would be either
+  the condition or two alternatives. A symbol of its own, `|` as in grammars and TypeScript's unions, is
+  the direction discussed for [ADR 0040](adr/0040-make-the-dsl-s-syntax-consistent.md); if it is chosen,
+  `random` definitions and arguments may move to it too, leaving `or` to logic.
+- **Binding the rest of an object.** Whether a pattern can bind the fields it does not name, as
+  JavaScript's `const {id, ...rest} = o` does. `...` already means the rest of the fields: taken from a
+  value when one is built, `{...basics, "shipping": "pickup"}`, and anything at all in a pattern,
+  `{"id": id, ...}`. In a pattern, `...o` with an existing `o` would expect `o`'s fields, so a bare
+  `...rest` would bind or spread depending on whether `rest` is defined, the trap [ADR
+  0040](adr/0040-make-the-dsl-s-syntax-consistent.md) avoids by binding names only with `any` and `new`.
+  The direction discussed: `...any rest`.
 - **Matching text with regular expressions.** Whether `matching /<regex>/`, which draws text in a `random`
   definition, also checks text the service produced. The direction discussed for
   [ADR 0021](adr/0021-effects-in-the-dsl.md): `<text> matching /<regex>/` as a condition, so a value inside
@@ -224,18 +239,6 @@ starting points, not recommendations.
   ([ADR 0028](adr/0028-generate-structured-and-invalid-input.md)). It is what makes part of a text
   (a line in a log) and values with a known shape (tokens, ids) checkable. A corpus bug that only it
   catches is needed, such as a log line written without its newline.
-- **Addressing services.** How a request names where it goes, and whether a file can declare several
-  services. The direction discussed: a destination is always `<host>:<port>`. For a service declared in the
-  file, the host is its name and the port one of its port names, as in `do http PUT "/…" on
-  attachments:api`; for anything else it is a literal host name or address, as in
-  [ADR 0021](adr/0021-effects-in-the-dsl.md)'s `expect http POST "/events" on "hooks.test:80"`. Both
-  use `on` today, the request line since [ADR 0012](adr/0012-syntax-of-the-dsl-version-1.md); `to` may
-  read better for a host and a port, and if so both change to it together. With services named, a file
-  can declare several, and one service can expect a request to another in the same file
-  (`on hooks:api`), which is how [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)'s
-  services running together would be written. Related to naming values below: with `<service>:<port>`, a
-  port name is part of a service's address rather than a value the specification names for itself, which
-  bears on whether port names stay in the `service` block.
 - **Naming values.** Whether a specification can give a value a name once and use it in several places,
   like a local variable or a constant: a destination several actions expect a connection to
   ([ADR 0021](adr/0021-effects-in-the-dsl.md) writes it in each), a path prefix, a limit. Undecided:
@@ -253,6 +256,14 @@ starting points, not recommendations.
   and to forward requests to it. The ADR on naming values should supersede ADR 0013's port declarations
   (and the `{api}` interpolation, which `--no-isolation --free-ports` relies on) rather than add a second
   way.
+- **Effect lines that pair with effects in more than one way.** The framework pairs each effect line with
+  one observed effect that it matches, searching for a pairing that accounts for every line and every
+  effect ([ADR 0021](adr/0021-effects-in-the-dsl.md)). Two lines that differ only in the names they bind,
+  such as `expect file created at "/data/{any a}"` and `"/data/{any b}"`, match two created files either
+  way round, and which file is `a` depends on the order of the search. It matters only when later lines
+  use `a` and `b` differently, and then the specification does not say which file is which. Undecided:
+  whether `pbt check` reports such lines, or a run reports a pairing that is not the only one, or the
+  ambiguity is allowed.
 - **Answers to the service's requests.** [ADR 0021](adr/0021-effects-in-the-dsl.md) answers every HTTP
   request a service sends with `204 No Content`. A service that needs a real answer (an id from a payment
   service) needs one the specification states, or one an imitated dependency computes

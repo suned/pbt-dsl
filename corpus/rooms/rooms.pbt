@@ -26,16 +26,16 @@ random room_ids = one of owner or "none"
 random message_ids = one of room_of or "none"
 random subscriptions = one of listening
 
-// Nothing makes the service fail.
-expect status any code where code < 500
-
 action create_room(viewer from viewers, name from room_names) {
   do graphql """
     mutation($name: String!) {
       createRoom(name: $name) { id name }
     }
-  """ on api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
-  expect data {"createRoom": {"id": any id, "name": name}} where id not in owner
+  """ to rooms.api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
+  expect response with
+    status 200,
+    data {"createRoom": {"id": any id, "name": name}}
+  where id not in owner
   afterwards owner[id] becomes viewer
 }
 
@@ -45,10 +45,10 @@ action get_room(viewer from viewers, room from room_ids) {
     query($room: ID!) {
       room(id: $room) { id }
     }
-  """ on api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
-  when room not in owner     -> expect data {"room": null}
-  when owner[room] != viewer -> expect data {"room": null}
-  otherwise                  -> expect data {"room": {"id": room}}
+  """ to rooms.api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
+  when room not in owner     -> expect response with status 200, data {"room": null}
+  when owner[room] != viewer -> expect response with status 200, data {"room": null}
+  otherwise                  -> expect response with status 200, data {"room": {"id": room}}
 }
 
 // A viewer may listen to their own rooms only. A subscription is in effect within 100ms.
@@ -57,17 +57,17 @@ action subscribe(viewer from viewers, room from room_ids) {
     subscription($room: ID!) {
       messageChanged(room: $room) { id text }
     }
-  """ on api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
+  """ to rooms.api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
   when room not in owner     -> {
-    expect errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}],
-      within 100ms
+    expect response within 100ms with
+      errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   when owner[room] != viewer -> {
-    expect errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}],
-      within 100ms
+    expect response within 100ms with
+      errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   otherwise                  -> {
-    expect subscription any s, within 100ms
+    expect response within 100ms with subscription new s
     afterwards listening[s] becomes room
   }
 }
@@ -78,19 +78,29 @@ action post(viewer from viewers, room from room_ids, body from texts) {
     mutation($room: ID!, $text: String!) {
       post(room: $room, text: $text) { id text }
     }
-  """ on api with variables {"room": room, "text": body}, headers {
-    "Authorization": "Bearer {viewer}",
-  }
+  """ to rooms.api with
+    variables {"room": room, "text": body},
+    headers {"Authorization": "Bearer {viewer}"}
   when room not in owner     -> {
-    expect data null, errors [{"path": ["post"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["post"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   when owner[room] != viewer -> {
-    expect data null, errors [{"path": ["post"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["post"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   otherwise                  -> {
-    expect data {"post": {"id": any id, "text": body}} where id not in room_of
-    expect event on s, data {"messageChanged": {"id": id, "text": body}}, within 100ms
-      for each s in listening where listening[s] = room
+    expect response with
+      status 200,
+      data {"post": {"id": any id, "text": body}}
+    where id not in room_of
+    for each s in listening if listening[s] = room {
+      expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}
+    }
     afterwards room_of[id] becomes room
   }
 }
@@ -101,22 +111,32 @@ action edit(viewer from viewers, message from message_ids, body from texts) {
     mutation($message: ID!, $text: String!) {
       edit(message: $message, text: $text) { id text }
     }
-  """ on api with variables {"message": message, "text": body}, headers {
-    "Authorization": "Bearer {viewer}",
-  }
+  """ to rooms.api with
+    variables {"message": message, "text": body},
+    headers {"Authorization": "Bearer {viewer}"}
   when message not in room_of            -> {
-    expect data null, errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   when room_of[message] not in owner     -> {
-    expect data null, errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   when owner[room_of[message]] != viewer -> {
-    expect data null, errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   otherwise                              -> {
-    expect data {"edit": {"id": message, "text": body}}
-    expect event on s, data {"messageChanged": {"id": message, "text": body}}, within 100ms
-      for each s in listening where listening[s] = room_of[message]
+    expect response with status 200, data {"edit": {"id": message, "text": body}}
+    for each s in listening if listening[s] = room_of[message] {
+      expect event on s within 100ms with data {"messageChanged": {"id": message, "text": body}}
+    }
   }
 }
 
@@ -126,18 +146,20 @@ action delete_room(viewer from viewers, room from room_ids) {
     mutation($room: ID!) {
       deleteRoom(room: $room)
     }
-  """ on api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
-  when room not in owner     -> expect data {"deleteRoom": false}
-  when owner[room] != viewer -> expect data {"deleteRoom": false}
+  """ to rooms.api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
+  when room not in owner     -> expect response with status 200, data {"deleteRoom": false}
+  when owner[room] != viewer -> expect response with status 200, data {"deleteRoom": false}
   otherwise                  -> {
-    expect data {"deleteRoom": true}
-    expect end on s, within 100ms for each s in listening where listening[s] = room
+    expect response with status 200, data {"deleteRoom": true}
+    for each s in listening if listening[s] = room {
+      expect end on s within 100ms
+    }
     afterwards room not in owner
   }
 }
 
-// After `close`, the subscription hears nothing more.
+// After `do graphql close`, the subscription hears nothing more.
 action unsubscribe(s from subscriptions) {
-  do close s
+  do graphql close s
   afterwards s not in listening
 }

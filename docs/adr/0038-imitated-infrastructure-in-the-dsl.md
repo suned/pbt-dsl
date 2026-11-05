@@ -1,6 +1,6 @@
 # 0038. Imitated infrastructure in the DSL
 
-- **Status:** Accepted
+- **Status:** Accepted; `new` for a sent message, `to`/`from <dependency>.<queue>`, the imitation at the head, and one effect for each line, by [0040](0040-make-the-dsl-s-syntax-consistent.md)
 - **Date:** 2026-11-02
 - **Deciders:** project owner
 - **Related:** [0013](0013-run-configuration.md), [0017](0017-test-services-that-depend-on-other-services.md),

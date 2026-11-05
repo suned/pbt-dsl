@@ -1,6 +1,6 @@
 # 0033. GraphQL in the DSL
 
-- **Status:** Accepted
+- **Status:** Accepted; the response line is `expect response with …`, by [0040](0040-make-the-dsl-s-syntax-consistent.md)
 - **Date:** 2026-10-31
 - **Deciders:** project owner
 - **Related:** [0003](0003-black-box-testing-over-network-protocols.md), [0012](0012-syntax-of-the-dsl-version-1.md),

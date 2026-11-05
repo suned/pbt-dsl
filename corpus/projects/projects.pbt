@@ -39,21 +39,21 @@ random strings = text with length between 0 and 200
 random project_ids = one of made_projects or "none"
 random task_ids = one of made_tasks or "none"
 
-// Nothing makes the service fail.
-expect status any code where code < 500
-
 action me(viewer from viewers) {
-  do graphql """query { me { name email } }""" on api with headers {
-    "Authorization": "Bearer {viewer}",
+  do graphql """query { me { name email } }""" to projects.api with
+    headers {"Authorization": "Bearer {viewer}"}
+  when viewer in emails -> {
+    expect response with status 200, data {"me": {"name": viewer, "email": emails[viewer]}}
   }
-  when viewer in emails -> expect data {"me": {"name": viewer, "email": emails[viewer]}}
-  otherwise             -> expect data {"me": {"name": viewer, "email": null}}
+  otherwise             -> {
+    expect response with status 200, data {"me": {"name": viewer, "email": null}}
+  }
 }
 
 // A request without the header is refused before it is executed.
 action anonymous() {
-  do graphql """query { me { name } }""" on api
-  expect status 401, errors [{"extensions": {"code": "UNAUTHENTICATED"}, ...}]
+  do graphql """query { me { name } }""" to projects.api
+  expect response with status 401, errors [{"extensions": {"code": "UNAUTHENTICATED"}, ...}]
 }
 
 action set_email(viewer from viewers, email from email_texts or invalid email_texts) {
@@ -61,13 +61,19 @@ action set_email(viewer from viewers, email from email_texts or invalid email_te
     mutation($email: String!) {
       setEmail(email: $email) { name email }
     }
-  """ on api with variables {"email": email}, headers {"Authorization": "Bearer {viewer}"}
+  """ to projects.api with variables {"email": email}, headers {"Authorization": "Bearer {viewer}"}
   // Text of the wrong length is refused by the service, anything else by Apollo; both are bad input.
+  when email not in strings     -> {
+    expect response with status 400, errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}, ...]
+  }
   when email not in email_texts -> {
-    expect data null, errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}]
   }
   otherwise                     -> {
-    expect data {"setEmail": {"name": viewer, "email": email}}
+    expect response with status 200, data {"setEmail": {"name": viewer, "email": email}}
     afterwards emails[viewer] becomes email
   }
 }
@@ -77,11 +83,11 @@ action create_project(viewer from viewers, name from project_names) {
     mutation($name: String!) {
       createProject(name: $name) { id name owner { name } openTasks }
     }
-  """ on api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
-  expect data {
-    "createProject": {"id": any id, "name": name, "owner": {"name": viewer}, "openTasks": 0},
-  }
-    where id not in issued
+  """ to projects.api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
+  expect response with
+    status 200,
+    data {"createProject": {"id": any id, "name": name, "owner": {"name": viewer}, "openTasks": 0}}
+  where id not in issued
   afterwards owner[id] becomes viewer
   afterwards names[id] becomes name
   afterwards open[id] becomes 0
@@ -95,8 +101,16 @@ action create_project_invalid(viewer from viewers, name from invalid project_nam
     mutation($name: String!) {
       createProject(name: $name) { id }
     }
-  """ on api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
-  expect data null, errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}]
+  """ to projects.api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
+  when name not in strings -> {
+    expect response with status 400, errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}, ...]
+  }
+  otherwise                -> {
+    expect response with
+      status 200,
+      data null,
+      errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}]
+  }
 }
 
 // Anyone's email but the viewer's own is refused, with an error at its path.
@@ -111,23 +125,29 @@ action add_task(viewer from viewers, project from project_ids, title from titles
         project { id openTasks }
       }
     }
-  """ on api with variables {"project": project, "title": title, "assignee": assignee}, headers {
-    "Authorization": "Bearer {viewer}",
-  }
+  """ to projects.api with
+    variables {"project": project, "title": title, "assignee": assignee},
+    headers {"Authorization": "Bearer {viewer}"}
   when project not in owner or owner[project] != viewer -> {
-    expect data null, errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   when assignee != viewer                               -> {
-    expect data {
-      "addTask": {
-        "id": any id,
-        "title": title,
-        "done": false,
-        "assignee": {"name": assignee, "email": null},
-        "project": {"id": project, "openTasks": open[project] + 1},
+    expect response with
+      status 200,
+      data {
+        "addTask": {
+          "id": any id,
+          "title": title,
+          "done": false,
+          "assignee": {"name": assignee, "email": null},
+          "project": {"id": project, "openTasks": open[project] + 1},
+        },
       },
-    }, errors [{"path": ["addTask", "assignee", "email"], "extensions": {"code": "FORBIDDEN"}, ...}]
-      where id not in issued
+      errors [{"path": ["addTask", "assignee", "email"], "extensions": {"code": "FORBIDDEN"}, ...}]
+    where id not in issued
     afterwards tasks[id] becomes {
       "title": title,
       "done": false,
@@ -139,16 +159,18 @@ action add_task(viewer from viewers, project from project_ids, title from titles
     afterwards id in made_tasks
   }
   when viewer in emails                                 -> {
-    expect data {
-      "addTask": {
-        "id": any id,
-        "title": title,
-        "done": false,
-        "assignee": {"name": viewer, "email": emails[viewer]},
-        "project": {"id": project, "openTasks": open[project] + 1},
-      },
-    }
-      where id not in issued
+    expect response with
+      status 200,
+      data {
+        "addTask": {
+          "id": any id,
+          "title": title,
+          "done": false,
+          "assignee": {"name": viewer, "email": emails[viewer]},
+          "project": {"id": project, "openTasks": open[project] + 1},
+        },
+      }
+    where id not in issued
     afterwards tasks[id] becomes {
       "title": title,
       "done": false,
@@ -160,16 +182,18 @@ action add_task(viewer from viewers, project from project_ids, title from titles
     afterwards id in made_tasks
   }
   otherwise                                             -> {
-    expect data {
-      "addTask": {
-        "id": any id,
-        "title": title,
-        "done": false,
-        "assignee": {"name": viewer, "email": null},
-        "project": {"id": project, "openTasks": open[project] + 1},
-      },
-    }
-      where id not in issued
+    expect response with
+      status 200,
+      data {
+        "addTask": {
+          "id": any id,
+          "title": title,
+          "done": false,
+          "assignee": {"name": viewer, "email": null},
+          "project": {"id": project, "openTasks": open[project] + 1},
+        },
+      }
+    where id not in issued
     afterwards tasks[id] becomes {
       "title": title,
       "done": false,
@@ -189,17 +213,23 @@ action add_task_invalid(viewer from viewers, project from project_ids, title fro
     mutation($project: ID!, $title: String!, $assignee: String!) {
       addTask(projectId: $project, title: $title, assignee: $assignee) { id }
     }
-  """ on api with variables {"project": project, "title": title, "assignee": assignee}, headers {
-    "Authorization": "Bearer {viewer}",
-  }
+  """ to projects.api with
+    variables {"project": project, "title": title, "assignee": assignee},
+    headers {"Authorization": "Bearer {viewer}"}
   when title not in strings or assignee not in strings  -> {
-    expect status 400, errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}, ...]
+    expect response with status 400, errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}, ...]
   }
   when project not in owner or owner[project] != viewer -> {
-    expect data null, errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   otherwise                                             -> {
-    expect data null, errors [{"path": ["addTask"], "extensions": {"code": "BAD_USER_INPUT"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["addTask"], "extensions": {"code": "BAD_USER_INPUT"}, ...}]
   }
 }
 
@@ -208,35 +238,45 @@ action complete_task(viewer from viewers, task from task_ids) {
     mutation($task: ID!) {
       completeTask(id: $task) { id title done assignee { name } project { id openTasks } }
     }
-  """ on api with variables {"task": task}, headers {"Authorization": "Bearer {viewer}"}
+  """ to projects.api with variables {"task": task}, headers {"Authorization": "Bearer {viewer}"}
   when task not in tasks or tasks[task]["project"] not in owner -> {
-    expect data null, errors [{"path": ["completeTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["completeTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   when owner[tasks[task]["project"]] != viewer                  -> {
-    expect data null, errors [{"path": ["completeTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["completeTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   // A task already done is returned as it is.
   when tasks[task]["done"]                                      -> {
-    expect data {
-      "completeTask": {
-        "id": task,
-        "title": tasks[task]["title"],
-        "done": true,
-        "assignee": {"name": tasks[task]["assignee"]},
-        "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]]},
-      },
-    }
+    expect response with
+      status 200,
+      data {
+        "completeTask": {
+          "id": task,
+          "title": tasks[task]["title"],
+          "done": true,
+          "assignee": {"name": tasks[task]["assignee"]},
+          "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]]},
+        },
+      }
   }
   otherwise                                                     -> {
-    expect data {
-      "completeTask": {
-        "id": task,
-        "title": tasks[task]["title"],
-        "done": true,
-        "assignee": {"name": tasks[task]["assignee"]},
-        "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]] - 1},
-      },
-    }
+    expect response with
+      status 200,
+      data {
+        "completeTask": {
+          "id": task,
+          "title": tasks[task]["title"],
+          "done": true,
+          "assignee": {"name": tasks[task]["assignee"]},
+          "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]] - 1},
+        },
+      }
     afterwards tasks[task]["done"] becomes true
     afterwards open[tasks[task]["project"]] becomes open[tasks[task]["project"]] - 1
   }
@@ -247,12 +287,17 @@ action delete_project(viewer from viewers, project from project_ids) {
     mutation($project: ID!) {
       deleteProject(id: $project)
     }
-  """ on api with variables {"project": project}, headers {"Authorization": "Bearer {viewer}"}
+  """ to projects.api with
+    variables {"project": project},
+    headers {"Authorization": "Bearer {viewer}"}
   when project not in owner or owner[project] != viewer -> {
-    expect data null, errors [{"path": ["deleteProject"], "extensions": {"code": "NOT_FOUND"}, ...}]
+    expect response with
+      status 200,
+      data null,
+      errors [{"path": ["deleteProject"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   otherwise                                             -> {
-    expect data {"deleteProject": project}
+    expect response with status 200, data {"deleteProject": project}
     afterwards project not in owner
   }
 }
@@ -262,17 +307,23 @@ action get_project(viewer from viewers, project from project_ids) {
     query($project: ID!) {
       project(id: $project) { id name owner { name } openTasks }
     }
-  """ on api with variables {"project": project}, headers {"Authorization": "Bearer {viewer}"}
-  when project not in owner or owner[project] != viewer -> expect data {"project": null}
+  """ to projects.api with
+    variables {"project": project},
+    headers {"Authorization": "Bearer {viewer}"}
+  when project not in owner or owner[project] != viewer -> {
+    expect response with status 200, data {"project": null}
+  }
   otherwise                                             -> {
-    expect data {
-      "project": {
-        "id": project,
-        "name": names[project],
-        "owner": {"name": viewer},
-        "openTasks": open[project],
-      },
-    }
+    expect response with
+      status 200,
+      data {
+        "project": {
+          "id": project,
+          "name": names[project],
+          "owner": {"name": viewer},
+          "openTasks": open[project],
+        },
+      }
   }
 }
 
@@ -282,20 +333,28 @@ action get_task(viewer from viewers, task from task_ids) {
     query($task: ID!) {
       task(id: $task) { id title done assignee { name } project { id openTasks } }
     }
-  """ on api with variables {"task": task}, headers {"Authorization": "Bearer {viewer}"}
-  when task not in tasks                       -> expect data {"task": null}
-  when tasks[task]["project"] not in owner     -> expect data {"task": null}
-  when owner[tasks[task]["project"]] != viewer -> expect data {"task": null}
+  """ to projects.api with variables {"task": task}, headers {"Authorization": "Bearer {viewer}"}
+  when task not in tasks                       -> {
+    expect response with status 200, data {"task": null}
+  }
+  when tasks[task]["project"] not in owner     -> {
+    expect response with status 200, data {"task": null}
+  }
+  when owner[tasks[task]["project"]] != viewer -> {
+    expect response with status 200, data {"task": null}
+  }
   otherwise                                    -> {
-    expect data {
-      "task": {
-        "id": task,
-        "title": tasks[task]["title"],
-        "done": tasks[task]["done"],
-        "assignee": {"name": tasks[task]["assignee"]},
-        "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]]},
-      },
-    }
+    expect response with
+      status 200,
+      data {
+        "task": {
+          "id": task,
+          "title": tasks[task]["title"],
+          "done": tasks[task]["done"],
+          "assignee": {"name": tasks[task]["assignee"]},
+          "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]]},
+        },
+      }
   }
 }
 
@@ -306,19 +365,23 @@ action two_projects(viewer from viewers, a from project_ids, b from project_ids)
       a: project(id: $a) { id name }
       b: project(id: $b) { id name }
     }
-  """ on api with variables {"a": a, "b": b}, headers {"Authorization": "Bearer {viewer}"}
+  """ to projects.api with variables {"a": a, "b": b}, headers {"Authorization": "Bearer {viewer}"}
   when (a not in owner or owner[a] != viewer) and (b not in owner or owner[b] != viewer) -> {
-    expect data {"a": null, "b": null}
+    expect response with status 200, data {"a": null, "b": null}
   }
-  when a not in owner or owner[a] != viewer -> {
-    expect data {"a": null, "b": {"id": b, "name": names[b]}}
+  when a not in owner or owner[a] != viewer                                              -> {
+    expect response with status 200, data {"a": null, "b": {"id": b, "name": names[b]}}
   }
-  when b not in owner or owner[b] != viewer -> {
-    expect data {"a": {"id": a, "name": names[a]}, "b": null}
+  when b not in owner or owner[b] != viewer                                              -> {
+    expect response with status 200, data {"a": {"id": a, "name": names[a]}, "b": null}
   }
-  otherwise -> expect data {"a": {"id": a, "name": names[a]}, "b": {"id": b, "name": names[b]}}
+  otherwise                                                                              -> {
+    expect response with
+      status 200,
+      data {"a": {"id": a, "name": names[a]}, "b": {"id": b, "name": names[b]}}
+  }
 }
 
 invariant open_tasks_are_counted {
-  open[p] >= 0 for each p in open
+  all(open[p] >= 0 for each p in open)
 }

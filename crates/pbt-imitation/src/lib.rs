@@ -134,15 +134,15 @@ pub enum StateType {
     Bodies,
 }
 
-/// A part of an operation's or an observation's head: what follows its name up to `on`.
+/// A part of an operation's or an observation's head: what follows its name up to the resource.
 #[derive(Debug, Clone)]
 pub enum Part {
     /// A fixed word.
     Word(&'static str),
     /// A value the specification gives.
     Slot { name: &'static str, ty: Type },
-    /// A value the imitation picks, which the specification binds with `any <name>` (ADR 0038), such as
-    /// the message a send creates.
+    /// A value the imitation picks, which the specification names with `new <name>` (ADR 0038, 0040), such
+    /// as the message a send creates.
     Binds { name: &'static str, ty: Type },
 }
 
@@ -154,12 +154,15 @@ pub struct Field {
     pub required: bool,
 }
 
-/// Something a specification does with the infrastructure, written `do <dependency> <name> <head> on
-/// <resource> [with <field> <value>, …]`.
+/// Something a specification does with the infrastructure, written `do <imitation> <name> <head> <place>
+/// <dependency>.<resource> [with <field> <value>, …]` (ADR 0040).
 #[derive(Debug, Clone)]
 pub struct Operation {
     pub name: &'static str,
     pub head: Vec<Part>,
+    /// The word before the resource, which says what it is to the operation: `to` a destination, `from` a
+    /// source (ADR 0040).
+    pub place: &'static str,
     pub fields: Vec<Field>,
     /// Whether it delivers something to the service, such as a message to a consumer (ADR 0038). The
     /// framework chooses such an operation only when `ready` says the contract allows it, and it is the
@@ -171,11 +174,14 @@ pub struct Operation {
 }
 
 /// Something the imitation reports the service did to the infrastructure, which a specification expects as
-/// an effect line: `expect <dependency> <name> <head> on <resource> [with <field> <pattern>, …]`.
+/// an effect line: `expect <imitation> <name> <head> <place> <dependency>.<resource> [with <field>
+/// <pattern>, …]` (ADR 0040).
 #[derive(Debug, Clone)]
 pub struct Observation {
     pub name: &'static str,
     pub head: Vec<Part>,
+    /// The word before the resource, as an operation's is.
+    pub place: &'static str,
     pub fields: Vec<Field>,
 }
 

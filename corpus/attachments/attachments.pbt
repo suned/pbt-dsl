@@ -21,42 +21,42 @@ random values = earlier values or text
 // Each value is a file of its own, directly in /data, holding exactly the value, within 100 ms of the
 // request. Every change is notified before the response.
 action put(key from keys, value from values) {
-  do http PUT "/attachments/{key}" on api with body value
+  do http PUT "/attachments/{key}" to attachments.api with body value
   when key not in store   -> {
-    expect status 201, body ""
-    expect file created at "/data/{any name}", contents value, within 100ms
-    expect http POST "/events" on "hooks.test:80" with body {"event": "created", "key": key}
+    expect response with status 201, body ""
+    expect file created at "/data/{any name}" within 100ms with contents value
+    expect http POST "/events" to "hooks.test:80" with body {"event": "created", "key": key}
     afterwards files[key] becomes name
   }
-  when store[key] = value -> expect status 200, body ""
+  when store[key] = value -> expect response with status 200, body ""
   otherwise               -> {
-    expect status 200, body ""
-    expect file changed at "/data/{files[key]}", contents value, within 100ms
-    expect http POST "/events" on "hooks.test:80" with body {"event": "replaced", "key": key}
+    expect response with status 200, body ""
+    expect file changed at "/data/{files[key]}" within 100ms with contents value
+    expect http POST "/events" to "hooks.test:80" with body {"event": "replaced", "key": key}
   }
   afterwards store[key] becomes value
 }
 
 action put_long(key from long_keys) {
-  do http PUT "/attachments/{key}" on api with body ""
-  expect status 400, body ""
+  do http PUT "/attachments/{key}" to attachments.api with body ""
+  expect response with status 400, body ""
 }
 
 // Reading changes nothing.
 action get(key from keys) {
-  do http GET "/attachments/{key}" on api
-  when key in store -> expect status 200, body store[key]
-  otherwise         -> expect status 404, body ""
+  do http GET "/attachments/{key}" to attachments.api
+  when key in store -> expect response with status 200, body store[key]
+  otherwise         -> expect response with status 404, body ""
 }
 
 action delete(key from keys) {
-  do http DELETE "/attachments/{key}" on api
+  do http DELETE "/attachments/{key}" to attachments.api
   when key in store -> {
-    expect status 204, body ""
-    expect file deleted at "/data/{files[key]}", within 100ms
-    expect http POST "/events" on "hooks.test:80" with body {"event": "deleted", "key": key}
+    expect response with status 204, body ""
+    expect file deleted at "/data/{files[key]}" within 100ms
+    expect http POST "/events" to "hooks.test:80" with body {"event": "deleted", "key": key}
   }
-  otherwise         -> expect status 404, body ""
+  otherwise         -> expect response with status 404, body ""
   afterwards key not in store
   afterwards key not in files
 }

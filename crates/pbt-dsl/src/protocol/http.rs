@@ -1,4 +1,4 @@
-//! The `http` protocol: `do http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`, and
+//! The `http` protocol: `do http <METHOD> "<path>" to <service>.<port> [with headers {…}, body <value>]`, and
 //! the response fields `status` (an integer), `headers` and `body` (text, or JSON matched against a
 //! pattern).
 

@@ -28,46 +28,50 @@ action timestep(delay from delays) {
 
 // No session lasts longer than its lifetime from now.
 invariant within_lifetime {
-  expiry[token] <= now + lifetime[token] for each token in expiry
+  all(expiry[token] <= now + lifetime[token] for each token in expiry)
 }
 
 action create(ttl from ttls) {
-  do http POST "/sessions" on api with body {"ttl": ttl as seconds}
-  expect status 201, body {"token": any token, "expires_at": (now + ttl) as unix seconds}
-    where token not in issued
+  do http POST "/sessions" to sessions.api with body {"ttl": seconds(ttl)}
+  expect response with
+    status 201,
+    body {"token": any token, "expires_at": unix_seconds(now + ttl)}
+  where token not in issued
   afterwards expiry[token] becomes now + ttl
   afterwards lifetime[token] becomes ttl
   afterwards token in issued
 }
 
 action create_invalid(ttl from invalid_ttls) {
-  do http POST "/sessions" on api with body {"ttl": ttl}
-  expect status 400, body {"error": "invalid_ttl"}
+  do http POST "/sessions" to sessions.api with body {"ttl": ttl}
+  expect response with status 400, body {"error": "invalid_ttl"}
 }
 
 // A session expires at its expiry time, not after it.
 action get(token from tokens) {
-  do http GET "/sessions/{token}" on api
-  when token not in expiry  -> expect status 404, body {"error": "not_found"}
-  when now >= expiry[token] -> expect status 401, body {"error": "expired"}
-  otherwise                 -> expect status 200, body {"expires_at": expiry[token] as unix seconds}
+  do http GET "/sessions/{token}" to sessions.api
+  when token not in expiry  -> expect response with status 404, body {"error": "not_found"}
+  when now >= expiry[token] -> expect response with status 401, body {"error": "expired"}
+  otherwise                 -> {
+    expect response with status 200, body {"expires_at": unix_seconds(expiry[token])}
+  }
 }
 
 action refresh(token from tokens) {
-  do http POST "/sessions/{token}/refresh" on api
-  when token not in expiry  -> expect status 404, body {"error": "not_found"}
-  when now >= expiry[token] -> expect status 401, body {"error": "expired"}
+  do http POST "/sessions/{token}/refresh" to sessions.api
+  when token not in expiry  -> expect response with status 404, body {"error": "not_found"}
+  when now >= expiry[token] -> expect response with status 401, body {"error": "expired"}
   otherwise                 -> {
-    expect status 200, body {"expires_at": (now + lifetime[token]) as unix seconds}
+    expect response with status 200, body {"expires_at": unix_seconds(now + lifetime[token])}
     afterwards expiry[token] becomes now + lifetime[token]
   }
 }
 
 action delete(token from tokens) {
-  do http DELETE "/sessions/{token}" on api
-  when token not in expiry -> expect status 404, body {"error": "not_found"}
+  do http DELETE "/sessions/{token}" to sessions.api
+  when token not in expiry -> expect response with status 404, body {"error": "not_found"}
   otherwise                -> {
-    expect status 204
+    expect response with status 204
     afterwards token not in expiry
     afterwards token not in lifetime
   }

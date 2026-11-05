@@ -1,5 +1,6 @@
-//! Response headers (ADR 0032): a pattern lists the headers that must be present, names compared without
-//! regard to case, and binds values with `{any …}`.
+//! Response headers (ADR 0032, 0040): a pattern lists exactly the headers there are, or those that must
+//! be present when it ends with `...`, names compared without regard to case, and binds values with
+//! `{any …}`.
 
 mod common;
 
@@ -20,7 +21,7 @@ impl Handler for Ok {
 
 fn run(expect: &str) -> RunResult {
     let src = format!(
-        "service s {{\n  image = \"i\"\n  port api = 1\n}}\n\naction get() {{\n  do http GET \"/\" on api with headers {{\"Accept\": \"text/plain\"}}\n  {expect}\n}}\n"
+        "service s {{\n  image = \"i\"\n  port api = 1\n}}\n\naction get() {{\n  do http GET \"/\" to s.api with headers {{\"Accept\": \"text/plain\"}}\n  {expect}\n}}\n"
     );
     let spec = Spec::parse("s.pbt", &src).unwrap_or_else(|e| panic!("{e}"));
     let config = Config {
@@ -33,13 +34,30 @@ fn run(expect: &str) -> RunResult {
 
 #[test]
 fn a_header_that_is_present_matches_whatever_its_case() {
-    let result = run(r#"expect status 200, headers {"content-length": "{any n}"} where n = "2""#);
+    let result = run(
+        r#"expect response with status 200, headers {"content-length": "{any n}"} where n = "2""#,
+    );
+    assert!(matches!(result, RunResult::Passed { .. }), "{result:?}");
+}
+
+#[test]
+fn a_header_pattern_without_dots_lists_every_header() {
+    let result =
+        run(r#"expect response with headers {"Content-Length": "2", "X-Other": "1", ...}"#);
+    assert!(matches!(result, RunResult::Failed(_)), "{result:?}");
+    let result = run(r#"expect response with headers {"Content-Length": "2"}"#);
+    assert!(matches!(result, RunResult::Passed { .. }), "{result:?}");
+    let result = run(r#"expect response with headers {"X-Other": "1", ...}"#);
+    assert!(matches!(result, RunResult::Failed(_)), "{result:?}");
+    let result = run(r#"expect response with headers {...}"#);
     assert!(matches!(result, RunResult::Passed { .. }), "{result:?}");
 }
 
 #[test]
 fn a_header_that_is_missing_is_a_response_violation() {
-    let RunResult::Failed(f) = run(r#"expect headers {"Content-Type": "text/plain"}"#) else {
+    let RunResult::Failed(f) =
+        run(r#"expect response with headers {"Content-Type": "text/plain", ...}"#)
+    else {
         panic!("not caught")
     };
     assert_eq!(f.violation.kind, Kind::Response);

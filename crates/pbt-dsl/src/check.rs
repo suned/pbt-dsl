@@ -25,8 +25,6 @@ pub struct Program {
     pub randoms: Vec<RandomDef>,
     pub actions: Vec<ActionDef>,
     pub invariants: Vec<InvariantDef>,
-    /// `expect` lines outside any action (ADR 0028).
-    pub expects: Vec<GlobalExpect>,
     /// Whether the specification uses `now`, and so needs the service's clock (ADR 0020).
     pub uses_time: bool,
     /// Whether the specification expects effects, and so needs them observed (ADR 0021).
@@ -178,14 +176,6 @@ pub struct RandomDef {
     pub alts: Vec<Alt>,
 }
 
-/// An `expect` line outside any action, which every response must also meet (ADR 0028).
-#[derive(Debug, Clone)]
-pub struct GlobalExpect {
-    pub fields: Vec<(String, Expr)>,
-    pub where_: Option<Expr>,
-    pub bindings: Vec<(String, Scalar)>,
-}
-
 #[derive(Debug, Clone)]
 pub struct ActionDef {
     pub name: String,
@@ -193,7 +183,8 @@ pub struct ActionDef {
     pub params: Vec<(String, usize)>,
     /// `None` for an action that only sets `now` (ADR 0020), or that closes a subscription.
     pub request: Option<RequestDef>,
-    /// The handle after `close`, for an action that ends a subscription from the client's side (ADR 0034).
+    /// The handle after `do <protocol> close`, for an action that ends a subscription from the client's side
+    /// (ADR 0034, 0040).
     pub close: Option<Expr>,
     /// The operation of an imitated dependency the action performs (ADR 0038).
     pub operation: Option<OperationDef>,
@@ -402,6 +393,8 @@ struct Checker {
     /// The `random` definitions with an alternative that failed to check.
     incomplete_randoms: std::collections::BTreeSet<usize>,
     ports: Vec<String>,
+    /// The name of the `service` block, which a request names with its port (ADR 0040).
+    service_name: Option<String>,
     /// The bindings used since the start of the current rule.
     used: std::collections::BTreeSet<String>,
     /// Bindings whose kind is known only once the whole file is checked.
@@ -413,9 +406,7 @@ struct Checker {
     inline_randoms: BTreeMap<(String, String), usize>,
     /// Whether `now` is used.
     uses_time: bool,
-    /// Why an `as` that is the right operand of `+` or `-` may be wrong, for its error message.
-    as_hint: Option<String>,
-    /// Where an `as` was reported, so that the arithmetic around it is not reported as well.
+    /// Where a conversion was reported, so that the arithmetic around it is not reported as well.
     failed_as: Vec<Span>,
     /// Whether an effect line was checked.
     uses_effects: bool,
@@ -453,7 +444,7 @@ enum Deferred {
     },
     /// A value that must be an integer, a duration or a time: compared with `<`, or negated.
     Ordered { ty: Ty, negated: bool, span: Span },
-    /// A value sent or matched on the wire, which cannot be a time or a duration without `as`, nor a handle.
+    /// A value sent or matched on the wire, which cannot be a time or a duration without a conversion, nor a handle.
     Wire { ty: Ty, expr: Expr },
     /// A response's body compared with a value: text, an object or a list.
     Body { ty: Ty, span: Span },
@@ -604,7 +595,7 @@ fn operation_declaration(op: &OperationDef) -> Declaration {
         .map(|o| o.results.as_slice())
         .unwrap_or_default();
     Declaration {
-        name: format!("{} {}", op.dependency, op.operation),
+        name: format!("{} {}", op.imitation, op.operation),
         head: Vec::new(),
         request_fields: Vec::new(),
         response_fields: results
@@ -624,6 +615,8 @@ fn operation_declaration(op: &OperationDef) -> Declaration {
 const ANY_ONLY_IN_PATTERNS: &str =
     "`any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`";
 
+const NEW_ONLY_FOR_HANDLES: &str = "`new` names what a step creates, where it creates it, such as the message in `do sqs send new m to sqs.orders` or the subscription in `expect response with subscription new s`; a value matched is named with `any` (ADR 0040)";
+
 /// Whether an expression is a JSON object or array, as a request's body or a response pattern.
 fn is_json(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Object { .. } | ExprKind::List { .. })
@@ -639,9 +632,11 @@ fn mentions(e: &Expr, names: &BTreeMap<String, Ty>) -> bool {
     let sub = |x: &Expr| mentions(x, names);
     match &e.kind {
         ExprKind::Name(n) => names.contains_key(n),
-        ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::As(x, _) => sub(x),
+        ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::Convert(x, _) => {
+            sub(x)
+        }
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => sub(a) || sub(b),
-        ExprKind::ForEach(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
+        ExprKind::All(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
             sub(&b.collection) || sub(&b.body) || b.filter.as_ref().is_some_and(sub)
         }
         ExprKind::Str(parts) => parts
@@ -825,6 +820,7 @@ impl Checker {
                             declare(self, name, "a port");
                         }
                     }
+                    self.service_name = Some(name.name.clone());
                     let config = self.service(name, entries);
                     port = self.ports.first().cloned();
                     service = Some((config, name.span.clone()));
@@ -858,26 +854,6 @@ impl Checker {
                 }
                 ItemKind::Invariant { name, .. } => declare(self, name, "an invariant"),
                 ItemKind::Protocol { name, settings, .. } => self.protocol_block(name, settings),
-                ItemKind::Expect(_) => {}
-            }
-        }
-
-        // A resource is named where a port is, after `on`, so the two share their names (ADR 0038).
-        for item in &file.items {
-            if let ItemKind::Dependency(d) = &item.kind {
-                for entry in &d.entries {
-                    if let DependencyEntry::Resource(r) = entry
-                        && self.ports.contains(&r.name.name)
-                    {
-                        self.error(
-                            r.name.span.clone(),
-                            format!(
-                                "`{}` is already a port of the service; a resource and a port cannot share a name",
-                                r.name.name
-                            ),
-                        );
-                    }
-                }
             }
         }
 
@@ -945,38 +921,10 @@ impl Checker {
             };
             actions.extend(checked);
         }
-        let mut expects = Vec::new();
-        let mut expect_types = Vec::new();
-        let mut used: Vec<&str> = Vec::new();
-        for a in &actions {
-            if let Some(r) = &a.request
-                && !used.contains(&r.protocol.as_str())
-            {
-                used.push(&r.protocol);
-            }
-        }
-        if used.is_empty() {
-            used.push("http");
-        }
-        let used: Vec<String> = used.into_iter().map(String::from).collect();
-        for item in &file.items {
-            if let ItemKind::Expect(e) = &item.kind {
-                let (def, tys) = self.global_expect(e, &used);
-                expects.push(def);
-                expect_types.push(tys);
-            }
-        }
         self.static_definitions(&randoms, &random_spans);
         self.event_shapes();
         self.solve_deferred();
         self.resolve_bindings(&mut actions);
-        for (def, tys) in expects.iter_mut().zip(expect_types) {
-            for ((_, kind), (ty, span)) in def.bindings.iter_mut().zip(tys) {
-                if let Some(k) = self.scalar(&ty, span) {
-                    *kind = k;
-                }
-            }
-        }
         for (action, field, ty) in std::mem::take(&mut self.body_types) {
             let json = matches!(self.resolve(&ty), Ty::Record(_) | Ty::List(_));
             if let Some(req) = actions
@@ -1070,7 +1018,6 @@ impl Checker {
             randoms,
             actions,
             invariants,
-            expects,
             uses_time: self.uses_time,
             uses_effects: self.uses_effects,
             destinations,
@@ -1148,7 +1095,7 @@ impl Checker {
                     };
                     let what = self.describe(&ty);
                     let converted = Expr {
-                        kind: ExprKind::As(Box::new(expr.clone()), form),
+                        kind: ExprKind::Convert(Box::new(expr.clone()), form),
                         span: expr.span.clone(),
                     };
                     self.error(
@@ -1322,67 +1269,6 @@ impl Checker {
                 return None;
             }
         })
-    }
-
-    /// Checks an `expect` line outside any action (ADR 0028). It sees no arguments and no state, only what
-    /// it binds. Returns it with the types of its bindings, whose kinds are known once the file is checked.
-    fn global_expect(&mut self, e: &Expect, used: &[String]) -> (GlobalExpect, Vec<(Ty, Span)>) {
-        let no_params = BTreeMap::new();
-        let scope = Scope {
-            params: &no_params,
-            bindings: None,
-            states: false,
-            context: "an `expect` line outside the actions, which applies to every action",
-        };
-        let mut bound: Vec<(String, Ty, Span)> = Vec::new();
-        // The line applies to every response, so its fields are those every protocol used has.
-        let decls: Vec<&Declaration> = used
-            .iter()
-            .map(|p| {
-                protocol::adapter(p)
-                    .expect("a known protocol")
-                    .declaration()
-            })
-            .collect();
-        let mut every = decls[0].clone();
-        every.name = protocol::names(used).replace('`', "");
-        every.response_fields.retain(|f| {
-            decls
-                .iter()
-                .all(|d| d.response_field(&f.name).is_some_and(|g| g.ty == f.ty))
-        });
-        let fields = self.expect(&every, e, &scope, &no_params, &mut bound);
-        self.used.clear();
-        let names: BTreeMap<String, Ty> = bound
-            .iter()
-            .map(|(n, t, _)| (n.clone(), t.clone()))
-            .collect();
-        if let Some(w) = &e.where_ {
-            let where_scope = Scope {
-                params: &no_params,
-                bindings: Some(&names),
-                states: false,
-                context: "an `expect` line outside the actions, which applies to every action",
-            };
-            self.condition(w, &where_scope, "`where`");
-        }
-        for (n, _, span) in &bound {
-            if !self.used.contains(n) {
-                self.error(
-                    span.clone(),
-                    format!("`{n}` is bound but never used; use it in `where`, or write the value it must have"),
-                );
-            }
-        }
-        let def = GlobalExpect {
-            fields,
-            where_: e.where_.clone(),
-            bindings: bound
-                .iter()
-                .map(|(n, _, _)| (n.clone(), Scalar::Any))
-                .collect(),
-        };
-        (def, bound.into_iter().map(|(_, t, s)| (t, s)).collect())
     }
 
     /// Checks a `service` block and collects the service's setup.
@@ -2068,6 +1954,8 @@ impl Checker {
 
     fn action(&mut self, name: &Ident, params: &[Param], body: &Block) -> Option<ActionDef> {
         let errors_before = self.errors.len();
+        let expanded = self.expand(body);
+        let body = &expanded;
         let mut param_types = BTreeMap::new();
         let mut checked_params = Vec::new();
         for p in params {
@@ -2203,7 +2091,7 @@ impl Checker {
                     }
                     stimulus_seen = true;
                 }
-                StmtKind::Close(h) => {
+                StmtKind::Close(_, h) => {
                     if stimulus_seen {
                         self.error(span, format!("{what} has exactly one `do` line"));
                     } else if !rules.is_empty() || in_afterwards {
@@ -2213,14 +2101,16 @@ impl Checker {
                             params: &param_types,
                             bindings: None,
                             states: false,
-                            context: "`close`, which names a subscription from the action's arguments",
+                            context: "`do graphql close`, which names a subscription from the action's arguments",
                         };
                         let ty = self.infer(h, &request_scope);
                         if !self.unify(&ty, &Ty::Handle) {
                             let found = self.describe(&ty);
                             self.error(
                                 h.span.clone(),
-                                format!("`close` ends a subscription, but this is {found}"),
+                                format!(
+                                    "`do graphql close` ends a subscription, but this is {found}"
+                                ),
                             );
                         }
                         close = Some(h);
@@ -2255,12 +2145,12 @@ impl Checker {
                             if single_expect {
                                 self.error(
                                     span.clone(),
-                                    format!("{what} has one `expect`; combine the fields with `,`"),
+                                    format!("{what} has one `expect response`; combine the fields after its `with`"),
                                 );
                             } else if !rules.is_empty() {
                                 self.error(
                                     span.clone(),
-                                    "use either one `expect` or `when` rules with an `otherwise`, not both",
+                                    "use either one `expect response` or `when` rules with an `otherwise`, not both",
                                 );
                             }
                             single_expect = true;
@@ -2275,7 +2165,7 @@ impl Checker {
                             if single_expect {
                                 self.error(
                                     span.clone(),
-                                    "use either one `expect` or `when` rules with an `otherwise`, not both",
+                                    "use either one `expect response` or `when` rules with an `otherwise`, not both",
                                 );
                             } else if otherwise {
                                 self.error(span.clone(), "`otherwise` must be the last rule");
@@ -2293,7 +2183,7 @@ impl Checker {
                             if single_expect || rules.is_empty() {
                                 self.error(
                                     span.clone(),
-                                    "`otherwise` needs `when` rules before it; without them, write a plain `expect`",
+                                    "`otherwise` needs `when` rules before it; without them, write a plain `expect response`",
                                 );
                             } else if otherwise {
                                 self.error(span.clone(), "there is already an `otherwise` rule");
@@ -2324,6 +2214,7 @@ impl Checker {
                     in_afterwards = true;
                     posts.push((p, span));
                 }
+                StmtKind::ForEach(..) => unreachable!("`for each` blocks are expanded"),
             }
         }
 
@@ -2337,13 +2228,13 @@ impl Checker {
         let has_request = body.stmts.iter().any(|s| {
             matches!(
                 s.kind,
-                StmtKind::Request(_) | StmtKind::Close(_) | StmtKind::Operation(_)
+                StmtKind::Request(_) | StmtKind::Close(..) | StmtKind::Operation(_)
             )
         });
         let closes = body
             .stmts
             .iter()
-            .any(|s| matches!(s.kind, StmtKind::Close(_)));
+            .any(|s| matches!(s.kind, StmtKind::Close(..)));
         if !has_request && !outside_effects.is_empty() {
             self.error(
                 outside_effects[0].1.clone(),
@@ -2356,11 +2247,15 @@ impl Checker {
         if request.is_none() && !has_request {
             self.error(
                 name.span.clone(),
-                format!("`{}` has no `do` line; {what} starts with the one thing it does, such as `do http GET \"/\" on api` or `do clock advance delay`", name.name),
+                format!(
+                    "`{}` has no `do` line; {what} starts with the one thing it does, such as `do http GET \"/\" to {}.api` or `do clock advance delay`",
+                    name.name,
+                    self.service_name.as_deref().unwrap_or("<service>")
+                ),
             );
         }
         if closes {
-            // `close` gets no response, only effects (ADR 0034).
+            // Closing gets no response, only effects (ADR 0034).
             if !rules.is_empty() {
                 let span = body
                     .stmts
@@ -2374,7 +2269,7 @@ impl Checker {
                     .map_or(name.span.clone(), |s| s.span.clone());
                 self.error(
                     span,
-                    "`close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+                    "`do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
                 );
             }
         } else if rules.is_empty() {
@@ -2389,7 +2284,10 @@ impl Checker {
             {
                 self.error(
                     name.span.clone(),
-                    format!("`{}` has no expectation; add an `expect` line", name.name),
+                    format!(
+                        "`{}` has no expectation; add an `expect response` line",
+                        name.name
+                    ),
                 );
             }
         } else if !single_expect && !otherwise {
@@ -2535,7 +2433,7 @@ impl Checker {
                 self.error(
                     field.span.clone(),
                     format!(
-                        "nothing acknowledges a {0}, so this line says how long it may take to come into effect, such as `expect {0} any s, within 100ms`",
+                        "nothing acknowledges a {0}, so this line says how long it may take to come into effect, such as `expect response within 100ms with {0} new s`",
                         session.handle
                     ),
                 );
@@ -2731,6 +2629,73 @@ impl Checker {
         })
     }
 
+    /// The lines of `body` with each `for each` block replaced by the lines it holds, each with the block's
+    /// `for each` (ADR 0040): an effect line stands for one line for each element, and an `afterwards` line
+    /// for one update for each.
+    fn expand(&mut self, body: &Block) -> Block {
+        let mut stmts = Vec::new();
+        for stmt in &body.stmts {
+            let kind = match &stmt.kind {
+                StmtKind::ForEach(each, inner) => {
+                    for s in &inner.stmts {
+                        let kind = match &s.kind {
+                            StmtKind::Effect(e) => StmtKind::Effect(Effect {
+                                each: Some(Box::new(each.clone())),
+                                ..e.clone()
+                            }),
+                            StmtKind::Afterwards(Post::Becomes(t, v)) => StmtKind::Afterwards(
+                                Post::BecomesEach(t.clone(), v.clone(), Box::new(each.clone())),
+                            ),
+                            StmtKind::Afterwards(_) => {
+                                self.error(
+                                    s.span.clone(),
+                                    "an `afterwards` line in a `for each` block says what a part of a state becomes for each element, such as `afterwards stock[k] becomes …`",
+                                );
+                                continue;
+                            }
+                            StmtKind::Expect(_) => {
+                                self.error(
+                                    s.span.clone(),
+                                    "an action has one `expect response`, so it is not repeated; a condition on every element is written `all(<condition> for each k in x)`",
+                                );
+                                continue;
+                            }
+                            _ => {
+                                self.error(
+                                    s.span.clone(),
+                                    "a `for each` block holds effect lines and `afterwards` lines",
+                                );
+                                continue;
+                            }
+                        };
+                        stmts.push(Stmt {
+                            comments: s.comments.clone(),
+                            kind,
+                            span: s.span.clone(),
+                        });
+                    }
+                    continue;
+                }
+                StmtKind::When(c, Outcome::Block(b)) => {
+                    StmtKind::When(c.clone(), Outcome::Block(self.expand(b)))
+                }
+                StmtKind::Otherwise(Outcome::Block(b)) => {
+                    StmtKind::Otherwise(Outcome::Block(self.expand(b)))
+                }
+                other => other.clone(),
+            };
+            stmts.push(Stmt {
+                comments: stmt.comments.clone(),
+                kind,
+                span: stmt.span.clone(),
+            });
+        }
+        Block {
+            stmts,
+            trailing: body.trailing.clone(),
+        }
+    }
+
     /// An action that moves time, with `do clock advance` (ADR 0039). It changes only the environment: a
     /// change to the model without a request would make the model disagree with the service unseen.
     fn clock_action(
@@ -2810,7 +2775,7 @@ impl Checker {
             match &stmt.kind {
                 StmtKind::Expect(_) if expect.is_some() => self.error(
                     stmt.span.clone(),
-                    "a rule has one `expect`; combine the fields with `,`",
+                    "a rule has one `expect response`; combine the fields after its `with`",
                 ),
                 StmtKind::Expect(e) => {
                     if !posts.is_empty() {
@@ -2840,7 +2805,7 @@ impl Checker {
         if expect.is_none() {
             self.error(
                 span.clone(),
-                "this rule's block needs an `expect` line for the response",
+                "this rule's block needs an `expect response` line",
             );
         }
         Some((expect?, effects, posts))
@@ -3099,16 +3064,60 @@ impl Checker {
         &'static pbt_imitation::Declaration,
         Option<String>,
     )> {
+        let imitation = &op.imitation.name;
+        let decl = crate::imitation::imitation(imitation)?.declaration();
+        // The dependency is the one the place names; without a place, the one the imitation imitates.
+        let named = match &op.place {
+            Some(p) => p.dependency.clone(),
+            None => {
+                let mut of = self
+                    .dependencies
+                    .iter()
+                    .filter(|d| d.imitation == *imitation);
+                match (of.next(), of.next()) {
+                    (Some(d), None) => Ident {
+                        name: d.name.clone(),
+                        span: op.imitation.span.clone(),
+                    },
+                    _ => {
+                        self.error(
+                            op.name.span.clone(),
+                            format!(
+                                "`{imitation} {}` names its dependency after `to` or `from`, such as `to <dependency>.<resource>`",
+                                op.name.name
+                            ),
+                        );
+                        return None;
+                    }
+                }
+            }
+        };
         // A dependency whose block failed to check has been reported there.
-        let dep = self
+        let Some(dep) = self
             .dependencies
             .iter()
-            .find(|d| d.name == op.dependency.name)?
-            .clone();
-        let decl = crate::imitation::imitation(&dep.imitation)
-            .expect("checked: a known imitation")
-            .declaration();
-        let resource = match &op.resource {
+            .find(|d| d.name == named.name)
+            .cloned()
+        else {
+            if !self.dependency_names.contains(&named.name) {
+                self.error(
+                    named.span.clone(),
+                    format!("`{}` is not a dependency", named.name),
+                );
+            }
+            return None;
+        };
+        if dep.imitation != *imitation {
+            self.error(
+                op.imitation.span.clone(),
+                format!(
+                    "`{}` is imitated by `{}`, so its lines start with `{}`",
+                    dep.name, dep.imitation, dep.imitation
+                ),
+            );
+            return None;
+        }
+        let resource = match op.place.as_ref().map(|p| &p.resource) {
             Some(r) if dep.resources.iter().any(|x| x.name == r.name) => Some(r.name.clone()),
             Some(r) => {
                 self.error(
@@ -3128,8 +3137,8 @@ impl Checker {
                 self.error(
                     op.name.span.clone(),
                     format!(
-                        "`{} {}` acts on one of the dependency's resources, such as `on {example}`",
-                        op.dependency.name, op.name.name
+                        "`{imitation} {}` acts on one of the dependency's resources, such as `to {}.{example}`",
+                        op.name.name, dep.name
                     ),
                 );
                 return None;
@@ -3157,24 +3166,24 @@ impl Checker {
                 format!(
                     "`{}` is not an operation of `{}`; its operations are {}",
                     op.name.name,
-                    dep.name,
+                    dep.imitation,
                     protocol::names(decl.operations.iter().map(|o| o.name))
                 ),
             );
             return None;
         };
-        let form = |dep: &str| {
-            let mut s = format!("do {dep} {}", od.name);
+        let form = |dep: &DependencyDef| {
+            let mut s = format!("do {} {}", dep.imitation, od.name);
             for part in &od.head {
                 s.push(' ');
                 match part {
                     Part::Word(w) => s.push_str(w),
                     Part::Slot { name, .. } => s.push_str(&format!("<{name}>")),
-                    Part::Binds { name, .. } => s.push_str(&format!("any <{name}>")),
+                    Part::Binds { name, .. } => s.push_str(&format!("new <{name}>")),
                 }
             }
             if !decl.resources.is_empty() {
-                s.push_str(" on <resource>");
+                s.push_str(&format!(" {} {}.<resource>", od.place, dep.name));
             }
             if !od.fields.is_empty() {
                 let fields: Vec<String> =
@@ -3183,14 +3192,16 @@ impl Checker {
             }
             s
         };
-        if op.head.len() != od.head.len() {
+        let wrong_place = op.place.as_ref().filter(|p| p.word.name != od.place);
+        if op.head.len() != od.head.len() || wrong_place.is_some() {
+            let span = wrong_place.map_or(op.name.span.clone(), |p| p.word.span.clone());
             self.error(
-                op.name.span.clone(),
+                span,
                 format!(
                     "`{} {}` is written `{}`",
-                    dep.name,
+                    dep.imitation,
                     od.name,
-                    form(&dep.name)
+                    form(&dep)
                 ),
             );
             return None;
@@ -3212,15 +3223,15 @@ impl Checker {
                             e.span.clone(),
                             format!(
                                 "`{} {}` is written `{}`",
-                                dep.name,
+                                dep.imitation,
                                 od.name,
-                                form(&dep.name)
+                                form(&dep)
                             ),
                         );
                     }
                 }
                 Part::Binds { name, ty } => match &e.kind {
-                    ExprKind::Any(id) => {
+                    ExprKind::New(id) => {
                         if param_types.contains_key(&id.name)
                             || self.states.contains_key(&id.name)
                             || self.randoms.contains_key(&id.name)
@@ -3237,8 +3248,7 @@ impl Checker {
                         self.error(
                             e.span.clone(),
                             format!(
-                                "the {name} is picked by `{}`, so it is bound rather than written, such as `any m`",
-                                dep.name
+                                "the {name} is created by the step, so it is named with `new`, such as `new m` (ADR 0040)",
                             ),
                         );
                     }
@@ -3287,7 +3297,7 @@ impl Checker {
                     format!(
                         "`{}` is not a field of `{} {}`; its fields are {}",
                         field.name,
-                        dep.name,
+                        dep.imitation,
                         od.name,
                         protocol::names(od.fields.iter().map(|f| f.name))
                     ),
@@ -3308,7 +3318,7 @@ impl Checker {
             if !op.with.iter().any(|(n, _)| n.name == f.name) {
                 self.error(
                     op.name.span.clone(),
-                    format!("`{} {}` needs `with {} …`", dep.name, od.name, f.name),
+                    format!("`{} {}` needs `with {} …`", dep.imitation, od.name, f.name),
                 );
             }
         }
@@ -3354,7 +3364,7 @@ impl Checker {
                 format!(
                     "`{}` is not something `{}` observes the service doing; it observes {}",
                     op.name.name,
-                    dep.name,
+                    dep.imitation,
                     protocol::names(decl.observations.iter().map(|o| o.name))
                 ),
             );
@@ -3366,10 +3376,21 @@ impl Checker {
             self.error(
                 op.name.span.clone(),
                 format!(
-                    "`expect {} {}` has {} values before `on`",
-                    dep.name,
+                    "`expect {} {}` has {} values before `{}`",
+                    dep.imitation,
                     od.name,
-                    od.head.len()
+                    od.head.len(),
+                    od.place
+                ),
+            );
+            return None;
+        }
+        if let Some(p) = op.place.as_ref().filter(|p| p.word.name != od.place) {
+            self.error(
+                p.word.span.clone(),
+                format!(
+                    "`expect {} {}` names its resource after `{}`, as in `{} {}.{}`",
+                    dep.imitation, od.name, od.place, od.place, dep.name, p.resource.name
                 ),
             );
             return None;
@@ -3395,7 +3416,7 @@ impl Checker {
                     format!(
                         "`{}` is not a field of `{} {}`; its fields are {}",
                         field.name,
-                        dep.name,
+                        dep.imitation,
                         od.name,
                         protocol::names(od.fields.iter().map(|f| f.name))
                     ),
@@ -3419,7 +3440,7 @@ impl Checker {
             self.error(
                 span.clone(),
                 format!(
-                    "a line about `{}` matches every call it describes, so it cannot bind `{n}` with `any`; write the value it must have",
+                    "a line about `{}` cannot bind `{n}` with `any` yet; write the value it must have",
                     dep.name
                 ),
             );
@@ -3529,7 +3550,18 @@ impl Checker {
         scope: &Scope,
         action: &str,
     ) -> Option<(RequestDef, Vec<(String, Shape)>)> {
-        if !self.ports.contains(&r.port.name) {
+        if let Some(service) = &self.service_name
+            && *service != r.service.name
+        {
+            self.error(
+                r.service.span.clone(),
+                format!(
+                    "`{}` is not the service; a request goes to a port of `{service}`, such as `to {service}.{}`",
+                    r.service.name,
+                    self.ports.first().map_or("api", String::as_str)
+                ),
+            );
+        } else if !self.ports.contains(&r.port.name) {
             let known = self
                 .ports
                 .iter()
@@ -3874,8 +3906,25 @@ impl Checker {
                 continue;
             };
             out.push((field.name.clone(), value.clone()));
+            // `new <name>` names a handle the response opens (ADR 0040).
+            if field_ty == FieldType::Handle
+                && let ExprKind::New(id) = &value.kind
+            {
+                if bound.iter().any(|(n, _, _)| *n == id.name) {
+                    self.error(
+                        id.span.clone(),
+                        format!("`{}` is bound twice in this rule", id.name),
+                    );
+                } else {
+                    bound.push((id.name.clone(), Ty::Handle, id.span.clone()));
+                    self.no_shadowing(&bound[bound.len() - 1..], params);
+                }
+                continue;
+            }
             // `any <name>` as a field's whole value binds it, with the field's type (ADR 0028).
-            if let ExprKind::Any(id) = &value.kind {
+            if let ExprKind::Any(id) = &value.kind
+                && field_ty != FieldType::Handle
+            {
                 if bound.iter().any(|(n, _, _)| *n == id.name) {
                     self.error(
                         id.span.clone(),
@@ -3885,7 +3934,6 @@ impl Checker {
                     let ty = match field_ty {
                         FieldType::Integer => Ty::Num,
                         FieldType::Json => self.fresh(),
-                        FieldType::Handle => Ty::Handle,
                         FieldType::Headers => {
                             self.error(
                                 id.span.clone(),
@@ -3902,11 +3950,13 @@ impl Checker {
             }
             match field_ty {
                 FieldType::Handle => {
-                    self.infer(value, scope);
+                    if !matches!(value.kind, ExprKind::Any(_)) {
+                        self.infer(value, scope);
+                    }
                     self.error(
                         value.span.clone(),
                         format!(
-                            "a {0} is named by the framework, so it is bound rather than written, such as `expect {0} any s`",
+                            "a {0} is opened by the response, so it is named with `new`, such as `expect response with {0} new s` (ADR 0040)",
                             field.name
                         ),
                     );
@@ -4051,7 +4101,7 @@ impl Checker {
                     context: scope.context,
                 };
                 if let Some(f) = &each.filter {
-                    self.condition(f, &each_scope, "`where`");
+                    self.condition(f, &each_scope, "`if`");
                 }
                 if let Some(d) = &e.within {
                     self.duration(d, &each_scope);
@@ -4059,7 +4109,7 @@ impl Checker {
                 if let Some(w) = &e.where_ {
                     self.error(
                         w.span.clone(),
-                        "a line with `for each` binds nothing, so it has no `where` of its own; put the condition on the elements after `for each … where`",
+                        "a line in a `for each` block binds nothing, so it has no `where` of its own; keep the elements that meet the condition with `for each … if`",
                     );
                 }
                 (
@@ -4132,7 +4182,7 @@ impl Checker {
             self.error(
                 span.clone(),
                 format!(
-                    "a line with `for each` stands for several lines, so it cannot bind `{n}` with `any`; write the value each must have"
+                    "a line in a `for each` block stands for several lines, so it cannot bind `{n}` with `any`; write the value each must have"
                 ),
             );
         } else if matches!(e.kind, EffectKind::Event { .. } | EffectKind::End { .. })
@@ -4489,6 +4539,7 @@ impl Checker {
                 }
             }
             ExprKind::Null => {}
+            ExprKind::New(_) => self.error(e.span.clone(), NEW_ONLY_FOR_HANDLES),
             ExprKind::Any(id) => match bound {
                 Some(bound) => {
                     if bound.iter().any(|(n, _, _)| *n == id.name) {
@@ -4563,7 +4614,7 @@ impl Checker {
                     context: scope.context,
                 };
                 if let Some(f) = &each.filter {
-                    self.condition(f, &inner, "`where`");
+                    self.condition(f, &inner, "`if`");
                 }
                 let update =
                     self.afterwards(&Post::Becomes(target.clone(), value.clone()), &inner)?;
@@ -4814,6 +4865,10 @@ impl Checker {
                 self.error(e.span.clone(), ANY_ONLY_IN_PATTERNS);
                 self.fresh()
             }
+            ExprKind::New(_) => {
+                self.error(e.span.clone(), NEW_ONLY_FOR_HANDLES);
+                self.fresh()
+            }
             ExprKind::EmptySet => Ty::Set(Box::new(self.fresh())),
             ExprKind::Neg(inner) => {
                 let ty = self.infer(inner, scope);
@@ -4834,8 +4889,7 @@ impl Checker {
                 );
                 self.fresh()
             }
-            ExprKind::As(inner, form) => {
-                let hint = self.as_hint.take();
+            ExprKind::Convert(inner, form) => {
                 let want = match form {
                     Form::Seconds => Ty::Duration,
                     Form::UnixSeconds => Ty::Time,
@@ -4843,19 +4897,18 @@ impl Checker {
                 let ty = self.infer(inner, scope);
                 if !self.unify(&ty, &want) {
                     let (want_s, found) = (self.describe(&want), self.describe(&ty));
-                    let mut msg = format!(
-                        "`as {}` converts {want_s}, but this is {found}",
-                        form.as_str()
-                    );
-                    if let Some(h) = hint {
-                        msg.push_str("; ");
-                        msg.push_str(&h);
-                    } else if let Some(other) = match self.resolve(&ty) {
+                    let mut msg =
+                        format!("`{}` converts {want_s}, but this is {found}", form.as_str());
+                    if let Some(other) = match self.resolve(&ty) {
                         Ty::Time => Some(Form::UnixSeconds),
                         Ty::Duration => Some(Form::Seconds),
                         _ => None,
                     } {
-                        msg.push_str(&format!("; {found} is written `as {}`", other.as_str()));
+                        msg.push_str(&format!(
+                            "; {found} is converted with `{}({})`",
+                            other.as_str(),
+                            format::expr(inner)
+                        ));
                     }
                     self.error(e.span.clone(), msg);
                     self.failed_as.push(e.span.clone());
@@ -4981,18 +5034,18 @@ impl Checker {
                 self.condition(inner, scope, "`not`");
                 Ty::Bool
             }
-            ExprKind::ForEach(b) => {
+            ExprKind::All(b) => {
                 let body = self.binder(b, scope, "`for each`");
-                self.condition_type(&body, &b.body, "`for each`");
+                self.condition_type(&body, &b.body, "`all`");
                 Ty::Bool
             }
             ExprKind::Sum(b) => {
-                let body = self.binder(b, scope, "`sum of`");
+                let body = self.binder(b, scope, "`for each`");
                 if !self.unify(&body, &Ty::Num) {
                     let found = self.describe(&body);
                     self.error(
                         b.body.span.clone(),
-                        format!("`sum of` needs integers, but this is {found}"),
+                        format!("`sum` needs integers, but this is {found}"),
                     );
                 }
                 Ty::Num
@@ -5077,28 +5130,7 @@ impl Checker {
                     BinOp::Add | BinOp::Sub | BinOp::Mul => {
                         let word = format!("`{}`", op.as_str());
                         let lt = self.infer(l, scope);
-                        if let ExprKind::As(inner, form) = &r.kind {
-                            let whole = Expr {
-                                kind: ExprKind::Binary(*op, l.clone(), inner.clone()),
-                                span: e.span.clone(),
-                            };
-                            let converted = Expr {
-                                kind: ExprKind::As(Box::new(whole), *form),
-                                span: e.span.clone(),
-                            };
-                            self.as_hint = Some(format!(
-                                "`as` binds more tightly than `{}`, so to convert the {}, write `{}`",
-                                op.as_str(),
-                                match op {
-                                    BinOp::Add => "sum",
-                                    BinOp::Sub => "difference",
-                                    _ => "product",
-                                },
-                                format::expr(&converted)
-                            ));
-                        }
                         let rt = self.infer(r, scope);
-                        self.as_hint = None;
                         let ok = self.arithmetic_operand(&lt, l, &word)
                             & self.arithmetic_operand(&rt, r, &word);
                         if !ok {
@@ -5124,7 +5156,7 @@ impl Checker {
         }
     }
 
-    /// Checks `for each`, `sum of` or a list of values: the name ranges over a map's keys, a set's elements
+    /// Checks `all(…)`, `sum(…)` or a list of values: the name ranges over a map's keys, a set's elements
     /// or a list's elements. Returns the type of the body.
     fn binder(&mut self, b: &Binder, scope: &Scope, word: &str) -> Ty {
         let collection = self.infer(&b.collection, scope);
@@ -5159,7 +5191,7 @@ impl Checker {
             context: scope.context,
         };
         if let Some(f) = &b.filter {
-            self.condition(f, &inner, "`where`");
+            self.condition(f, &inner, "`if`");
         }
         self.infer(&b.body, &inner)
     }

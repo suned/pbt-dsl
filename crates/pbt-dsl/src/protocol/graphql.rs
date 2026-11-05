@@ -1,4 +1,4 @@
-//! The `graphql` protocol (ADR 0033): `do graphql <document> on <port> [with variables {…},
+//! The `graphql` protocol (ADR 0033): `do graphql <document> to <service>.<port> [with variables {…},
 //! headers {…}]`, carried by HTTP, with the response fields `data`, `errors` (`[]` when an `expect` line
 //! leaves it out), and HTTP's `status` and `headers`. Settings: `endpoint`, by default `/graphql`, and
 //! `schema`, an SDL file. With a schema, a document is validated against it, its variables against the

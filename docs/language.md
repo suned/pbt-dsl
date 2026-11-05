@@ -12,7 +12,8 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 [0033](adr/0033-graphql-in-the-dsl.md) (GraphQL), [0034](adr/0034-graphql-subscriptions-in-the-dsl.md)
 (subscriptions), [0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) and
 [0038](adr/0038-imitated-infrastructure-in-the-dsl.md) (imitated infrastructure) and
-[0039](adr/0039-mark-an-action-s-stimulus-with-do.md) (`do`). The examples come from the corpus:
+[0039](adr/0039-mark-an-action-s-stimulus-with-do.md) (`do`) and
+[0040](adr/0040-make-the-dsl-s-syntax-consistent.md) (consistent syntax). The examples come from the corpus:
 [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt),
 [`sessions.pbt`](../corpus/sessions/sessions.pbt), [`attachments.pbt`](../corpus/attachments/attachments.pbt),
 [`orders.pbt`](../corpus/orders/orders.pbt), [`canvases.pbt`](../corpus/canvases/canvases.pbt),
@@ -26,9 +27,9 @@ statement about the service; `=` always means "is equal to", and nothing is assi
 
 A file has one `service` block, at most one `protocol` block for each protocol (see
 [Protocols](#protocols)), any number of `dependency` blocks (see
-[Imitated infrastructure](#imitated-infrastructure)), and any number of `state`, `random`, `action` and `invariant` declarations and
-`expect` lines (see [Every response](#every-response)), in any order. Comments start with `//` and stand
-on a line of their own.
+[Imitated infrastructure](#imitated-infrastructure)), and any number of `state`, `random`, `action` and
+`invariant` declarations, in any order. An `expect` line stands only in an action. Comments start with
+`//` and stand on a line of their own.
 
 ```text
 service accounts { … }
@@ -69,7 +70,8 @@ service kv_store {
 | `ready_timeout = <duration>` | how long to wait for every port to accept a connection (`500ms`, `10s`, `2m`, `1h`) | `30s` |
 | `memory_limit = <size>` | a hard limit on the service's memory, as a container's (see [Resources](#resources)) | the VM's memory |
 
-Strings in `command` and `env` may name a port, as in `"{api}"`, which stands for its number, or a
+Strings in `command` and `env` may name a port, as in `"{api}"`, which stands for its number (inside the
+`service` block a port is named alone; elsewhere it is named with its service, `kv_store.api`), or a
 dependency, as in `"http://{sqs}"`, which stands for where the service reaches it (see
 [Imitated infrastructure](#imitated-infrastructure)). With
 `pbt run --no-isolation`, the command runs on the host; a `workdir` inside a layer's path is that layer's
@@ -148,11 +150,13 @@ and how the state changes.
 
 ```text
 action withdraw(id from ids, amount from amounts) {
-  do http POST "/accounts/{id}/withdraw" on api with body {"amount": amount}
-  when id not in balances    -> expect status 404, body {"error": "not_found"}
-  when amount > balances[id] -> expect status 409, body {"error": "insufficient_funds"}
+  do http POST "/accounts/{id}/withdraw" to accounts.api with body {"amount": amount}
+  when id not in balances    -> expect response with status 404, body {"error": "not_found"}
+  when amount > balances[id] -> {
+    expect response with status 409, body {"error": "insufficient_funds"}
+  }
   otherwise                  -> {
-    expect status 200, body {"balance": balances[id] - amount}
+    expect response with status 200, body {"balance": balances[id] - amount}
     afterwards balances[id] becomes balances[id] - amount
   }
 }
@@ -161,15 +165,16 @@ action withdraw(id from ids, amount from amounts) {
 - **Arguments** are `<name> from <random>`, or `<name> from <alternative> or …` with the alternatives
   written in place, as in `order from orders or invalid orders`.
 - **`do`**: every action has exactly one `do` line, its first. A request to the service is
-  `do <protocol> <head> on <port> [with <field> <value>, …]`. The head is the
-  protocol's own; what follows `with` are the request's fields, written as an `expect` line's are. For
-  HTTP: `do http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`. `{…}` in the path
+  `do <protocol> <head> to <service>.<port> [with <field> <value>, …]`: the port is always named with the
+  `service` block's name. The head is the protocol's own; what follows `with` are the request's fields,
+  written as an `expect` line's are. For HTTP:
+  `do http <METHOD> "<path>" to <service>.<port> [with headers {…}, body <value>]`. `{…}` in the path
   inserts a value, URL-encoded. A body is text, or JSON (below), which is sent as `application/json`.
   Requests are built from the arguments only. Each protocol's form is in [Protocols](#protocols).
-- **Expectations**: one `expect` line, or rules. Each `when <condition>` is tried in order against the state
-  before the action, and `otherwise` is the last rule; exactly one applies. After a rule's `->` comes one
-  `expect` line, or a block `{ … }` with the `expect` line and `afterwards` lines that apply only when that
-  rule matched.
+- **Expectations**: one `expect response` line, or rules. Each `when <condition>` is tried in order
+  against the state before the action, and `otherwise` is the last rule; exactly one applies. After a
+  rule's `->` comes one `expect response` line, or a block `{ … }` with the `expect response` line, effect
+  lines and `afterwards` lines that apply only when that rule matched.
 - **`afterwards`** lines outside the rules apply whatever rule matched.
 
 The framework chooses which actions to perform, with which arguments, and how many per test case. An
@@ -177,12 +182,12 @@ action that only reads, such as kv-store's `size`, has no `afterwards` lines:
 
 ```text
 action size() {
-  do http GET "/size" on api
-  expect status 200, body "{count(store)}"
+  do http GET "/size" to kv_store.api
+  expect response with status 200, body "{count(store)}"
 }
 ```
 
-The other `do` lines are `do close <handle>`, which ends a subscription (see
+The other `do` lines are `do graphql close <handle>`, which ends a subscription (see
 [Subscriptions](#subscriptions)), and `do clock advance <duration>`, which moves time (see [Time](#time)).
 An action that moves time has no other lines: a change to the model needs a request whose response shows
 it.
@@ -192,16 +197,21 @@ Besides the response, `expect` lines can state what a request does to files and 
 
 ## Expectations
 
-`expect <field> <value>, …` checks the response's fields; a field that is left out is not checked, unless
-its protocol says what it must then be, as GraphQL does for `errors`. For `http` the fields are `status`
-(an integer), `headers` and `body` (text, a JSON pattern, or an object or a list from the model, which the
-body must equal as JSON); each protocol's are in [Protocols](#protocols). `any <name>` as a field's
-whole value, as in `expect status any code`, matches any value and gives it the name. The last field may be
-`within <duration>`, the longest the request may take (see [Resources](#resources)).
+Every `expect` line is `expect <head> [within <duration>] [with <field> <value>, …] [where <condition>]`:
+its head says what it checks, and a comma only separates the items of a list.
+
+`expect response [within <duration>] [with <field> <value>, …]` checks what came back from the action's
+`do` line. An action, or a rule, has at most one, and it may stand anywhere among the rule's `expect`
+lines. A field that is left out is not checked, unless its protocol says what it must then be, as GraphQL
+does for `errors`; a left-out `status` is not checked either. For `http` the fields are `status` (an
+integer), `headers` and `body` (text, a JSON pattern, or an object or a list from the model, which the body
+must equal as JSON); each protocol's are in [Protocols](#protocols). `any <name>` as a field's whole value,
+as in `with status any code`, matches any value and gives it the name. `within <duration>`, after the head,
+is the longest the request may take (see [Resources](#resources)).
 
 ```text
-expect status 200, body store[key]
-expect status 204, within 100ms
+expect response with status 200, body store[key]
+expect response within 100ms with status 204
 ```
 
 ### JSON bodies
@@ -209,7 +219,7 @@ expect status 204, within 100ms
 A body in braces or brackets is JSON, written as JSON, with any expression in place of a value.
 
 ```text
-expect status 200, body {"id": id, "balance": balances[id]}
+expect response with status 200, body {"id": id, "balance": balances[id]}
 ```
 
 - An object matches an object with **exactly** these fields. End it with `...` to allow other fields too:
@@ -228,8 +238,11 @@ expect status 200, body {"id": id, "balance": balances[id]}
 
 ```text
 action open() {
-  do http POST "/accounts" on api
-  expect status 201, body {"id": any id, "balance": 0} where id > 0 and id not in issued
+  do http POST "/accounts" to accounts.api
+  expect response with
+    status 201,
+    body {"id": any id, "balance": 0}
+  where id > 0 and id not in issued
   afterwards balances[id] becomes 0
   afterwards id in issued
 }
@@ -250,7 +263,7 @@ means the state **before** the action; only what the line describes is the state
 | `afterwards x[k]["f"] becomes e` | the field `f` of the object that is the entry `k` of `x` has that value; the rest of the entry is unchanged |
 | `afterwards k not in x` | `k` is not a key of the map `x`, or not an element of the set `x` |
 | `afterwards k in s` | `k` is an element of the set `s` |
-| `afterwards x[e] becomes v for each l in c` | one such line for each element `l` of `c`, which both sides may read |
+| `for each l in c [if <condition>] { afterwards x[e] becomes v }` | one such line for each element `l` of `c` that meets the condition, which both sides may read |
 
 Everything the lines do not mention keeps its value. Lines that contradict each other are an error. When
 they contradict each other only in some test cases, such as a transfer whose two accounts are the same, the
@@ -258,19 +271,23 @@ run reports a mistake in the specification with the smallest such case, and `pbt
 
 ```text
 action transfer(source from ids, target from ids, amount from amounts) {
-  do http POST "/transfers" on api with body {"from": source, "to": target, "amount": amount}
-  when source not in balances    -> expect status 404, body {"error": "not_found"}
-  when target not in balances    -> expect status 404, body {"error": "not_found"}
-  when amount > balances[source] -> expect status 409, body {"error": "insufficient_funds"}
+  do http POST "/transfers" to accounts.api with
+    body {"from": source, "to": target, "amount": amount}
+  when source not in balances    -> expect response with status 404, body {"error": "not_found"}
+  when target not in balances    -> expect response with status 404, body {"error": "not_found"}
+  when amount > balances[source] -> {
+    expect response with status 409, body {"error": "insufficient_funds"}
+  }
   // A transfer to the same account changes nothing.
   when source = target           -> {
-    expect status 200, body {"from_balance": balances[source], "to_balance": balances[source]}
+    expect response with
+      status 200,
+      body {"from_balance": balances[source], "to_balance": balances[source]}
   }
   otherwise                      -> {
-    expect status 200, body {
-      "from_balance": balances[source] - amount,
-      "to_balance": balances[target] + amount,
-    }
+    expect response with
+      status 200,
+      body {"from_balance": balances[source] - amount, "to_balance": balances[target] + amount}
     afterwards balances[source] becomes balances[source] - amount
     afterwards balances[target] becomes balances[target] + amount
   }
@@ -285,11 +302,11 @@ action whose response met its expectations. The framework never chooses an invar
 
 ```text
 invariant no_negative_balance {
-  balances[id] >= 0 for each id in balances
+  all(balances[id] >= 0 for each id in balances)
 }
 
 invariant balances_add_up {
-  sum of balances[id] for each id in balances = net
+  sum(balances[id] for each id in balances) = net
 }
 ```
 
@@ -322,8 +339,8 @@ Together they state what the service does with any invalid input in one rule:
 
 ```text
 action create(order from orders or invalid orders) {
-  do http POST "/orders" on api with body order
-  when order not in orders -> expect status 400, body {"error": "invalid_request"}
+  do http POST "/orders" to orders.api with body order
+  when order not in orders -> expect response with status 400, body {"error": "invalid_request"}
   otherwise                -> { … }
 }
 ```
@@ -338,18 +355,11 @@ action create(order from orders or invalid orders) {
 - Invalid input below the level of JSON values (bodies that are not JSON, a field written twice, lone
   surrogates) is not drawn.
 
-## Every response
-
-An `expect` line outside any action states what every response must also meet, as in
-`expect status any code where code < 500`. It applies to every action that sends a request, is checked
-before the action's own `expect` line, and fails as a `response` violation. It may bind values with `any`
-and test them with `where`, and cannot use arguments or the model's state.
-
 ## Protocols
 
-A request line is `do <protocol> <head> on <port> [with <field> <value>, …]`, and an `expect` line
-names the response's fields. Each protocol declares its head, its request and response fields and its
-settings ([ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md)); `pbt check`
+A request line is `do <protocol> <head> to <service>.<port> [with <field> <value>, …]`, and an
+`expect response` line names the response's fields. Each protocol declares its head, its request and
+response fields and its settings ([ADR 0032](adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md)); `pbt check`
 reports a field a protocol does not have, with the ones it has.
 
 Settings are given in a `protocol` block, shaped like the `service` block:
@@ -364,14 +374,14 @@ A setting's value is text, written out. One that names a file is relative to the
 
 ### HTTP
 
-`do http <METHOD> "<path>" on <port> [with headers {…}, body <value>]`
+`do http <METHOD> "<path>" to <service>.<port> [with headers {…}, body <value>]`
 
 | Field | In | Meaning |
 |---|---|---|
 | `headers` | request | an object of header names and text, such as `{"Authorization": "Bearer {token}"}` |
 | `body` | request | text, or JSON, sent as `application/json` |
 | `status` | response | an integer |
-| `headers` | response | an object of the headers that must be present; names without regard to case, values as text patterns, so `{"Location": "/orders/{any id}"}` binds `id`; others are allowed |
+| `headers` | response | an object pattern of headers: exactly those listed unless it ends with `...`, as any object pattern; names without regard to case, values as text patterns, so `{"Location": "/orders/{any id}", ...}` binds `id` and allows the headers every server adds |
 | `body` | response | text, a JSON pattern, or an object or a list from the model |
 
 HTTP has no settings.
@@ -387,15 +397,19 @@ action get_task(viewer from viewers, task from task_ids) {
     query($task: ID!) {
       task(id: $task) { id title done }
     }
-  """ on api with variables {"task": task}, headers {"Authorization": "Bearer {viewer}"}
-  when task not in tasks -> expect data {"task": null}
+  """ to projects.api with
+    variables {"task": task},
+    headers {"Authorization": "Bearer {viewer}"}
+  when task not in tasks -> expect response with status 200, data {"task": null}
   otherwise              -> {
-    expect data {"task": {"id": task, "title": tasks[task]["title"], "done": tasks[task]["done"]}}
+    expect response with
+      status 200,
+      data {"task": {"id": task, "title": tasks[task]["title"], "done": tasks[task]["done"]}}
   }
 }
 ```
 
-| Field | In | Meaning | Left out of `expect` |
+| Field | In | Meaning | Left out of `expect response` |
 |---|---|---|---|
 | `variables` | request | a JSON object | |
 | `headers` | request | as for HTTP | |
@@ -406,8 +420,9 @@ action get_task(viewer from viewers, task from task_ids) {
 
 - **A document** holds exactly one operation and any fragments it uses. It is a constant: written out,
   without `{…}`. A `subscription` opens a subscription (see [Subscriptions](#subscriptions)).
-- **`errors` is `[]` unless the line says otherwise**, so `expect data {"task": null}` also says that
-  nothing went wrong. To allow errors, state them, such as
+- **`errors` is `[]` unless the line says otherwise**, so `expect response with data {"task": null}` also
+  says that nothing went wrong. A `status` left out is not checked, so a specification that must rule out a
+  `5xx` states `status 200`. To allow errors, state them, such as
   `errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]`, or `errors [...]` for any. An
   error object has `message` and `locations` too, so its pattern ends with `...`.
 - **On the wire**: `POST` to the endpoint, with `Content-Type: application/json`, `Accept:
@@ -428,9 +443,10 @@ action get_task(viewer from viewers, task from task_ids) {
 ### Subscriptions
 
 A GraphQL `subscription` stays open across actions, and other actions cause its events
-([ADR 0034](adr/0034-graphql-subscriptions-in-the-dsl.md)). An action opens one, and its `expect` line binds
-a handle for it, which the model keeps like an id. The actions that cause events state them as effect
-lines, one for each subscription that should hear of them, and an action with `do close` ends one.
+([ADR 0034](adr/0034-graphql-subscriptions-in-the-dsl.md)). An action opens one, and its `expect response`
+line names a handle for it with `new`, which the model keeps like an id. The actions that cause events
+state them as effect lines, one for each subscription that should hear of them, and an action with
+`do graphql close` ends one.
 
 ```text
 action subscribe(viewer from viewers, room from room_ids) {
@@ -438,30 +454,34 @@ action subscribe(viewer from viewers, room from room_ids) {
     subscription($room: ID!) {
       messageChanged(room: $room) { id text }
     }
-  """ on api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
+  """ to rooms.api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
   when room not in owner -> {
-    expect errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}],
-      within 100ms
+    expect response within 100ms with
+      errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   otherwise              -> {
-    expect subscription any s, within 100ms
+    expect response within 100ms with subscription new s
     afterwards listening[s] becomes room
   }
 }
 
 action post(viewer from viewers, room from room_ids, body from texts) {
-  do graphql """…""" on api with variables {"room": room, "text": body}, headers {…}
+  do graphql """…""" to rooms.api with variables {"room": room, "text": body}, headers {…}
   …
   otherwise -> {
-    expect data {"post": {"id": any id, "text": body}} where id not in room_of
-    expect event on s, data {"messageChanged": {"id": id, "text": body}}, within 100ms
-      for each s in listening where listening[s] = room
+    expect response with
+      status 200,
+      data {"post": {"id": any id, "text": body}}
+    where id not in room_of
+    for each s in listening if listening[s] = room {
+      expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}
+    }
     afterwards room_of[id] becomes room
   }
 }
 
 action unsubscribe(s from subscriptions) {
-  do close s
+  do graphql close s
   afterwards s not in listening
 }
 ```
@@ -469,15 +489,14 @@ action unsubscribe(s from subscriptions) {
 | Field | Of | Meaning | Left out |
 |---|---|---|---|
 | `init` | the opening's request | a JSON object, sent as the `connection_init` payload | none is sent |
-| `subscription` | the opening | the handle, bound with `any <name>` | |
+| `subscription` | the opening | the handle, named with `new <name>` | |
 | `errors` | the opening | the errors of a refusal | `[]`: not refused |
 | `data`, `errors` | an event | as in a response | `errors []` |
 | `errors` | an end | the errors it ended with | `[]` |
 
-- **The opening** has `subscription` and `errors` in place of a response's fields, and the lines outside
-  the actions do not apply to it. Nothing acknowledges a subscription, so the line that binds the handle
-  says with `within` how long it may take to come into effect, and the framework waits that long before
-  the next action. If the service ends the subscription first, it is refused, with the errors it sent,
+- **The opening** has `subscription` and `errors` in place of a response's fields. Nothing acknowledges
+  a subscription, so the line that binds the handle says with `within` how long it may take to come into
+  effect, and the framework waits that long before the next action. If the service ends the subscription first, it is refused, with the errors it sent,
   whether in an `error` message or in events before `complete`.
 - **A handle** is a value of its own kind: it can be compared, kept in the state and drawn with `one of`,
   and reports show it as `subscription#0`, `subscription#1`, in the order they were opened. It is never
@@ -495,14 +514,14 @@ action unsubscribe(s from subscriptions) {
 
   | Line | Matches one |
   |---|---|
-  | `expect event on <handle>[, data <pattern>][, errors <pattern>]` | event on that subscription |
-  | `expect end on <handle>[, errors <pattern>]` | end of that subscription by the service: `complete`, or `error` with its errors |
+  | `expect event on <handle> [within <duration>] [with data <pattern>, errors <pattern>]` | event on that subscription |
+  | `expect end on <handle> [within <duration>] [with errors <pattern>]` | end of that subscription by the service: `complete`, or `error` with its errors |
 
   Event lines take `within` as other effect lines do; without it, the event must have arrived by the time
   the response has, which an event rarely has. `data` patterns are checked against the subscription's
   selection. An event line cannot bind a value with `any`, since the model has moved on by the time its
   event is checked; write the value the event must have.
-- **`do close <handle>`** takes the place of an action's request. It sends `complete`, and gets no
+- **`do graphql close <handle>`** takes the place of an action's request. It sends `complete`, and gets no
   response, so the action has only effect lines and `afterwards` lines. The subscription's connection stays
   open, so that anything the service still sends on it is seen. Closing a subscription that has ended does
   nothing.
@@ -529,9 +548,11 @@ action timestep(delay from delays) {
 }
 
 action create(ttl from ttls) {
-  do http POST "/sessions" on api with body {"ttl": ttl as seconds}
-  expect status 201, body {"token": any token, "expires_at": (now + ttl) as unix seconds}
-    where token not in issued
+  do http POST "/sessions" to sessions.api with body {"ttl": seconds(ttl)}
+  expect response with
+    status 201,
+    body {"token": any token, "expires_at": unix_seconds(now + ttl)}
+  where token not in issued
   afterwards expiry[token] becomes now + ttl
   afterwards lifetime[token] becomes ttl
   afterwards token in issued
@@ -546,33 +567,32 @@ action create(ttl from ttls) {
   nothing. `now` is always a whole number of seconds; moving it by anything else is a mistake in the
   specification. `afterwards now becomes …` is not allowed.
 - **The service's clock** is set to `now` before every request.
-- **`as`** writes a time or a duration in the form the service uses: `<duration> as seconds` and
-  `<time> as unix seconds` are integers. A time or a duration in a JSON value, a path or interpolated text
-  needs `as`. `as` binds more tightly than any operator, so a sum needs parentheses:
-  `(now + ttl) as unix seconds`. A value that is not a whole number of seconds is a mistake in the
-  specification.
+- **`seconds(d)`** and **`unix_seconds(t)`** write a duration or a time in the form the service uses, as
+  integers: the seconds of the duration, and the seconds since the Unix epoch of the time. A time or a
+  duration in a JSON value, a path or interpolated text needs one of them. A value that is not a whole
+  number of seconds is a mistake in the specification.
 
 ## Effects
 
 A request can do more than answer: write files and send requests of its own. `expect` lines state those
-effects too, one line each, after the line for the response. The service runs in a VM that observes them,
+effects too, one line each, beside the line for the response. The service runs in a VM that observes them,
 so this needs isolation: `pbt run --no-isolation` refuses a specification with an effect line, other than
 an event line (see [Subscriptions](#subscriptions)), which the framework reads itself.
 
 ```text
 action put(key from keys, value from values) {
-  do http PUT "/attachments/{key}" on api with body value
+  do http PUT "/attachments/{key}" to attachments.api with body value
   when key not in store   -> {
-    expect status 201, body ""
-    expect file created at "/data/{any name}", contents value
-    expect http POST "/events" on "hooks.test:80" with body {"event": "created", "key": key}
+    expect response with status 201, body ""
+    expect file created at "/data/{any name}" within 100ms with contents value
+    expect http POST "/events" to "hooks.test:80" with body {"event": "created", "key": key}
     afterwards files[key] becomes name
   }
-  when store[key] = value -> expect status 200, body ""
+  when store[key] = value -> expect response with status 200, body ""
   otherwise               -> {
-    expect status 200, body ""
-    expect file changed at "/data/{files[key]}", contents value
-    expect http POST "/events" on "hooks.test:80" with body {"event": "replaced", "key": key}
+    expect response with status 200, body ""
+    expect file changed at "/data/{files[key]}" within 100ms with contents value
+    expect http POST "/events" to "hooks.test:80" with body {"event": "replaced", "key": key}
   }
   afterwards store[key] becomes value
 }
@@ -580,18 +600,22 @@ action put(key from keys, value from values) {
 
 | Line | Matches one |
 |---|---|
-| `expect file created at <path>[, contents <value>]` | file that did not exist before the request and does after |
-| `expect file changed at <path>[, contents <value>]` | file that existed before and after, and changed |
+| `expect file created at <path> [with contents <value>]` | file that did not exist before the request and does after |
+| `expect file changed at <path> [with contents <value>]` | file that existed before and after, and changed |
 | `expect file deleted at <path>` | file that existed before the request and does not after |
-| `expect http <METHOD> <path> on "<host>:<port>" [with body <value>]` | HTTP request the service sent |
-| `expect connection on "<host>:<port>"[, contents <value>]` | TCP connection, for a protocol other than HTTP |
+| `expect http <METHOD> <path> to "<host>:<port>" [with body <value>]` | HTTP request the service sent |
+| `expect connection to "<host>:<port>" [with contents <value>]` | TCP connection, for a protocol other than HTTP |
+
+Each takes `within <duration>` after its head and `where <condition>` at the end, as every `expect` line
+does.
 
 - **Everything the request did.** A rule's `expect` lines are all the request may do. An effect that no
   line accounts for is an `effect` violation, and so is a line that no effect matched. A rule, or an
   action, with no effect lines writes no files and connects nowhere. This holds for every specification
   run in a VM, with or without effect lines.
-- **Each line matches one effect**, so two notifications are two lines. A rule written on one line, after
-  `->`, expects only the response; effects go in a block, after its `expect` line for the response. In an
+- **Each line matches one effect**, so two notifications are two lines, or a `for each` block over two
+  elements. A rule written on one line, after `->`, expects only the response; effects go in a block,
+  beside its `expect response` line. In an
   action with `when` rules, effect lines outside the rules apply whatever rule matched, and cannot bind
   values.
 - **Paths** are absolute. `{…}` inserts a value as it is (in an HTTP path, URL-encoded, as in a request
@@ -599,7 +623,7 @@ action put(key from keys, value from values) {
   for `where` and `afterwards` lines, as `any` does in a response. A path ending in `/...` matches anything
   below that directory, at any depth.
 - **Contents and bodies** are matched like a response's body: text, a JSON pattern, or text with
-  `{any name}`, which here matches any characters. Without `contents` or `with body`, they are not
+  `{any name}`, which here matches any characters. Without `with contents` or `with body`, they are not
   checked.
 - **Destinations** are written out: a host name or an IPv4 address and a port. The framework answers every
   name the service looks up, so connections are matched by the name the service used, however it learned
@@ -609,10 +633,10 @@ action put(key from keys, value from values) {
   reads until the service closes its side, and answers nothing.
 - **`where`** after an effect line adds conditions on what it and the response bound. Effect lines see
   what the response bound, too.
-- **`for each <name> in <collection> [where <condition>]`** at the end of an effect line makes it one line
-  for each element that meets the condition, with the element as `name`, such as one event for each
-  subscription to a room (see [Subscriptions](#subscriptions)). Such a line binds nothing, and so has no
-  `where` of its own.
+- **`for each <name> in <collection> [if <condition>] { … }`** repeats the effect lines and `afterwards`
+  lines in its braces once for each element that meets the condition, with the element as `name`, such as
+  one event for each subscription to a room (see [Subscriptions](#subscriptions)). A repeated line binds
+  nothing, and so has no `where` of its own.
 - **What counts.** The net change of the request: a temporary file created and renamed while the request
   was handled is not seen. Directories are not effects. What the service does while it starts is not an
   effect of any request.
@@ -631,23 +655,21 @@ service canvases {
 }
 
 action put(name from names, w from sides, h from sides) {
-  do http PUT "/canvases/{name}" on api with body {"width": w, "height": h}
-  when sum of width[n] * height[n] for each n in width + w * h > 4194304 -> {
-    expect status 507, body {"error": "full"}, within 50ms
+  do http PUT "/canvases/{name}" to canvases.api with body {"width": w, "height": h}
+  when sum(width[n] * height[n] for each n in width) + w * h > 4194304 -> {
+    expect response within 50ms with status 507, body {"error": "full"}
   }
   …
-  otherwise                                                              -> {
-    expect status 201, body {"width": w, "height": h}, within 100ms
-    expect http POST "/capture" on "analytics.test:80" with body {
-      "event": "canvas_created",
-      "name": name,
-    }, within 50ms
+  otherwise                                                            -> {
+    expect response within 100ms with status 201, body {"width": w, "height": h}
+    expect http POST "/capture" to "analytics.test:80" within 50ms with
+      body {"event": "canvas_created", "name": name}
     …
   }
 }
 ```
 
-- **`within <duration>`** on the response's `expect` line is the longest the request may take, from the
+- **`within <duration>`** on the `expect response` line is the longest the request may take, from the
   first byte of the request sent to the last byte of the response read, measured by the framework. Each
   rule has its own, so a refusal can be bound more tightly than the work it refuses. The duration is an
   expression over the arguments, the state and, like `where`, the values the line binds, such as
@@ -707,7 +729,7 @@ service fulfilment {
 }
 
 dependency sqs {
-  imitate sqs on "sqs.test:80"
+  imitate sqs at "sqs.test:80"
 
   queue orders {
     visibility_timeout = 30s
@@ -720,36 +742,40 @@ dependency sqs {
 }
 
 action place(placement from placed) {
-  do sqs send any m on orders with body placement
+  do sqs send new m to sqs.orders with body placement
   afterwards placed_order[m] becomes placement["order"]
   …
 }
 
 action placement(m from one of placed_order) {
-  do sqs deliver m on orders
+  do sqs deliver m from sqs.orders
   when … -> {
-    expect deleted (s in sqs.shipments for each s in placed_shipments[m])
-    expect sqs send on shipments with body s, group placed_order[m] for each s in placed_shipments[m]
-    afterwards stock[l["sku"]] becomes stock[l["sku"]] - l["quantity"] for each l in placed_lines[m]
+    expect response with deleted all(s in sqs.shipments for each s in placed_shipments[m])
+    for each s in placed_shipments[m] {
+      expect sqs send to sqs.shipments with body s, group placed_order[m]
+    }
+    for each l in placed_lines[m] {
+      afterwards stock[l["sku"]] becomes stock[l["sku"]] - l["quantity"]
+    }
     …
   }
   …
 }
 ```
 
-- **`dependency <name> { imitate <imitation> on "<host>:<port>" … }`** declares a dependency and the
+- **`dependency <name> { imitate <imitation> at "<host>:<port>" … }`** declares a dependency and the
   imitation that plays it. Its other lines are the imitation's settings, `<setting> = <value>`, and its
   resources, `<kind> <name> { <setting> = <value> … }`; each value is a literal of the setting's type.
-  `pbt check` reports a kind or a setting the imitation does not have. A resource cannot share a name with
-  a port.
+  `pbt check` reports a kind or a setting the imitation does not have.
 - **`{<dependency>}`** in `command` and `env` stands for the address the service reaches it at: in a VM,
-  the one after `on`, whose connections the VM's network passes to the imitation; without isolation, the
+  the one after `at`, whose connections the VM's network passes to the imitation; without isolation, the
   host port the imitation listens on. An imitation runs on the host, so `pbt run --no-isolation` runs a
   specification with one.
-- **`do <dependency> <operation> … on <resource> [with <field> <value>, …]`** is an action's stimulus. The
-  operation, its head and its fields are the imitation's. A value in the head is an argument, or
-  `any <name>` for one the imitation picks, such as the message a send creates, which the rest of the
-  action reads as an argument. Values are built from the arguments.
+- **`do <imitation> <operation> … to|from <dependency>.<resource> [with <field> <value>, …]`** is an
+  action's stimulus. The operation, its head, its fields and the word before the resource are the
+  imitation's: `to` a destination, `from` a source. A value in the head is an argument, or `new <name>` for
+  a thing the step creates, such as the message a send creates, which the rest of the action reads as an
+  argument. Values are built from the arguments.
 - **An operation that does not involve the service**, such as `send`, is performed on the imitation at
   once. Values the infrastructure refuses from anyone, such as an empty message, are drawn again.
 - **An operation that delivers to the service**, such as `deliver`, is chosen only when the contract
@@ -762,18 +788,19 @@ action placement(m from one of placed_order) {
   it usually does, such as `(redelivery)`. A thing no action handles, or more than one would, is a mistake
   in the specification.
 - **The step ends when the service is done**: every imitation has nothing left to do, such as no message
-  delivered and not yet deleted, and the service has sent nothing new for a moment. The first `expect`
+  delivered and not yet deleted, and the service has sent nothing new for a moment. The `expect response`
   line's `within` bounds how long that may take, 5 s without it; a service that is not done in time fails
   with `timeout`. Every action waits so, whatever its stimulus, since a request can make the service use
   its dependencies too.
-- **The first `expect` line after a `do` line on a dependency** checks the operation's result fields,
-  which the imitation declares, as a response's are checked, once the step has ended. `expect` lines
-  outside the actions do not apply to it. An operation may have no `expect` line.
-- **`expect <dependency> <observation> … on <resource> [with <field> <value>, …]`**, in any action, is an
-  effect line for calls the service made to the dependency. It matches every call it describes, whatever
-  the infrastructure did with it, so a call and its retry are one line; fields it leaves out are not
+- **`expect response`** after a `do` line on a dependency checks the operation's result fields, which the
+  imitation declares, as a response's are checked, once the step has ended. An operation may have no
+  `expect response` line.
+- **`expect <imitation> <observation> … to <dependency>.<resource> [with <field> <value>, …]`**, in any
+  action, is an effect line for calls the service made to the dependency. Like every effect line it
+  matches exactly one call, whatever the infrastructure did with it; a call and its retries after attempts
+  the service saw fail are one call, and no imitation makes a call fail yet. Fields it leaves out are not
   checked. Every call needs a line and every line a call, among all the actions of the step, or it is an
-  `effect` violation. It takes `for each`, and cannot bind with `any`.
+  `effect` violation. It may stand in a `for each` block, and cannot bind with `any`.
 - **`<dependency>.<resource>`** is what the dependency holds of a resource, read as it is once the step
   has ended, in rules, `expect` lines and invariants.
 - **A handle**, such as a message, is a value of its own kind: it can be compared, kept in the state and
@@ -793,9 +820,9 @@ action placement(m from one of placed_order) {
 |---|---|
 | Settings | `account` (`"000000000000"`), `region` (`"eu-west-1"`) |
 | Resource | `queue`, with `name` (the resource's), `fifo` (`false`), `visibility_timeout` (`30s`), `delay` (`0s`), `receive_wait` (`0s`), `maximum_message_size` (`262144`), `retention`, `content_based_deduplication` (`false`), `deduplication_scope` (`"queue"` or `"message_group"`) |
-| `do sqs send any <message> on <queue> with body <value>[, group <text>][, deduplication <text>]` | another service sends a message; text is sent as it is, anything else as JSON |
-| `do sqs deliver <message> on <queue>` | the service's receive gets messages; result field `deleted`: whether the service deleted the message before it was done with the step |
-| `expect sqs send on <queue> [with body <value>][, group <text>][, deduplication <text>]` | the service sent a message, alone or in a batch |
+| `do sqs send new <message> to <dependency>.<queue> with body <value>[, group <text>][, deduplication <text>]` | another service sends a message; text is sent as it is, anything else as JSON |
+| `do sqs deliver <message> from <dependency>.<queue>` | the service's receive gets messages; result field `deleted`: whether the service deleted the message before it was done with the step |
+| `expect sqs send to <dependency>.<queue> [with body <value>, group <text>, deduplication <text>]` | the service sent a message, alone or in a batch |
 | `sqs.<queue>` | the bodies of the messages in the queue, oldest first, those in flight included; a body that is JSON is read as its value |
 
 A receive waits, as a long poll does, until a delivery answers it, or its wait time passes on the service's
@@ -814,22 +841,23 @@ dead-letter queues and SNS are not imitated yet.
 | Infrastructure | `sqs.shipments`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)) |
 | Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
-| Conversion | `d as seconds`, `t as unix seconds` (see [Time](#time)) |
+| Conversion | `seconds(d)`, `unix_seconds(t)` (see [Time](#time)) |
 | Collections | `x[k]` (a map's entry), `o["f"]` (an object's field), `xs[i]` (a list's element, from 0), `k in x`, `k not in x` (a map's key, a set's element, or a list's element equal to `k`), `count(x)` |
 | Objects | `{...o, "f": e}`: the fields of `o`, with those written after it replacing fields of the same name |
 | Membership | `v in <random>`, `v not in <random>`: whether the definition can draw the value (see [Invalid input](#invalid-input)) |
 | List of values | `[<expr> for each k in x]`: the expression's value for each key, element or list element |
 | Logic | `and`, `or`, `not` |
-| Every element | `<condition> for each k in x`: the condition holds for every key of the map `x`, element of the set `x`, or element of the list `x` |
-| Sum | `sum of <integer> for each k in x`: the integers added up, one for each key or element |
+| Every element | `all(<condition> for each k in x)`: the condition holds for every key of the map `x`, element of the set `x`, or element of the list `x`; `all` of nothing holds |
+| Sum | `sum(<integer> for each k in x)`: the integers added up, one for each key or element |
 
-`for each k in x where <condition>` counts only the keys or elements for which the condition holds, in
-every form above: `sum of balances[k] for each k in balances where k != id`.
+Every operation on values is a call, `<name>(<argument>, …)`, with positional arguments: `count`,
+`seconds`, `unix_seconds`, `sum` and `all`. Their names stay free for states, arguments and bound values: a
+name followed by `(` is a call.
 
-`for each` binds most loosely: `a and b for each k in x` states both conditions for every `k`; use
-parentheses for a narrower scope. After `in` comes a name, possibly indexed, so in
-`sum of m[k] for each k in m = n` the sum is compared with `n`. The name `k` can be used only in that
-expression, and must not already be defined.
+`<expr> for each k in x if <condition>` counts only the keys or elements for which the condition holds, in
+every form above and in a `for each` block: `sum(balances[k] for each k in balances if k != id)`. The form
+`<expr> for each k in x` stands only inside `[…]`, `sum(…)` and `all(…)`, whose brackets show what it
+covers. The name `k` can be used only there, and must not already be defined.
 
 Over a state, `for each` goes through its keys or elements in the order they entered it, and over a list in
 its order.
@@ -837,14 +865,31 @@ its order.
 There are no type annotations: text, integers, durations, times, conditions, maps, sets, lists, objects and
 subscriptions are inferred,
 and mixing them is an error before anything runs. Values are never converted, except that interpolation
-writes an integer in decimal, and `as` writes a time or a duration as an integer. Looking up a map entry that does not exist is a mistake in the specification.
+writes an integer in decimal, and `seconds` and `unix_seconds` write a duration or a time as an
+integer. Looking up a map entry that does not exist is a mistake in the specification.
 
 ## Layout
 
-`pbt fmt` writes two-space indentation, one rule per line with the `->` of a run of rules aligned, a blank
-line between declarations (consecutive `state` and `random` lines stay together unless separated by a blank
-line), and the `service` entries in a fixed order. A line longer than 100 characters breaks: first `where`
-moves to a line of its own, and each condition it joins with `and` to one more line if it is still too long;
-then `within`; then a body's or contents' JSON object puts one field on each line, and a `[… for each …]`
-list puts its body on a line of its own. A `random` definition that is too long puts each alternative after
+`pbt fmt` writes two-space indentation, one rule per line or block with the `->` of a run of rules
+aligned, a blank line between declarations (consecutive `state` and `random` lines stay together unless
+separated by a blank line), and the `service` entries in a fixed order. A line breaks as formatters break a
+call: a list, such as the fields after `with`, an object's fields or a list's elements, is on one line or
+has one item on each line.
+
+- A line that fits in 100 characters stays whole. Otherwise its fields go one on each line, indented one
+  level below the head, which ends with `with`; a comma follows every field but the last. A value still
+  too long breaks in turn, one item on each line, each followed by a comma.
+- The head and `within` are not broken; a `"""…"""` document is written as it is.
+- `where` goes on a line of its own, at the head's indentation, whenever the line breaks, and each
+  condition it joins with `and` to one more line if it is still too long.
+- A rule written on one line after `->` that does not fit becomes a block, `-> { … }`.
+
+```text
+expect response with
+  status 201,
+  body {"id": any id, "balance": 0}
+where id > 0 and id not in issued
+```
+
+A `random` definition that is too long puts each alternative after
 the first on a line of its own, starting with `or`, and an object one field on each line.

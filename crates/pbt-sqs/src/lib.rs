@@ -104,6 +104,7 @@ impl Sqs {
                             name: "message",
                             ty: Type::Handle,
                         }],
+                        place: "to",
                         fields: vec![
                             field("body", Type::Body, true),
                             field("group", Type::Text, false),
@@ -118,6 +119,7 @@ impl Sqs {
                             name: "message",
                             ty: Type::Handle,
                         }],
+                        place: "from",
                         fields: Vec::new(),
                         delivers: true,
                         results: vec![field("deleted", Type::Bool, true)],
@@ -126,6 +128,7 @@ impl Sqs {
                 observations: vec![Observation {
                     name: "send",
                     head: Vec::new(),
+                    place: "to",
                     fields: vec![
                         field("body", Type::Body, true),
                         field("group", Type::Text, false),
