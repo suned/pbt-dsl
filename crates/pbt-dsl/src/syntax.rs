@@ -40,8 +40,8 @@ pub enum ItemKind {
         /// Comments before the closing brace.
         trailing: Vec<String>,
     },
-    /// `dependency <name> { imitate <imitation> on "<host>:<port>" … }`: infrastructure the service uses,
-    /// imitated by the framework (ADR 0038).
+    /// `dependency <name> { imitate <imitation> at "<host>:<port>" … }`: infrastructure the service uses,
+    /// imitated by the framework (ADR 0038, 0040).
     Dependency(Dependency),
     State {
         name: Ident,
@@ -56,8 +56,6 @@ pub enum ItemKind {
         params: Vec<Param>,
         body: Block,
     },
-    /// An `expect` line outside any action, which every action's response must also meet (ADR 0028).
-    Expect(Expect),
     /// Conditions on the model, one per line, checked after every action (ADR 0019).
     Invariant {
         name: Ident,
@@ -73,7 +71,7 @@ pub struct Dependency {
     pub name: Ident,
     /// The imitation, after `imitate`.
     pub imitation: Ident,
-    /// Where the service reaches it in a VM, after `on`: `"<host>:<port>"`.
+    /// Where the service reaches it in a VM, after `at`: `"<host>:<port>"`.
     pub at: Expr,
     pub entries: Vec<DependencyEntry>,
     /// Comments before the closing brace.
@@ -185,24 +183,28 @@ pub struct Stmt {
 pub enum StmtKind {
     /// `do <protocol> …`: a request to the service (ADR 0032, 0039).
     Request(Request),
-    /// `do close <handle>`: ends a subscription from the client's side, in place of a request (ADR 0034,
-    /// 0039).
-    Close(Expr),
+    /// `do <protocol> close <handle>`: ends a subscription from the client's side, in place of a request
+    /// (ADR 0034, 0040).
+    Close(Ident, Expr),
     /// `do clock advance <duration>`: moves time forward (ADR 0039).
     Advance(Expr),
-    /// `do <dependency> <operation> … [on <resource>] [with …]`: an operation of an imitated dependency
-    /// (ADR 0038).
+    /// `do <imitation> <operation> … [to|from <dependency>.<resource>] [with …]`: an operation of an
+    /// imitated dependency (ADR 0038, 0040).
     Operation(Operation),
+    /// `expect response …`: what came back from the action's `do` line (ADR 0040).
     Expect(Expect),
     /// An `expect` line for an effect (ADR 0021).
     Effect(Effect),
     When(Expr, Outcome),
     Otherwise(Outcome),
     Afterwards(Post),
+    /// `for each <name> in <collection> [if <condition>] { … }`: the `expect` and `afterwards` lines in its
+    /// braces, once for each element (ADR 0040).
+    ForEach(Each, Block),
 }
 
-/// What follows a rule's `->`: one `expect` line, or a block with an `expect` line, effect lines and
-/// `afterwards` lines that apply only when the rule matched (ADR 0015, 0021).
+/// What follows a rule's `->`: one `expect response` line, or a block with an `expect response` line,
+/// effect lines and `afterwards` lines that apply only when the rule matched (ADR 0015, 0021).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Line(Expect),
@@ -214,32 +216,43 @@ pub enum Outcome {
 pub enum Post {
     /// `<target> becomes <value>`: the target, after the action, has the value the expression had before it.
     Becomes(Expr, Expr),
-    /// `<target> becomes <value> for each <name> in <collection>`: one such line for each element (ADR 0038).
+    /// `<target> becomes <value>` in a `for each` block: one such line for each element (ADR 0038, 0040).
+    /// The parser writes the block; the checker gives each of its lines the block's `for each`.
     BecomesEach(Expr, Expr, Box<Each>),
     /// A statement about the state after the action, such as `k not in x`.
     Fact(Expr),
 }
 
-/// `do <protocol> <head> on <port> [with <field> <value>, …]` (ADR 0032, 0039). The head is read from the
-/// protocol's declaration.
+/// `do <protocol> <head> to <service>.<port> [with <field> <value>, …]` (ADR 0032, 0039, 0040). The head
+/// is read from the protocol's declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub protocol: Ident,
     pub head: Vec<HeadArg>,
+    pub service: Ident,
     pub port: Ident,
     pub with: Vec<(Ident, Expr)>,
 }
 
-/// `<dependency> <name> <head> [on <resource>] [with <field> <value>, …]`: an operation of an imitated
-/// dependency after `do`, or, after `expect`, what the service did to it (ADR 0038). The head is read
-/// against the imitation's declaration by the checker: each part is a value, or `any <name>`.
+/// `<imitation> <name> <head> [to|from <dependency>.<resource>] [with <field> <value>, …]`: an operation of
+/// an imitated dependency after `do`, or, after `expect`, what the service did to it (ADR 0038, 0040). The
+/// head is read against the imitation's declaration by the checker: each part is a value, or `new <name>`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Operation {
-    pub dependency: Ident,
+    pub imitation: Ident,
     pub name: Ident,
     pub head: Vec<Expr>,
-    pub resource: Option<Ident>,
+    pub place: Option<Place>,
     pub with: Vec<(Ident, Expr)>,
+}
+
+/// `to <dependency>.<resource>` or `from <dependency>.<resource>` (ADR 0040).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    /// `to` or `from`.
+    pub word: Ident,
+    pub dependency: Ident,
+    pub resource: Ident,
 }
 
 /// A part of a request's head: a word of a fixed set, or a value.
@@ -249,7 +262,7 @@ pub enum HeadArg {
     Expr(Expr),
 }
 
-/// `expect <field> <expr>, …[, within <duration>] [where <condition>]`
+/// `expect response [within <duration>] [with <field> <expr>, …] [where <condition>]` (ADR 0040)
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expect {
     pub fields: Vec<(Ident, Expr)>,
@@ -259,8 +272,8 @@ pub struct Expect {
 }
 
 /// An `expect` line for something the service does outside its response (ADR 0021), with an optional
-/// bound on when it happens (ADR 0030), an optional `where` on what its patterns bind, and an optional
-/// `for each … [where …]`, which makes it one line for each element (ADR 0034).
+/// bound on when it happens (ADR 0030) and an optional `where` on what its patterns bind. `each` is set by
+/// the checker for a line in a `for each` block, which makes it one line for each element (ADR 0034, 0040).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
     pub kind: EffectKind,
@@ -269,7 +282,7 @@ pub struct Effect {
     pub each: Option<Box<Each>>,
 }
 
-/// `for each <name> in <collection> [where <condition>]` after an effect line (ADR 0034).
+/// `for each <name> in <collection> [if <condition>]` before a block of lines (ADR 0034, 0040).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Each {
     pub name: Ident,
@@ -279,36 +292,36 @@ pub struct Each {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectKind {
-    /// `expect file <created|changed|deleted> at <path>[, contents <value>]`
+    /// `expect file <created|changed|deleted> at <path> [with contents <value>]`
     File {
         change: pbt_runner::FileChange,
         path: Expr,
         contents: Option<Expr>,
     },
-    /// `expect http <METHOD> <path> on <destination> [with body <value>]`
+    /// `expect http <METHOD> <path> to <destination> [with body <value>]`
     Http {
         method: Ident,
         path: Expr,
         destination: Expr,
         body: Option<Expr>,
     },
-    /// `expect connection on <destination>[, contents <value>]`
+    /// `expect connection to <destination> [with contents <value>]`
     Connection {
         destination: Expr,
         contents: Option<Expr>,
     },
-    /// `expect event on <handle>[, <field> <pattern>, …]`: an event on an open subscription (ADR 0034).
+    /// `expect event on <handle> [with <field> <pattern>, …]`: an event on an open subscription (ADR 0034).
     Event {
         handle: Expr,
         fields: Vec<(Ident, Expr)>,
     },
-    /// `expect end on <handle>[, <field> <pattern>, …]`: the service ended a subscription (ADR 0034).
+    /// `expect end on <handle> [with <field> <pattern>, …]`: the service ended a subscription (ADR 0034).
     End {
         handle: Expr,
         fields: Vec<(Ident, Expr)>,
     },
-    /// `expect <dependency> <observation> … on <resource> [with <field> <pattern>, …]`: what the service
-    /// did to an imitated dependency (ADR 0038).
+    /// `expect <imitation> <observation> … to <dependency>.<resource> [with <field> <pattern>, …]`: what the
+    /// service did to an imitated dependency (ADR 0038, 0040).
     Dependency(Box<Operation>),
 }
 
@@ -401,6 +414,9 @@ pub enum ExprKind {
     },
     /// `any <name>` in a response pattern: matches any value and gives it the name.
     Any(Ident),
+    /// `new <name>` where a step creates a handle: names the thing created (ADR 0040).
+    New(Ident),
+    /// `count(<value>)`.
     Count(Box<Expr>),
     Index(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
@@ -414,12 +430,13 @@ pub enum ExprKind {
     Duration(u64, DurationUnit),
     /// An amount of memory, such as `40MiB` (ADR 0030).
     Size(u64, SizeUnit),
-    /// `<expr> as <form>`: a time or a duration in the form a service uses (ADR 0020).
-    As(Box<Expr>, Form),
-    /// `<body> for each <name> in <collection>`: the condition holds for every key of a map or element of a
-    /// set (ADR 0019).
-    ForEach(Box<Binder>),
-    /// `sum of <body> for each <name> in <collection>`: the integers added up.
+    /// `seconds(<duration>)` or `unix_seconds(<time>)`: a time or a duration in the form a service uses
+    /// (ADR 0020, 0040).
+    Convert(Box<Expr>, Form),
+    /// `all(<body> for each <name> in <collection>)`: the condition holds for every key of a map or element of
+    /// a set or a list (ADR 0019, 0040).
+    All(Box<Binder>),
+    /// `sum(<body> for each <name> in <collection>)`: the integers added up.
     Sum(Box<Binder>),
     /// `[<body> for each <name> in <collection>]`: the list of the body's values (ADR 0028).
     Each(Box<Binder>),
@@ -427,8 +444,8 @@ pub enum ExprKind {
     Read(Ident, Box<Ident>),
 }
 
-/// The body of `for each` or `sum of`, with the name it binds, what the name ranges over, and the condition
-/// after `where` that elements must meet to count (ADR 0034).
+/// The body of `[…]`, `sum(…)` or `all(…)`, with the name `for each` binds, what the name ranges over, and
+/// the condition after `if` that elements must meet to count (ADR 0034, 0040).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Binder {
     pub body: Expr,
@@ -494,7 +511,7 @@ impl SizeUnit {
     }
 }
 
-/// The form a time or a duration takes on the wire, after `as` (ADR 0020).
+/// The form a time or a duration takes on the wire, as an operation's name (ADR 0020, 0040).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     /// A duration as an integer of seconds.
@@ -507,7 +524,7 @@ impl Form {
     pub fn as_str(self) -> &'static str {
         match self {
             Form::Seconds => "seconds",
-            Form::UnixSeconds => "unix seconds",
+            Form::UnixSeconds => "unix_seconds",
         }
     }
 }
@@ -597,6 +614,7 @@ pub const KEYWORDS: &[&str] = &[
     "imitate",
     "do",
     "on",
+    "to",
     "when",
     "otherwise",
     "expect",
@@ -609,14 +627,14 @@ pub const KEYWORDS: &[&str] = &[
     "in",
     "empty",
     "map",
-    "count",
-    "sum",
     "for",
     "each",
     "text",
     "matching",
     "becomes",
     "any",
+    "new",
+    "if",
     "where",
     "within",
     "true",

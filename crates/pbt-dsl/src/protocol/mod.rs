@@ -33,7 +33,7 @@ pub enum FieldType {
     Json,
     /// Header names to text. A pattern lists headers that must be present, names compared without case.
     Headers,
-    /// An open session, such as a subscription (ADR 0034): bound with `any`, never sent.
+    /// An open session, such as a subscription (ADR 0034): named with `new` (ADR 0040), never sent.
     Handle,
 }
 
@@ -116,7 +116,7 @@ impl Declaration {
                 }
             }
         }
-        s.push_str(" on <port>");
+        s.push_str(" to <service>.<port>");
         if !self.request_fields.is_empty() {
             let fields: Vec<String> = self
                 .request_fields

@@ -38,41 +38,50 @@ random orders = {...basics, "shipping": "pickup"}
 
 random ids = one of placed or integer between 1 and 1000
 
-// No request fails with a server error.
-expect status any code where code < 500
-
 action create(order from orders or invalid orders) {
-  do http POST "/orders" on api with body order
-  when order not in orders -> expect status 400, body {"error": "invalid_request"}
+  do http POST "/orders" to orders.api with body order
+  when order not in orders -> expect response with status 400, body {"error": "invalid_request"}
   otherwise                -> {
-    expect status 201, body {"id": any id, "status": "open", "total": any total}
-      where id not in placed
-        and total = sum of item["quantity"] * item["unit_price"] for each item in order["items"]
+    expect response with
+      status 201,
+      body {"id": any id, "status": "open", "total": any total}
+    where id not in placed
+      and total = sum(item["quantity"] * item["unit_price"] for each item in order["items"])
     afterwards placed[id] becomes {...order, "id": id, "status": "open", "total": total}
   }
 }
 
 action get(id from ids) {
-  do http GET "/orders/{id}" on api
-  when id in placed -> expect status 200, body placed[id]
-  otherwise         -> expect status 404, body {"error": "not_found"}
+  do http GET "/orders/{id}" to orders.api
+  when id in placed -> expect response with status 200, body placed[id]
+  otherwise         -> expect response with status 404, body {"error": "not_found"}
 }
 
 action cancel(id from ids) {
-  do http POST "/orders/{id}/cancel" on api
-  when id not in placed                   -> expect status 404, body {"error": "not_found"}
-  when placed[id]["status"] = "cancelled" -> expect status 409, body {"error": "already_cancelled"}
+  do http POST "/orders/{id}/cancel" to orders.api
+  when id not in placed                   -> {
+    expect response with status 404, body {"error": "not_found"}
+  }
+  when placed[id]["status"] = "cancelled" -> {
+    expect response with status 409, body {"error": "already_cancelled"}
+  }
   otherwise                               -> {
-    expect status 200, body {"id": id, "status": "cancelled"}
+    expect response with status 200, body {"id": id, "status": "cancelled"}
     afterwards placed[id]["status"] becomes "cancelled"
   }
 }
 
 action list() {
-  do http GET "/orders" on api
-  expect status 200, body {
-    "orders": [
-      {"id": id, "status": placed[id]["status"], "total": placed[id]["total"]} for each id in placed
-    ],
-  }
+  do http GET "/orders" to orders.api
+  expect response with
+    status 200,
+    body {
+      "orders": [
+        {
+          "id": id,
+          "status": placed[id]["status"],
+          "total": placed[id]["total"],
+        } for each id in placed
+      ],
+    }
 }

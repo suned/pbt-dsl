@@ -7,15 +7,23 @@ use crate::syntax::*;
 
 pub fn parse(src: &str) -> std::result::Result<File, Diagnostic> {
     let tokens = lex(src)?;
-    // A line that starts with a dependency's name is about it (ADR 0038), wherever it is declared.
-    let dependencies = tokens
-        .windows(2)
-        .filter_map(|w| match (&w[0].tok, &w[1].tok) {
-            (Tok::Ident(d), Tok::Ident(name)) if d == "dependency" => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
+    // A line that starts with an imitation's name is about a dependency it imitates (ADR 0038, 0040),
+    // wherever it is declared.
+    let after = |word: &str| -> Vec<String> {
+        tokens
+            .windows(2)
+            .filter_map(|w| match (&w[0].tok, &w[1].tok) {
+                (Tok::Ident(d), Tok::Ident(name)) if d == word => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let imitations = after("imitate");
+    let services = after("service");
+    let dependencies = after("dependency");
     let mut p = Parser::new(src, tokens);
+    p.imitations = imitations;
+    p.services = services;
     p.dependencies = dependencies;
     p.file()
 }
@@ -24,6 +32,10 @@ pub(crate) struct Parser<'a> {
     src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    /// The imitations the file's dependencies name.
+    imitations: Vec<String>,
+    /// The names of the file's services, for messages.
+    services: Vec<String>,
     /// The names of the file's dependencies.
     dependencies: Vec<String>,
 }
@@ -36,6 +48,8 @@ impl<'a> Parser<'a> {
             src,
             tokens,
             pos: 0,
+            imitations: Vec::new(),
+            services: Vec::new(),
             dependencies: Vec::new(),
         }
     }
@@ -198,6 +212,7 @@ impl<'a> Parser<'a> {
             let name = self.ident("a state name")?;
             self.expect_tok(Tok::Eq, "`=`")?;
             let init = self.expr()?;
+            self.no_trailing_for_each()?;
             Ok(ItemKind::State { name, init })
         } else if self.eat_word("random") {
             let name = self.ident("a name")?;
@@ -223,14 +238,11 @@ impl<'a> Parser<'a> {
             self.expect_tok(Tok::RParen, "`,` or `)`")?;
             let body = self.block()?;
             Ok(ItemKind::Action { name, params, body })
-        } else if self.eat_word("expect") {
-            if self.effect_follows() {
-                return Err(Diagnostic::new(
-                    self.peek().span.clone(),
-                    "an effect is expected of a request, inside an action; outside the actions, an `expect` line is about every response",
-                ));
-            }
-            Ok(ItemKind::Expect(self.expect_fields()?))
+        } else if self.is_word("expect") {
+            Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "an `expect` line stands in an action; to rule out a status for every response, state the status in each action's `expect response` line (ADR 0040)",
+            ))
         } else if self.eat_word("invariant") {
             let name = self.ident("an invariant name")?;
             self.expect_tok(Tok::LBrace, "`{`")?;
@@ -248,14 +260,13 @@ impl<'a> Parser<'a> {
                 if let Some(d) = self.not_in_invariant(&name) {
                     return Err(d);
                 }
-                conditions.push(Condition {
-                    comments,
-                    expr: self.expr()?,
-                });
+                let expr = self.expr()?;
+                self.no_trailing_for_each()?;
+                conditions.push(Condition { comments, expr });
             }
         } else {
             Err(self.unexpected(
-                "`service`, `protocol`, `dependency`, `state`, `random`, `action`, `invariant` or `expect`",
+                "`service`, `protocol`, `dependency`, `state`, `random`, `action` or `invariant`",
             ))
         }
     }
@@ -292,12 +303,18 @@ impl<'a> Parser<'a> {
         if !comments.is_empty() {
             return Err(Diagnostic::new(
                 self.peek().span.clone(),
-                "a dependency's first line is `imitate <imitation> on \"<host>:<port>\"`; put comments about it above the block",
+                "a dependency's first line is `imitate <imitation> at \"<host>:<port>\"`; put comments about it above the block",
             ));
         }
         self.expect_word("imitate")?;
         let imitation = self.ident("an imitation, such as `sqs`")?;
-        self.expect_word("on")?;
+        if self.is_word("on") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "an imitation listens `at` an address, as in `imitate sqs at \"sqs.test:80\"` (ADR 0040)",
+            ));
+        }
+        self.expect_word("at")?;
         let at = self.expr()?;
         let mut entries = Vec::new();
         loop {
@@ -675,19 +692,19 @@ impl<'a> Parser<'a> {
         if self.is_word("request") {
             return Err(Diagnostic::new(
                 self.peek().span.clone(),
-                "an action's request starts with `do`, as in `do http GET \"/\" on api` (ADR 0039)",
+                format!(
+                    "an action's request starts with `do`, as in `do http GET \"/\" to {}` (ADR 0039)",
+                    self.port_example()
+                ),
             ));
         }
         if self.eat_word("do") {
             self.stimulus()
         } else if self.eat_word("expect") {
-            if self.effect_follows() {
-                Ok(StmtKind::Effect(self.effect()?))
-            } else {
-                Ok(StmtKind::Expect(self.expect_fields()?))
-            }
+            self.expectation()
         } else if self.eat_word("when") {
             let cond = self.expr()?;
+            self.no_trailing_for_each()?;
             self.expect_tok(Tok::Arrow, "`->`")?;
             Ok(StmtKind::When(cond, self.outcome()?))
         } else if self.eat_word("otherwise") {
@@ -696,53 +713,53 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("afterwards") {
             let e = self.expr()?;
             if self.eat_word("becomes") {
-                let value = self.line_value()?;
-                if self.is_word("for") {
-                    self.next();
-                    self.expect_word("each")?;
-                    let name = self.ident("a name for each element")?;
-                    self.expect_word("in")?;
-                    let collection = self.postfix()?;
-                    let filter = if self.eat_word("where") {
-                        Some(self.line_value()?)
-                    } else {
-                        None
-                    };
-                    return Ok(StmtKind::Afterwards(Post::BecomesEach(
-                        e,
-                        value,
-                        Box::new(Each {
-                            name,
-                            collection,
-                            filter,
-                        }),
-                    )));
-                }
+                let value = self.expr()?;
                 Ok(StmtKind::Afterwards(Post::Becomes(e, value)))
             } else {
                 Ok(StmtKind::Afterwards(Post::Fact(e)))
             }
+        } else if self.is_word("for") {
+            let each = self.each()?;
+            if self.peek().tok != Tok::LBrace {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    "`for each` repeats the lines in the braces after it, as in `for each k in x { … }`; for a condition on every element, write `all(<condition> for each k in x)` (ADR 0040)",
+                ));
+            }
+            Ok(StmtKind::ForEach(each, self.block()?))
         } else {
-            Err(self.unexpected("`do`, `expect`, `when`, `otherwise`, `afterwards` or `}`"))
+            Err(self
+                .unexpected("`do`, `expect`, `when`, `otherwise`, `afterwards`, `for each` or `}`"))
         }
+    }
+
+    /// A port of the service, as a request names it, for messages.
+    fn port_example(&self) -> String {
+        format!(
+            "{}.api",
+            self.services.first().map_or("<service>", String::as_str)
+        )
     }
 
     /// What follows `do`: the one thing pbt does in an action (ADR 0039).
     fn stimulus(&mut self) -> Result<StmtKind> {
-        // `close` and `clock` follow `do` only here, so they stay usable as names (ADR 0034).
-        if self.eat_word("close") {
-            return Ok(StmtKind::Close(self.line_value()?));
+        // `clock` follows `do` only here, so it stays usable as a name.
+        if self.is_word("close") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "a subscription is closed by its protocol, as in `do graphql close s` (ADR 0040)",
+            ));
         }
         if self.eat_word("clock") {
             self.expect_word("advance")?;
-            return Ok(StmtKind::Advance(self.line_value()?));
+            return Ok(StmtKind::Advance(self.expr()?));
         }
-        if let Tok::Ident(w) = &self.peek().tok
-            && self.dependencies.contains(w)
-        {
-            return Ok(StmtKind::Operation(self.operation(false)?));
+        if self.imitation_follows() {
+            let op = self.operation()?;
+            let with = self.with_fields()?;
+            return Ok(StmtKind::Operation(Operation { with, ..op }));
         }
-        let protocol = self.ident("a protocol, a dependency, `close` or `clock`")?;
+        let protocol = self.ident("a protocol, an imitation or `clock`")?;
         let Some(adapter) = protocol::adapter(&protocol.name) else {
             return Err(Diagnostic::new(
                 protocol.span.clone(),
@@ -753,110 +770,222 @@ impl<'a> Parser<'a> {
                 ),
             ));
         };
+        // `close` follows a protocol with sessions only here, so it stays usable as a name (ADR 0034).
+        if adapter.declaration().session.is_some() && self.eat_word("close") {
+            return Ok(StmtKind::Close(protocol, self.expr()?));
+        }
         let head = self.head(adapter.declaration())?;
-        self.expect_word("on")?;
-        let port = self.ident("a port name")?;
+        let example = self.port_example();
+        if self.is_word("on") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                format!(
+                    "a request goes `to` a port of the service, named with the service, as in `to {example}` (ADR 0040)"
+                ),
+            ));
+        }
+        self.expect_word("to")?;
+        let service = self.ident("the service")?;
+        if self.peek().tok != Tok::Dot {
+            return Err(Diagnostic::new(
+                service.span.clone(),
+                format!("a port is named with its service, as in `to {example}` (ADR 0040)"),
+            ));
+        }
+        self.next();
+        let port = self.ident("a port of the service")?;
         let with = self.with_fields()?;
         Ok(StmtKind::Request(Request {
             protocol,
             head,
+            service,
             port,
             with,
         }))
     }
 
-    /// `<dependency> <name> <head> [on <resource>] [with <field> <value>, …]` (ADR 0038). In an effect line,
-    /// the fields' values leave a `for each` after them to the line.
-    fn operation(&mut self, effect: bool) -> Result<Operation> {
-        let dependency = self.ident("a dependency")?;
-        let name = self.ident("one of the dependency's operations")?;
+    /// `<imitation> <name> <head> [to|from <dependency>.<resource>]` (ADR 0038, 0040), without the fields,
+    /// which follow `within` on an effect line.
+    fn operation(&mut self) -> Result<Operation> {
+        let imitation = self.ident("an imitation")?;
+        let name = self.ident("one of the imitation's operations")?;
         let mut head = Vec::new();
         let ends = |p: &Self| {
             matches!(p.peek().tok, Tok::Comma | Tok::RBrace | Tok::Eof)
                 || [
                     "on",
+                    "to",
+                    "from",
                     "with",
+                    "within",
+                    "where",
                     "expect",
                     "when",
                     "otherwise",
                     "afterwards",
                     "for",
-                    "where",
                     "do",
                 ]
                 .iter()
                 .any(|w| p.is_word(w))
         };
         while !ends(self) {
-            head.push(self.line_value()?);
+            head.push(self.expr()?);
         }
-        let resource = if self.eat_word("on") {
-            Some(self.ident("a resource of the dependency")?)
+        if self.is_word("on") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "a resource is named with its dependency after `to` or `from`, as in `to sqs.orders` (ADR 0040)",
+            ));
+        }
+        let place = if self.is_word("to") || self.is_word("from") {
+            let t = self.next();
+            let word = Ident {
+                name: self.src[t.span.clone()].to_string(),
+                span: t.span,
+            };
+            let dependency = self.ident("a dependency")?;
+            if self.peek().tok != Tok::Dot {
+                return Err(Diagnostic::new(
+                    dependency.span.clone(),
+                    format!(
+                        "a resource is named with its dependency, as in `{} sqs.{}` (ADR 0040)",
+                        word.name, dependency.name
+                    ),
+                ));
+            }
+            self.next();
+            let resource = self.ident("a resource of the dependency")?;
+            Some(Place {
+                word,
+                dependency,
+                resource,
+            })
         } else {
             None
         };
-        let with = self.with_fields_of_line(effect)?;
         Ok(Operation {
-            dependency,
+            imitation,
             name,
             head,
-            resource,
-            with,
+            place,
+            with: Vec::new(),
         })
     }
 
     /// What follows a rule's `->`.
     fn outcome(&mut self) -> Result<Outcome> {
         if self.peek().tok == Tok::LBrace {
-            Ok(Outcome::Block(self.block()?))
-        } else {
-            if !self.is_word("expect") {
-                return Err(self.unexpected("`expect` or `{`"));
-            }
-            self.next();
-            if self.effect_follows() {
-                return Err(Diagnostic::new(
-                    self.peek().span.clone(),
-                    "a rule written on one line expects only the response; put effects in a block, after its `expect` line",
-                ));
-            }
-            Ok(Outcome::Line(self.expect_fields()?))
+            return Ok(Outcome::Block(self.block()?));
         }
+        if !self.is_word("expect") {
+            return Err(self.unexpected("`expect response` or `{`"));
+        }
+        self.next();
+        if !self.eat_word("response") {
+            let message = if self.effect_follows() {
+                "a rule written on one line expects only the response; put effects in a block, `-> { … }`"
+            } else {
+                "an `expect` line names what it checks, as in `-> expect response with status 200` (ADR 0040)"
+            };
+            return Err(Diagnostic::new(self.peek().span.clone(), message));
+        }
+        Ok(Outcome::Line(self.response()?))
     }
 
-    /// Whether the `expect` just read is about an effect rather than the response (ADR 0021).
+    /// Whether the `expect` just read is about an effect (ADR 0021).
     fn effect_follows(&self) -> bool {
         ["file", "connection", "http"]
             .iter()
             .any(|w| self.is_word(w))
-            || self.dependencies.iter().any(|d| self.is_word(d))
+            || self.imitation_follows()
             || (["event", "end"].iter().any(|w| self.is_word(w))
                 && *self.peek_at(1) == Tok::Ident("on".into()))
     }
 
-    /// A value in a line that may end with `for each`: an expression without a `for each` of its own, so that
-    /// one after it belongs to the line (ADR 0034).
-    fn line_value(&mut self) -> Result<Expr> {
-        self.binary(BinOp::Or.precedence())
+    /// Whether an imitation's name is next. A dependency's name is read as one too, so that the checker
+    /// can say which imitation the line should name.
+    fn imitation_follows(&self) -> bool {
+        matches!(&self.peek().tok, Tok::Ident(w) if self.imitations.contains(w) || self.dependencies.contains(w))
     }
 
-    /// `, <field> <pattern>` after an event or an end, up to `, within`.
-    fn event_fields(&mut self) -> Result<Vec<(Ident, Expr)>> {
-        let mut out = Vec::new();
-        while self.peek().tok == Tok::Comma && *self.peek_at(1) != Tok::Ident("within".into()) {
-            self.next();
-            let name = self.ident("a field of the event")?;
-            out.push((name, self.line_value()?));
+    /// The line after `expect`.
+    fn expectation(&mut self) -> Result<StmtKind> {
+        if self.eat_word("response") {
+            return Ok(StmtKind::Expect(self.response()?));
         }
-        Ok(out)
+        if self.effect_follows() {
+            return Ok(StmtKind::Effect(self.effect()?));
+        }
+        Err(Diagnostic::new(
+            self.peek().span.clone(),
+            "an `expect` line names what it checks: `expect response with …` for what came back from the `do` line, or an effect, such as `expect file …`, `expect http …` or `expect event on …` (ADR 0040)",
+        ))
+    }
+
+    /// `expect response`'s line, after its head.
+    fn response(&mut self) -> Result<Expect> {
+        let (within, fields, where_) = self.tail()?;
+        Ok(Expect {
+            fields,
+            within,
+            where_,
+        })
+    }
+
+    /// `[within <duration>] [with <field> <value>, …] [where <condition>]` after an `expect` line's head
+    /// (ADR 0040).
+    #[allow(clippy::type_complexity)]
+    fn tail(&mut self) -> Result<(Option<Expr>, Vec<(Ident, Expr)>, Option<Expr>)> {
+        if self.peek().tok == Tok::Comma {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "a line's fields follow `with`, as in `expect file created at p with contents v`; a comma separates the fields (ADR 0040)",
+            ));
+        }
+        let within = if self.eat_word("within") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        let with = self.with_fields()?;
+        if self.is_word("within") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "`within` comes after the line's head, before `with`, as in `expect response within 50ms with status 200` (ADR 0040)",
+            ));
+        }
+        let where_ = if self.eat_word("where") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok((within, with, where_))
     }
 
     /// An effect line, after `expect`.
     fn effect(&mut self) -> Result<Effect> {
-        let kind = if let Tok::Ident(w) = &self.peek().tok
-            && self.dependencies.contains(w)
-        {
-            EffectKind::Dependency(Box::new(self.operation(true)?))
+        let to = |p: &mut Self, what: &str| -> Result<Expr> {
+            if p.is_word("on") {
+                return Err(Diagnostic::new(
+                    p.peek().span.clone(),
+                    format!(
+                        "the service sends {what} `to` a destination, as in `to \"hooks.test:80\"` (ADR 0040)"
+                    ),
+                ));
+            }
+            p.expect_word("to")?;
+            p.expr()
+        };
+        enum Head {
+            File(pbt_runner::FileChange, Expr),
+            Http(Ident, Expr, Expr),
+            Connection(Expr),
+            Event(Expr, bool),
+            Dependency(Operation),
+        }
+        let head = if self.imitation_follows() {
+            Head::Dependency(self.operation()?)
         } else if self.eat_word("file") {
             let word = self.ident("`created`, `changed` or `deleted`")?;
             let change = match word.name.as_str() {
@@ -871,40 +1000,13 @@ impl<'a> Parser<'a> {
                 }
             };
             self.expect_word("at")?;
-            let path = self.line_value()?;
-            let contents = self.contents()?;
-            if let (pbt_runner::FileChange::Deleted, Some(c)) = (change, &contents) {
-                return Err(Diagnostic::new(
-                    c.span.clone(),
-                    "a deleted file has no contents",
-                ));
-            }
-            EffectKind::File {
-                change,
-                path,
-                contents,
-            }
+            Head::File(change, self.expr()?)
         } else if self.eat_word("connection") {
+            Head::Connection(to(self, "a connection")?)
+        } else if self.eat_word("event") || self.is_word("end") {
+            let end = self.eat_word("end");
             self.expect_word("on")?;
-            let destination = self.line_value()?;
-            EffectKind::Connection {
-                destination,
-                contents: self.contents()?,
-            }
-        } else if self.eat_word("event") {
-            self.expect_word("on")?;
-            let handle = self.line_value()?;
-            EffectKind::Event {
-                handle,
-                fields: self.event_fields()?,
-            }
-        } else if self.eat_word("end") {
-            self.expect_word("on")?;
-            let handle = self.line_value()?;
-            EffectKind::End {
-                handle,
-                fields: self.event_fields()?,
-            }
+            Head::Event(self.expr()?, end)
         } else {
             self.expect_word("http")?;
             let http = protocol::adapter("http").expect("http is built in");
@@ -914,66 +1016,66 @@ impl<'a> Parser<'a> {
             else {
                 unreachable!("http's head is a method and a path")
             };
-            self.expect_word("on")?;
-            let destination = self.line_value()?;
-            let mut body = None;
-            for (field, value) in self.with_fields_of_line(true)? {
-                if field.name != "body" {
+            Head::Http(method, path, to(self, "a request")?)
+        };
+        let (within, with, where_) = self.tail()?;
+        // The one field a line of this kind has, if it is given.
+        let only = |with: Vec<(Ident, Expr)>, field: &str, what: &str| -> Result<Option<Expr>> {
+            let mut out = None;
+            for (name, value) in with {
+                if name.name != field {
                     return Err(Diagnostic::new(
-                        field.span,
+                        name.span,
                         format!(
-                            "`{}` cannot be checked on a request the service sends yet; only `body` can",
-                            field.name
+                            "`{}` cannot be checked on {what}; only `{field}` can",
+                            name.name
                         ),
                     ));
                 }
-                body = Some(value);
+                out = Some(value);
             }
-            EffectKind::Http {
+            Ok(out)
+        };
+        let kind = match head {
+            Head::Dependency(op) => EffectKind::Dependency(Box::new(Operation { with, ..op })),
+            Head::File(change, path) => {
+                let contents = only(with, "contents", "a file")?;
+                if let (pbt_runner::FileChange::Deleted, Some(c)) = (change, &contents) {
+                    return Err(Diagnostic::new(
+                        c.span.clone(),
+                        "a deleted file has no contents",
+                    ));
+                }
+                EffectKind::File {
+                    change,
+                    path,
+                    contents,
+                }
+            }
+            Head::Connection(destination) => EffectKind::Connection {
+                destination,
+                contents: only(with, "contents", "a connection")?,
+            },
+            Head::Http(method, path, destination) => EffectKind::Http {
                 method,
                 path,
                 destination,
-                body,
-            }
-        };
-        let within = if self.peek().tok == Tok::Comma {
-            self.next();
-            if !self.is_word("within") {
-                return Err(self.unexpected("`within`"));
-            }
-            Some(self.within()?)
-        } else {
-            None
-        };
-        let where_ = if self.eat_word("where") {
-            Some(self.line_value()?)
-        } else {
-            None
-        };
-        let each = if self.is_word("for") {
-            self.next();
-            self.expect_word("each")?;
-            let name = self.ident("a name for each element")?;
-            self.expect_word("in")?;
-            let collection = self.postfix()?;
-            let filter = if self.eat_word("where") {
-                Some(self.line_value()?)
-            } else {
-                None
-            };
-            Some(Box::new(Each {
-                name,
-                collection,
-                filter,
-            }))
-        } else {
-            None
+                body: only(with, "body", "a request the service sends yet")?,
+            },
+            Head::Event(handle, false) => EffectKind::Event {
+                handle,
+                fields: with,
+            },
+            Head::Event(handle, true) => EffectKind::End {
+                handle,
+                fields: with,
+            },
         };
         Ok(Effect {
             kind,
             within,
             where_,
-            each,
+            each: None,
         })
     }
 
@@ -1006,116 +1108,79 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    /// `with <field> <value>, …` after a request's destination, if it is there. A `,` before `within` ends it.
+    /// `with <field> <value>, …`, if it is there (ADR 0040).
     fn with_fields(&mut self) -> Result<Vec<(Ident, Expr)>> {
-        self.with_fields_of_line(false)
-    }
-
-    /// `with <field> <value>, …`, in an effect line when `effect`, whose values leave a `for each` after them
-    /// to the line.
-    fn with_fields_of_line(&mut self, effect: bool) -> Result<Vec<(Ident, Expr)>> {
         let mut out = Vec::new();
         if !self.eat_word("with") {
             return Ok(out);
         }
         loop {
-            let name = self.ident("a request field")?;
-            let value = if effect {
-                self.line_value()?
-            } else {
-                self.expr()?
-            };
+            let name = self.ident("a field")?;
+            let value = self.expr()?;
             out.push((name, value));
-            if self.peek().tok != Tok::Comma || *self.peek_at(1) == Tok::Ident("within".into()) {
+            if self.peek().tok != Tok::Comma {
                 return Ok(out);
             }
             self.next();
+            if self.is_word("within") {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    "`within` comes after the line's head, before `with`, as in `expect response within 50ms with status 200` (ADR 0040)",
+                ));
+            }
         }
     }
 
-    /// `, contents <value>` after a file or a connection, if it is there.
-    fn contents(&mut self) -> Result<Option<Expr>> {
-        if self.peek().tok != Tok::Comma || *self.peek_at(1) != Tok::Ident("contents".into()) {
-            return Ok(None);
-        }
-        self.next();
-        self.next();
-        Ok(Some(self.line_value()?))
+    /// An expression. `for each` after it belongs to what is around it: the brackets of `[…]`, `sum(…)` or
+    /// `all(…)`, or a block it repeats (ADR 0040).
+    pub(crate) fn expr(&mut self) -> Result<Expr> {
+        self.binary(BinOp::Or.precedence())
     }
 
-    /// `within <duration>`, the last field of an `expect` line (ADR 0030).
-    fn within(&mut self) -> Result<Expr> {
-        self.expect_word("within")?;
-        let e = self.line_value()?;
-        if self.peek().tok == Tok::Comma {
+    /// Reports a `for each` after an expression where it cannot follow one (ADR 0040).
+    fn no_trailing_for_each(&self) -> Result<()> {
+        if self.is_word("for") && *self.peek_at(1) == Tok::Ident("each".into()) {
             return Err(Diagnostic::new(
                 self.peek().span.clone(),
-                "`within` is the last field of an `expect` line",
+                "a condition on every element is written `all(<condition> for each k in x)`, and a list of values `[<value> for each k in x]` (ADR 0040)",
             ));
         }
-        Ok(e)
+        Ok(())
     }
 
-    fn expect_fields(&mut self) -> Result<Expect> {
-        let mut fields = Vec::new();
-        let mut within = None;
-        loop {
-            if self.is_word("within") {
-                within = Some(self.within()?);
-                break;
-            }
-            let name = self.ident("a response field")?;
-            let value = self.expr()?;
-            fields.push((name, value));
-            if self.peek().tok != Tok::Comma {
-                break;
-            }
-            self.next();
-        }
-        let where_ = if self.eat_word("where") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
-        Ok(Expect {
-            fields,
-            within,
-            where_,
-        })
-    }
-
-    /// An expression, with `for each` binding most loosely (ADR 0019).
-    pub(crate) fn expr(&mut self) -> Result<Expr> {
-        let mut e = self.binary(BinOp::Or.precedence())?;
-        while self.is_word("for") {
-            let binder = self.binder(e)?;
-            let span = binder.body.span.start..self.prev_end();
-            e = Expr {
-                kind: ExprKind::ForEach(Box::new(binder)),
-                span,
-            };
-        }
-        Ok(e)
-    }
-
-    /// `for each <name> in <collection>` after `body`. The collection is a name, possibly indexed, so that
-    /// an operator after it belongs to the expression around.
-    fn binder(&mut self, body: Expr) -> Result<Binder> {
+    /// `for each <name> in <collection> [if <condition>]` (ADR 0040).
+    fn each(&mut self) -> Result<Each> {
         self.expect_word("for")?;
         self.expect_word("each")?;
         let name = self.ident("a name for each element")?;
         self.expect_word("in")?;
-        let collection = self.postfix()?;
-        let filter = if self.eat_word("where") {
-            Some(self.line_value()?)
+        let collection = self.expr()?;
+        if self.is_word("where") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "`for each` keeps the elements that meet a condition after `if`, as in `for each k in x if …`; `where` is a condition an `expect` line must meet (ADR 0040)",
+            ));
+        }
+        let filter = if self.eat_word("if") {
+            Some(self.expr()?)
         } else {
             None
         };
-        Ok(Binder {
-            body,
+        Ok(Each {
             name,
             collection,
             filter,
+        })
+    }
+
+    /// `for each …` after `body`, inside brackets.
+    fn binder(&mut self, body: Expr) -> Result<Binder> {
+        let each = self.each()?;
+        Ok(Binder {
+            body,
+            name: each.name,
+            collection: each.collection,
+            filter: each.filter,
         })
     }
 
@@ -1216,6 +1281,7 @@ impl<'a> Parser<'a> {
         while self.peek().tok == Tok::LBracket {
             self.next();
             let index = self.expr()?;
+            self.no_trailing_for_each()?;
             let end = self.expect_tok(Tok::RBracket, "`]`")?.end;
             let span = e.span.start..end;
             e = Expr {
@@ -1223,22 +1289,20 @@ impl<'a> Parser<'a> {
                 span,
             };
         }
-        // `as` binds more tightly than any operator (ADR 0020).
         if self.is_word("as") {
-            self.next();
-            let form = if self.eat_word("seconds") {
-                Form::Seconds
-            } else if self.eat_word("unix") {
-                self.expect_word("seconds")?;
+            let form = if *self.peek_at(1) == Tok::Ident("unix".into()) {
                 Form::UnixSeconds
             } else {
-                return Err(self.unexpected("`seconds` or `unix seconds` after `as`"));
+                Form::Seconds
             };
-            let span = e.span.start..self.prev_end();
-            e = Expr {
-                kind: ExprKind::As(Box::new(e), form),
-                span,
-            };
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                format!(
+                    "a conversion is an operation on the value, as in `{}({})` (ADR 0040)",
+                    form.as_str(),
+                    crate::format::expr(&e)
+                ),
+            ));
         }
         Ok(e)
     }
@@ -1271,6 +1335,7 @@ impl<'a> Parser<'a> {
             Tok::LParen => {
                 self.next();
                 let inner = self.expr()?;
+                self.no_trailing_for_each()?;
                 let end = self.expect_tok(Tok::RParen, "`)`")?.end;
                 return Ok(Expr {
                     kind: inner.kind,
@@ -1289,6 +1354,7 @@ impl<'a> Parser<'a> {
                 self.next();
                 let mut items = Vec::new();
                 let mut rest = false;
+                let mut each = None;
                 while self.peek().tok != Tok::RBracket {
                     // A bare `...` last allows more elements (ADR 0033).
                     if self.peek().tok == Tok::Ellipsis {
@@ -1302,25 +1368,23 @@ impl<'a> Parser<'a> {
                         }
                         break;
                     }
-                    items.push(self.expr()?);
+                    let item = self.expr()?;
+                    // One element with `for each` is the list of its values (ADR 0028).
+                    if items.is_empty() && self.is_word("for") {
+                        each = Some(self.binder(item)?);
+                        break;
+                    }
+                    self.no_trailing_for_each()?;
+                    items.push(item);
                     if self.peek().tok != Tok::Comma {
                         break;
                     }
                     self.next();
                 }
                 self.expect_tok(Tok::RBracket, "`,` or `]`")?;
-                // One element with `for each` is the list of its values (ADR 0028).
-                if !rest && items.len() == 1 && matches!(items[0].kind, ExprKind::ForEach(_)) {
-                    let Some(Expr {
-                        kind: ExprKind::ForEach(b),
-                        ..
-                    }) = items.pop()
-                    else {
-                        unreachable!("checked above")
-                    };
-                    ExprKind::Each(b)
-                } else {
-                    ExprKind::List { items, rest }
+                match each {
+                    Some(b) => ExprKind::Each(Box::new(b)),
+                    None => ExprKind::List { items, rest },
                 }
             }
             Tok::Ident(w) if w == "empty" => {
@@ -1348,6 +1412,10 @@ impl<'a> Parser<'a> {
             Tok::Ident(w) if w == "any" => {
                 self.next();
                 ExprKind::Any(self.ident("a name for the value")?)
+            }
+            Tok::Ident(w) if w == "new" => {
+                self.next();
+                ExprKind::New(self.ident("a name for what the step creates")?)
             }
             Tok::LBrace => {
                 self.next();
@@ -1379,6 +1447,7 @@ impl<'a> Parser<'a> {
                     let (key, key_span) = self.field_name()?;
                     self.expect_tok(Tok::Colon, "`:`")?;
                     let value = self.expr()?;
+                    self.no_trailing_for_each()?;
                     fields.push(Field {
                         key,
                         key_span,
@@ -1396,21 +1465,16 @@ impl<'a> Parser<'a> {
                     rest,
                 }
             }
-            Tok::Ident(w) if w == "sum" => {
-                self.next();
-                self.expect_word("of")?;
-                let body = self.binary(BinOp::Or.precedence())?;
-                if !self.is_word("for") {
-                    return Err(self.unexpected("`for each`, as in `sum of x[k] for each k in x`"));
-                }
-                ExprKind::Sum(Box::new(self.binder(body)?))
+            Tok::Ident(w) if w == "sum" && *self.peek_at(1) == Tok::Ident("of".into()) => {
+                return Err(Diagnostic::new(
+                    t.span.clone(),
+                    "a sum is an operation on its elements, as in `sum(balances[k] for each k in balances)` (ADR 0040)",
+                ));
             }
-            Tok::Ident(w) if w == "count" => {
-                self.next();
-                self.expect_tok(Tok::LParen, "`(`")?;
-                let inner = self.expr()?;
-                self.expect_tok(Tok::RParen, "`)`")?;
-                ExprKind::Count(Box::new(inner))
+            // A name followed by `(` is a call, so the names of operations stay free (ADR 0040).
+            Tok::Ident(w) if *self.peek_at(1) == Tok::LParen && !KEYWORDS.contains(&w.as_str()) => {
+                let name = self.ident("an operation")?;
+                self.call(name)?
             }
             Tok::Ident(_) => ExprKind::Name(self.ident("a value")?.name),
             _ => return Err(self.unexpected("a value")),
@@ -1419,6 +1483,62 @@ impl<'a> Parser<'a> {
             kind,
             span: t.span.start..self.prev_end(),
         })
+    }
+
+    /// An operation applied to its arguments, after its name (ADR 0040).
+    fn call(&mut self, name: Ident) -> Result<ExprKind> {
+        self.expect_tok(Tok::LParen, "`(`")?;
+        let kind = match name.name.as_str() {
+            "count" | "seconds" | "unix_seconds" => {
+                let arg = Box::new(self.expr()?);
+                self.no_trailing_for_each()?;
+                if self.peek().tok == Tok::Comma {
+                    return Err(Diagnostic::new(
+                        self.peek().span.clone(),
+                        format!("`{}` takes one argument", name.name),
+                    ));
+                }
+                match name.name.as_str() {
+                    "count" => ExprKind::Count(arg),
+                    "seconds" => ExprKind::Convert(arg, Form::Seconds),
+                    _ => ExprKind::Convert(arg, Form::UnixSeconds),
+                }
+            }
+            "sum" | "all" => {
+                let body = self.expr()?;
+                if !self.is_word("for") {
+                    let example = if name.name == "sum" {
+                        "`sum(balances[k] for each k in balances)`"
+                    } else {
+                        "`all(balances[k] >= 0 for each k in balances)`"
+                    };
+                    return Err(Diagnostic::new(
+                        self.peek().span.clone(),
+                        format!(
+                            "`{}` takes a value for each element, as in {example}",
+                            name.name
+                        ),
+                    ));
+                }
+                let b = Box::new(self.binder(body)?);
+                if name.name == "sum" {
+                    ExprKind::Sum(b)
+                } else {
+                    ExprKind::All(b)
+                }
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    name.span,
+                    format!(
+                        "`{}` is not an operation; the operations are `count`, `seconds`, `unix_seconds`, `sum` and `all`",
+                        name.name
+                    ),
+                ));
+            }
+        };
+        self.expect_tok(Tok::RParen, "`)`")?;
+        Ok(kind)
     }
 
     /// Parses the expression inside a string's `{…}`, which starts at byte `span.start` of the source.
@@ -1433,6 +1553,8 @@ impl<'a> Parser<'a> {
             t.span = t.span.start + span.start..t.span.end + span.start;
         }
         let mut p = Parser::new(self.src, tokens);
+        p.imitations = self.imitations.clone();
+        p.services = self.services.clone();
         p.dependencies = self.dependencies.clone();
         if p.peek().tok == Tok::Eof {
             return Err(Diagnostic::new(
@@ -1441,6 +1563,7 @@ impl<'a> Parser<'a> {
             ));
         }
         let e = p.expr()?;
+        p.no_trailing_for_each()?;
         if p.peek().tok != Tok::Eof {
             return Err(p.unexpected("`}`"));
         }
@@ -1522,12 +1645,12 @@ mod tests {
     #[test]
     fn rule_blocks_patterns_and_becomes() {
         let src = r#"action a(x from xs) {
-  do http POST "/a" on api with body {"x": x}
+  do http POST "/a" to s.api with body {"x": x}
   when x > 0 -> {
-    expect status 201, body {"id": any id, ...} where id > 0
+    expect response with status 201, body {"id": any id, ...} where id > 0
     afterwards s[id] becomes x
   }
-  otherwise -> expect status 400
+  otherwise -> expect response with status 400
 }"#;
         let file = parse(src).unwrap();
         let ItemKind::Action { body, .. } = &file.items[0].kind else {
@@ -1567,24 +1690,46 @@ mod tests {
     }
 
     #[test]
-    fn as_binds_more_tightly_than_arithmetic() {
-        let file = parse("state x = now + ttl as unix seconds").unwrap();
+    fn operations_are_calls() {
+        let file = parse("state x = unix_seconds(now + ttl) + seconds(d) + sum(m[k] for each k in m if k > 0) + count(m)").unwrap();
         let ItemKind::State { init, .. } = &file.items[0].kind else {
             panic!()
         };
-        let ExprKind::Binary(BinOp::Add, _, r) = &init.kind else {
+        let ExprKind::Binary(BinOp::Add, l, count) = &init.kind else {
             panic!("{init:?}")
         };
-        assert!(matches!(r.kind, ExprKind::As(_, Form::UnixSeconds)));
-        let file = parse("state x = (now + ttl) as unix seconds = 3").unwrap();
-        let ItemKind::State { init, .. } = &file.items[0].kind else {
+        assert!(matches!(count.kind, ExprKind::Count(_)));
+        let ExprKind::Binary(BinOp::Add, l, sum) = &l.kind else {
+            panic!("{l:?}")
+        };
+        let ExprKind::Sum(b) = &sum.kind else {
+            panic!("{sum:?}")
+        };
+        assert!(b.filter.is_some());
+        let ExprKind::Binary(BinOp::Add, unix, secs) = &l.kind else {
+            panic!("{l:?}")
+        };
+        assert!(matches!(unix.kind, ExprKind::Convert(_, Form::UnixSeconds)));
+        assert!(matches!(secs.kind, ExprKind::Convert(_, Form::Seconds)));
+        let file = parse("state count = 1\nstate y = all(m[k] > 0 for each k in m)").unwrap();
+        let ItemKind::State { init, .. } = &file.items[1].kind else {
             panic!()
         };
-        let ExprKind::Binary(BinOp::Eq, l, _) = &init.kind else {
-            panic!("{init:?}")
-        };
-        assert!(matches!(l.kind, ExprKind::As(_, Form::UnixSeconds)));
-        assert!(parse("state x = ttl as minutes").is_err());
+        assert!(matches!(init.kind, ExprKind::All(_)));
+        for (src, says) in [
+            ("state x = ttl as seconds", "seconds(ttl)"),
+            (
+                "state x = (now + ttl) as unix seconds",
+                "unix_seconds(now + ttl)",
+            ),
+            ("state x = sum of m[k] for each k in m", "sum(balances[k]"),
+            ("state x = m[k] > 0 for each k in m", "all(<condition>"),
+            ("state x = [k for each k in m where k > 0]", "`if`"),
+            ("state x = minutes(d)", "is not an operation"),
+        ] {
+            let e = parse(src).unwrap_err();
+            assert!(e.message.contains(says), "{src}: {}", e.message);
+        }
     }
 
     #[test]
@@ -1601,13 +1746,17 @@ mod tests {
     }
 
     #[test]
-    fn within_is_the_last_field() {
+    fn every_expect_line_has_a_head_and_within_comes_before_with() {
         let src = r#"action a() {
-  do http GET "/a" on api
-  expect status 200, body "", within 10ms + 1ms * n where n > 0
-  expect http POST "/e" on "h.test:80" with body "x", within 50ms
-  expect file created at "/d/x", contents "x", within 100ms
-  expect connection on "h.test:443", within 1s
+  do http GET "/a" to s.api
+  expect response within 10ms + 1ms * n with status 200, body "" where n > 0
+  expect http POST "/e" to "h.test:80" within 50ms with body "x"
+  expect file created at "/d/x" within 100ms with contents "x"
+  expect connection to "h.test:443" within 1s
+  for each k in ks if k > 0 {
+    expect event on k within 1s with data {"a": k}
+    afterwards m[k] becomes 1
+  }
 }"#;
         let file = parse(src).unwrap();
         let ItemKind::Action { body, .. } = &file.items[0].kind else {
@@ -1626,13 +1775,43 @@ mod tests {
         };
         assert!(matches!(mul.kind, ExprKind::Binary(BinOp::Mul, _, _)));
         assert!(e.where_.is_some());
-        for stmt in &body.stmts[2..] {
+        for stmt in &body.stmts[2..5] {
             let StmtKind::Effect(e) = &stmt.kind else {
                 panic!()
             };
             assert!(e.within.is_some(), "{stmt:?}");
         }
-        assert!(parse("action a() { expect within 1s, status 200 }").is_err());
+        let StmtKind::ForEach(each, block) = &body.stmts[5].kind else {
+            panic!("{:?}", body.stmts[5])
+        };
+        assert!(each.filter.is_some());
+        assert_eq!(block.stmts.len(), 2);
+        for (src, says) in [
+            ("action a() { expect status 200 }", "names what it checks"),
+            (
+                "action a() { expect response with status 200, within 1s }",
+                "before `with`",
+            ),
+            (
+                "action a() { expect file created at \"/x\", contents 1 }",
+                "follow `with`",
+            ),
+            ("action a() { do http GET \"/\" on api }", "`to s.api`"),
+            (
+                "action a() { do http GET \"/\" to api }",
+                "named with its service",
+            ),
+            ("action a() { do close s }", "do graphql close s"),
+            ("expect response with status 200", "stands in an action"),
+            (
+                "action a() { expect response with status 200 for each k in m }",
+                "braces",
+            ),
+        ] {
+            let src = format!("service s {{ image = \"i\" }}\n{src}");
+            let e = parse(&src).unwrap_err();
+            assert!(e.message.contains(says), "{src}: {}", e.message);
+        }
     }
 
     #[test]

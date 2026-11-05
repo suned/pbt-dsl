@@ -685,7 +685,9 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             .unwrap_or(Value::List(Vec::new())),
         ExprKind::Num(n) => Value::Num(*n),
         ExprKind::Bool(b) => Value::Bool(*b),
-        ExprKind::Any(_) => unreachable!("checked: `any` appears only in patterns"),
+        ExprKind::Any(_) | ExprKind::New(_) => {
+            unreachable!("checked: `any` and `new` appear only in patterns and in handles' places")
+        }
         ExprKind::Null => Value::Null,
         ExprKind::Raw { text, .. } => Value::Text(text.clone()),
         ExprKind::List { items, .. } => Value::List(
@@ -726,7 +728,7 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
                 .ok_or_else(|| overflow(e))?,
         ),
         ExprKind::Size(..) => unreachable!("checked: sizes appear only in the service block"),
-        ExprKind::As(inner, form) => {
+        ExprKind::Convert(inner, form) => {
             let ms = match (form, eval(inner, env)?) {
                 (Form::Seconds, Value::Duration(ms)) | (Form::UnixSeconds, Value::Time(ms)) => ms,
                 (_, other) => unreachable!("checked: {other} as {}", form.as_str()),
@@ -781,7 +783,7 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             }
         }
         ExprKind::Not(inner) => Value::Bool(!truth(inner, env)?),
-        ExprKind::ForEach(b) => {
+        ExprKind::All(b) => {
             let mut holds = true;
             for v in elements(b, env)? {
                 if !each(b, v, env, |env| truth(&b.body, env))? {
@@ -906,12 +908,14 @@ fn names(e: &Expr, out: &mut Vec<String>) {
                 out.push(n.clone())
             }
         }
-        ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::As(x, _) => sub(x),
+        ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::Convert(x, _) => {
+            sub(x)
+        }
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
             sub(a);
             sub(b);
         }
-        ExprKind::ForEach(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
+        ExprKind::All(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
             sub(&b.collection);
             sub(&b.body);
             b.filter.iter().for_each(&mut sub);
@@ -1029,6 +1033,7 @@ fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
             format!("[{}]", parts.join(", "))
         }
         ExprKind::Any(_) => "any".into(),
+        ExprKind::New(_) => "new".into(),
         // Text that binds with `{any …}`: the values it inserts, and the bindings as written.
         ExprKind::Str(parts) if check::binds_in_text(e) => {
             let mut text = String::new();
@@ -1147,7 +1152,9 @@ fn matches(
 fn show_fields(fields: &[(String, Expr)], env: &Env) -> Result<String, EvalError> {
     let mut expected = Vec::new();
     for (f, e) in fields {
-        let shown = if is_json(e) || matches!(e.kind, ExprKind::Any(_) | ExprKind::Null) {
+        let shown = if is_json(e)
+            || matches!(e.kind, ExprKind::Any(_) | ExprKind::New(_) | ExprKind::Null)
+        {
             show_pattern(e, env)?
         } else {
             eval(e, env)?.to_string()
@@ -1180,7 +1187,7 @@ fn match_fields(
         if ty == Some(FieldType::Handle) {
             // A handle binds only when there is one: a refused opening has none (ADR 0034).
             match (&e.kind, actual) {
-                (ExprKind::Any(id), Value::Handle(..)) => {
+                (ExprKind::New(id), Value::Handle(..)) => {
                     bound.push((id.name.clone(), actual.clone()))
                 }
                 _ => agrees = false,
@@ -1262,17 +1269,21 @@ fn match_fields(
     Ok((agrees, observed.join(", "), bound))
 }
 
-/// Whether the headers `actual` (an object of lowercase names) have every header the pattern lists, with
-/// matching values, collecting what it binds.
+/// Whether the headers `actual` (an object of lowercase names) are exactly those the pattern lists, or
+/// include them when it ends with `...` (ADR 0040), with matching values, collecting what it binds.
 fn match_headers(
     e: &Expr,
     actual: &Value,
     env: &Env,
     bound: &mut Vec<(String, Value)>,
 ) -> Result<bool, EvalError> {
-    let (ExprKind::Object { fields, .. }, Value::Object(headers)) = (&e.kind, actual) else {
+    let (ExprKind::Object { fields, rest, .. }, Value::Object(headers)) = (&e.kind, actual) else {
         unreachable!("checked: a headers pattern is an object")
     };
+    let listed = |name: &String| fields.iter().any(|f| f.key.eq_ignore_ascii_case(name));
+    if !rest && !headers.keys().all(listed) {
+        return Ok(false);
+    }
     for f in fields {
         let Some(Value::Text(value)) = headers.get(&f.key.to_ascii_lowercase()) else {
             return Ok(false);
@@ -2965,27 +2976,8 @@ impl Spec {
             }
         };
         let declared = self.fields_of(action);
-        // An opening and a `close` get no response, so the lines about every response are not about them
-        // (ADR 0034).
+        // An opening and a `close` get no response (ADR 0034).
         let responds = action.request.as_ref().is_some_and(|r| !r.opens);
-        // The `expect` lines outside the actions come first (ADR 0028).
-        for global in self.program.expects.iter().filter(|_| responds) {
-            let (agrees, observed, bound) =
-                match_fields(&global.fields, &global.bindings, fields, declared, &env)
-                    .map_err(mistake)?;
-            let holds = agrees
-                && match &global.where_ {
-                    None => true,
-                    Some(w) => truth(w, &env.with(&bound)).map_err(mistake)?,
-                };
-            if !holds {
-                let mut expected = show_fields(&global.fields, &env).map_err(mistake)?;
-                if let Some(w) = &global.where_ {
-                    expected.push_str(&format!(" where {}", crate::format::expr(w)));
-                }
-                return Err(violation(Kind::Response, expected, observed));
-            }
-        }
         let expected = show_fields(&rule.fields, &env).map_err(mistake)?;
         let (agrees, observed, mut bound) =
             match_fields(&rule.fields, &rule.bindings, fields, declared, &env).map_err(mistake)?;
@@ -3487,8 +3479,8 @@ impl Spec {
     }
 
     /// Every call the service made to a dependency during the step is one the specification expects, and
-    /// every call it expects was made (ADR 0038). A line matches every call it describes, so that a call
-    /// and its retry are one line.
+    /// every call it expects was made (ADR 0038). Each line matches exactly one call (ADR 0040). A call and
+    /// its retries are one, but no imitation makes a call fail yet, so every call the service made counts.
     fn check_dependency_calls(
         &self,
         action: &str,
@@ -3509,12 +3501,22 @@ impl Spec {
                 .collect::<Vec<_>>()
                 .join("; ")
         };
-        for (i, o) in observed {
+        let fits: Vec<Vec<bool>> = expected
+            .iter()
+            .map(|e| {
+                observed
+                    .iter()
+                    .map(|(i, o)| {
+                        deps[*i].name == e.dependency
+                            && e.matches(&deps[*i].name, o, self.handle_word(*i))
+                    })
+                    .collect()
+            })
+            .collect();
+        let (line_of, call_of) = pairing(&fits, observed.len());
+        for (k, (i, o)) in observed.iter().enumerate() {
             let handle = self.handle_word(*i);
-            if !expected
-                .iter()
-                .any(|e| e.matches(&deps[*i].name, o, handle))
-            {
+            if line_of[k].is_none() {
                 let lines = expected
                     .iter()
                     .filter(|e| e.dependency == deps[*i].name)
@@ -3528,11 +3530,8 @@ impl Spec {
                 return Err(violation(expected, show_call(&deps[*i].name, o, handle)));
             }
         }
-        for e in expected {
-            let made = observed.iter().any(|(i, o)| {
-                deps[*i].name == e.dependency && e.matches(&deps[*i].name, o, self.handle_word(*i))
-            });
-            if !made {
+        for (e, call) in expected.iter().zip(&call_of) {
+            if call.is_none() {
                 let calls = shown_calls();
                 let observed = if calls.is_empty() {
                     format!("no call to `{}`", e.dependency)
@@ -3544,6 +3543,41 @@ impl Spec {
         }
         Ok(())
     }
+}
+
+/// Pairs each line with one call it fits, and each call with at most one line, pairing as many as can be:
+/// `fits[l][c]` says whether line `l` fits call `c`. Returns the line of each call and the call of each
+/// line, where there is one.
+#[allow(clippy::type_complexity)]
+fn pairing(fits: &[Vec<bool>], calls: usize) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    fn augment(
+        l: usize,
+        fits: &[Vec<bool>],
+        seen: &mut [bool],
+        line_of: &mut [Option<usize>],
+    ) -> bool {
+        for c in 0..line_of.len() {
+            if fits[l][c] && !seen[c] {
+                seen[c] = true;
+                if line_of[c].is_none_or(|other| augment(other, fits, seen, line_of)) {
+                    line_of[c] = Some(l);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    let mut line_of = vec![None; calls];
+    for l in 0..fits.len() {
+        augment(l, fits, &mut vec![false; calls], &mut line_of);
+    }
+    let mut call_of = vec![None; fits.len()];
+    for (c, l) in line_of.iter().enumerate() {
+        if let Some(l) = l {
+            call_of[*l] = Some(c);
+        }
+    }
+    (line_of, call_of)
 }
 
 /// Records that the state `name` now holds `v`. The members of a set or the keys of a map that it held
