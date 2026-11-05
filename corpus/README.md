@@ -88,8 +88,8 @@ faults; the acceptance tests leave it out. For now several services run only as 
 bugs are caught with plain processes, and it has no VM test yet. Its self-check runs the three services as
 processes, with a proxy between checkout and payments that loses that answer when a step says so.
 
-`referrals` is not yet specified. It is the target for running services packaged as AWS Lambda functions
-([ADR 0043](../docs/adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)): two functions in
+`referrals` is partly specified, in `referrals.pbt`. It is the target for running services packaged as AWS
+Lambda functions ([ADR 0043](../docs/adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)): two functions in
 Go with `aws-lambda-go`, `api` behind a function URL and `events` behind an SQS event source, with `store`
 and `bank`, two plain HTTP services, standing in for a table and the service that pays rewards. Every one
 of its bugs passes a unit test that calls a handler with a hand-written event, one message at a time; each
@@ -98,7 +98,10 @@ several messages in one invocation and how a partial failure is reported for the
 at its timeout, header names in lower case, or a response that is not a function URL response. It is the
 first entry whose services are compiled: its self-check builds them with `go build`, which fetches
 `aws-lambda-go` on its first run, and plays the Lambda platform itself, with a Runtime API server for each
-execution environment.
+execution environment. The acceptance tests run `go build` into `bin/` first, as `devbox run test-pbt`
+does, and `pbt run --no-isolation` serves the Lambda platform to the functions. So far the specification
+has `api`, `store` and `bank`: `header-case` and `status-inferred` are caught, and the four bugs in
+`events` wait for event sources, the next step of ADR 0043.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

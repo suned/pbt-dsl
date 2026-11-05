@@ -9,6 +9,7 @@ const ATTACHMENTS: &str = include_str!("../../../corpus/attachments/attachments.
 const ORDERS: &str = include_str!("../../../corpus/orders/orders.pbt");
 const CANVASES: &str = include_str!("../../../corpus/canvases/canvases.pbt");
 const SHOP: &str = include_str!("../../../corpus/shop/shop.pbt");
+const REFERRALS: &str = include_str!("../../../corpus/referrals/referrals.pbt");
 
 /// The rendered errors after replacing `from` with `to` in the specification `src`, named `name`.
 fn errors_in(name: &str, src: &str, from: &str, to: &str) -> String {
@@ -33,6 +34,7 @@ fn corpus_specifications_are_correct() {
     Spec::parse("orders.pbt", ORDERS).unwrap();
     Spec::parse("canvases.pbt", CANVASES).unwrap();
     Spec::parse("shop.pbt", SHOP).unwrap();
+    Spec::parse("referrals.pbt", REFERRALS).unwrap();
 }
 
 /// The first line of the error after replacing `from` with `to` in shop.pbt, which has three services
@@ -1042,7 +1044,7 @@ fn platform_mistakes() {
         (
             "platform server {\n    port api = 8080",
             "platform lambda {\n    port api = 8080",
-            "kv-store.pbt:9:12: error: the `lambda` platform is not supported yet; ADR 0043 adds it after `server`",
+            "kv-store.pbt:10:5: error: a function has no ports: it asks Lambda for work, and is reached through a `url`, such as `url public`",
         ),
         (
             "    port api = 8080\n",
@@ -1058,6 +1060,61 @@ fn platform_mistakes() {
             "port api = 8080",
             "port api",
             "kv-store.pbt:10:10: error: `port api` needs a number, such as `port api = 8080`",
+        ),
+    ] {
+        assert_eq!(first_line(from, to), want, "{to}");
+    }
+}
+
+#[test]
+fn lambda_mistakes() {
+    let first_line = |from: &str, to: &str| {
+        errors_in("referrals.pbt", REFERRALS, from, to)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    for (from, to, want) in [
+        (
+            "    url public\n",
+            "    url public\n    timeout = 3\n",
+            "referrals.pbt:13:15: error: `timeout` is a duration, such as `3s`",
+        ),
+        (
+            "    url public\n",
+            "    url public\n    timeout = 16m\n",
+            "referrals.pbt:13:15: error: a function's `timeout` is at most 15 minutes, as Lambda's is",
+        ),
+        (
+            "    url public\n",
+            "    memory = 128\n    url public\n",
+            "referrals.pbt:12:5: error: `memory` is neither a setting nor a kind of resource of `lambda`; its settings are `timeout`, `handler` and `region`, and its resources `url` and `event_source`",
+        ),
+        (
+            "url public",
+            "url public = 1",
+            "referrals.pbt:12:18: error: a function URL is written `url public`",
+        ),
+        (
+            "    url public\n",
+            "    url public\n    url private\n",
+            "referrals.pbt:13:9: error: a function has at most one URL, as on Lambda",
+        ),
+        (
+            "    url public\n",
+            "    url public\n\n    event_source events {\n      queue = sqs.events\n    }\n",
+            "referrals.pbt:14:5: error: an `event_source` is not supported yet; ADR 0043 adds it after function URLs",
+        ),
+        (
+            "  env STORE_URL",
+            "  env AWS_REGION = \"eu-north-1\"\n  env STORE_URL",
+            "referrals.pbt:9:7: error: Lambda sets `AWS_REGION` for a function, and does not let it be set",
+        ),
+        (
+            "to api.public",
+            "to api.publik",
+            "referrals.pbt:66:42: error: `publik` is not a URL of `api`; its URLs are `public`",
         ),
     ] {
         assert_eq!(first_line(from, to), want, "{to}");

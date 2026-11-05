@@ -474,7 +474,7 @@ impl Spec {
             .services
             .iter()
             .filter_map(|s| {
-                let (port, _) = s.ports.first()?;
+                let port = s.entry_point()?;
                 let sut = suts
                     .remove(&s.name)
                     .expect("a running service for every service");

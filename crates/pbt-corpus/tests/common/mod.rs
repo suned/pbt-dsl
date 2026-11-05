@@ -219,6 +219,20 @@ pub const SHOP: Entry = Entry {
     },
 };
 
+/// referrals: the arguments as `expected.json` names them.
+#[allow(dead_code)]
+pub const REFERRALS: Entry = Entry {
+    name: "referrals",
+    references: &[],
+    to_step: |call| {
+        step(
+            &call.action,
+            call,
+            &[("user", "user"), ("viewer", "viewer")],
+        )
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names

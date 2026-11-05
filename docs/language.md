@@ -80,14 +80,48 @@ Every `service` block has exactly one `platform` block
 runs; the platform says how it runs and where it is reached. Its lines are the platform's settings,
 `<setting> = <value>`, and its resources, written `<kind> <name> = <value>` when one value defines them, as
 a port is, and otherwise as a dependency's are (see [Imitated infrastructure](#imitated-infrastructure)).
-`pbt check` reports a setting or a kind of resource the platform does not have. One platform is
-implemented:
+`pbt check` reports a setting or a kind of resource the platform does not have. Two platforms are built
+in:
 
 - **`server`**: the service is a server that listens on ports. It has no settings, and one kind of
   resource, `port <name> = <number>`, the number the service listens on; one port for now, and at least one
   for a service that actions send requests to. The service is ready once every port accepts a connection.
 
-ADR 0043 adds `lambda`, for AWS Lambda functions, next.
+- **`lambda`**: the service is an AWS Lambda function. Its program does not listen: it asks the Lambda
+  Runtime API for work, as every Lambda runtime does, and the framework serves that API to it. `command`
+  starts the program, as the platform would, and `env` adds to the variables Lambda sets, which it may not
+  set itself (`AWS_LAMBDA_RUNTIME_API`, `AWS_REGION`, `_HANDLER`, `TZ` and the others Lambda sets).
+
+  ```text
+  service api {
+    …
+    command = ["./api"]
+    env STORE_URL = "http://{store.api}"
+
+    platform lambda {
+      timeout = 2s
+      url public
+    }
+  }
+  ```
+
+  | Line | Meaning | Default |
+  |---|---|---|
+  | `timeout = <duration>` | how long an invocation may take, at most `15m`; one that takes longer is stopped and fails | `3s` |
+  | `handler = "<text>"` | `_HANDLER`, which AWS's runtime interface clients read | none |
+  | `region = "<text>"` | `AWS_REGION` | `"eu-west-1"` |
+  | `url <name>` | a function URL, at most one; requests reach it as `to api.public`, and other services as `"{api.public}"` | none |
+
+  A function has one execution environment, which handles one invocation at a time. It is ready once its
+  program first asks for an invocation; one that reports an initialisation error or exits first stops the
+  run with its output. An invocation that outlives the `timeout`, measured on the host, or whose program
+  exits, fails, and the next invocation starts a new environment, which runs the program's initialisation
+  again. A function URL turns each request into an event in payload format 2.0, with header names in lower
+  case, and answers with the `statusCode`, `headers`, `cookies` and `body` of the function's response; a
+  response that is JSON without a `statusCode` is answered `200` with the JSON as its body, and a function
+  error `502`. For now a function runs only with `pbt run --no-isolation`, as a host process, and needs a
+  `url`; an SQS `event_source`, and the platform's choice of a new environment before an invocation, come
+  next ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)).
 
 Strings in `command` and `env` may name a port of the service's own platform, as in `"{api}"`, which stands for its number (inside the
 `service` block a port is named alone; elsewhere it is named with its service, `kv_store.api`), or a

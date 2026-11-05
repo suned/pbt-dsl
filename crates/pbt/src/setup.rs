@@ -42,11 +42,14 @@ pub fn sut_factory<'a>(
 ) -> Result<(Factory<'a>, Setup), SetupError> {
     let services = spec.services().to_vec();
     for service in &services {
-        if service.ports.is_empty() {
-            return Err(SetupError::Spec(format!(
-                "`{}` declares no port",
-                service.name
-            )));
+        if service.entry_point().is_none() {
+            return Err(SetupError::Spec(match service.lambda {
+                None => format!("`{}` declares no port", service.name),
+                Some(_) => format!(
+                    "`{}` has no `url`, so nothing invokes it; event sources come next (ADR 0043)",
+                    service.name
+                ),
+            }));
         }
     }
     if options.free_ports && !options.no_isolation {
@@ -71,6 +74,14 @@ pub fn sut_factory<'a>(
     if options.no_isolation && spec.uses_effects() {
         return Err(SetupError::Spec(format!(
             "`{name}` expects effects, which need a VM to observe; run it without --no-isolation"
+        )));
+    }
+    if !options.no_isolation
+        && let Some(service) = services.iter().find(|s| s.lambda.is_some())
+    {
+        return Err(SetupError::Setup(format!(
+            "`{}` is a Lambda function, which runs only without isolation for now (ADR 0043); run it with --no-isolation",
+            service.name
         )));
     }
     if options.no_isolation {
@@ -102,7 +113,7 @@ fn processes<'a>(
                 service.name
             )));
         }
-        if options.free_ports && !service.mentions_ports() {
+        if options.free_ports && service.lambda.is_none() && !service.mentions_ports() {
             return Err(SetupError::Spec(format!(
                 "--free-ports needs `{}`'s `command` or `env` to use its port by name, such as \"{{{}}}\"",
                 service.name, service.ports[0].0
@@ -150,7 +161,21 @@ fn processes<'a>(
                     .collect()
             })
             .collect();
-        let addresses: BTreeMap<String, String> = services
+        // Each function URL listens on a port of its own from the start, so that the services that use it
+        // know where it is (ADR 0043).
+        let mut urls: BTreeMap<String, std::net::TcpListener> = BTreeMap::new();
+        for service in &services {
+            if let Some(url) = service.lambda.as_ref().and_then(|l| l.url.as_ref()) {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| {
+                    std::panic::panic_any(SetupFailure(format!(
+                        "`{}`'s function URL: {e}",
+                        service.name
+                    )))
+                });
+                urls.insert(format!("{}.{url}", service.name), listener);
+            }
+        }
+        let mut addresses: BTreeMap<String, String> = services
             .iter()
             .zip(&numbers)
             .flat_map(|(service, ports)| {
@@ -159,6 +184,10 @@ fn processes<'a>(
                     .map(|(port, n)| (format!("{}.{port}", service.name), format!("127.0.0.1:{n}")))
             })
             .collect();
+        for (name, listener) in &urls {
+            let addr = listener.local_addr().expect("a bound listener");
+            addresses.insert(name.clone(), addr.to_string());
+        }
         // The imitated dependencies listen before the services start, which may use them at once
         // (ADR 0038).
         let infra = spec.start_infra().unwrap_or_else(|e| {
@@ -181,6 +210,37 @@ fn processes<'a>(
             };
             let mut argv = service.command(&names).expect("checked above");
             argv.extend(extra.iter().cloned());
+            let failed = |e: std::io::Error| -> ! {
+                let e = if services.len() > 1 {
+                    format!("`{}`: {e}", service.name)
+                } else {
+                    e.to_string()
+                };
+                std::panic::panic_any(SetupFailure(e))
+            };
+            if let Some(lambda) = &service.lambda {
+                let launch = pbt_lambda::FunctionLaunch {
+                    name: service.name.clone(),
+                    argv,
+                    cwd: cwd.clone(),
+                    env: service.env(&names),
+                    timeout: lambda.timeout,
+                    handler: lambda.handler.clone(),
+                    region: lambda.region.clone(),
+                    memory_mib: service.memory_limit.map_or(128, |b| b.div_ceil(1 << 20)),
+                    ready_timeout: service.ready_timeout,
+                };
+                let function = std::sync::Arc::new(
+                    pbt_lambda::Function::start(launch).unwrap_or_else(|e| failed(e)),
+                );
+                let url = lambda.url.as_ref().expect("checked: a URL");
+                let listener = urls
+                    .remove(&format!("{}.{url}", service.name))
+                    .expect("a listener for every URL");
+                let url = pbt_lambda::url::FunctionUrl::serve(function, listener, lambda.timeout);
+                suts.insert(service.name.clone(), Box::new(url));
+                continue;
+            }
             let launch = Launch {
                 argv,
                 cwd: cwd.clone(),
@@ -188,14 +248,7 @@ fn processes<'a>(
                 port: names.ports[&service.ports[0].0],
                 ready_timeout: service.ready_timeout,
             };
-            let process = Process::start(&launch).unwrap_or_else(|e| {
-                let e = if services.len() > 1 {
-                    format!("`{}`: {e}", service.name)
-                } else {
-                    e.to_string()
-                };
-                std::panic::panic_any(SetupFailure(e))
-            });
+            let process = Process::start(&launch).unwrap_or_else(|e| failed(e));
             suts.insert(service.name.clone(), Box::new(process));
         }
         spec.ports_of(suts, infra)
@@ -455,6 +508,7 @@ mod tests {
             ports: vec![("api".into(), 1)],
             ready_timeout: std::time::Duration::from_secs(1),
             memory_limit: None,
+            lambda: None,
         }
     }
 

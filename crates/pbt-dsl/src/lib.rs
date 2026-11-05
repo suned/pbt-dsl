@@ -16,7 +16,7 @@ mod sessions;
 pub mod syntax;
 mod value;
 
-pub use check::{Names, ServiceConfig, Template, TemplatePart};
+pub use check::{LambdaConfig, Names, ServiceConfig, Template, TemplatePart};
 pub use infra::Infra;
 pub use interpret::{Call, Delivery, InfraStep, Model, Ports, Response, START, Spec, SpecMistake};
 pub use protocol::server;

@@ -101,6 +101,24 @@ pub struct ServiceConfig {
     pub ready_timeout: std::time::Duration,
     /// The hard limit on the service's memory, in bytes (ADR 0030).
     pub memory_limit: Option<u64>,
+    /// How the service runs on `lambda`, or `None` on `server` (ADR 0043).
+    pub lambda: Option<LambdaConfig>,
+}
+
+/// A service on the `lambda` platform: an AWS Lambda function (ADR 0043).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LambdaConfig {
+    /// How long an invocation may take before it is stopped.
+    pub timeout: std::time::Duration,
+    pub handler: Option<String>,
+    pub region: String,
+    /// The name of the function's URL, if it has one.
+    pub url: Option<String>,
+}
+
+impl LambdaConfig {
+    pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    pub const DEFAULT_REGION: &str = "eu-west-1";
 }
 
 /// A string in `command` or `env`, which may refer to ports by name.
@@ -151,6 +169,15 @@ impl Template {
 }
 
 impl ServiceConfig {
+    /// The name of the entry point requests reach the service at: its port, or its function URL
+    /// (ADR 0043). One for now.
+    pub fn entry_point(&self) -> Option<&str> {
+        match &self.lambda {
+            Some(l) => l.url.as_deref(),
+            None => self.ports.first().map(|(p, _)| p.as_str()),
+        }
+    }
+
     /// The declared port numbers, by name.
     pub fn port_numbers(&self) -> BTreeMap<String, u16> {
         self.ports.iter().cloned().collect()
@@ -405,6 +432,8 @@ struct Checker {
     /// Each `service` block's name and the names of its ports, which a request names together (ADR 0040,
     /// 0041).
     services: Vec<(String, Vec<String>)>,
+    /// The services on `lambda`, whose entry point is a function URL rather than a port (ADR 0043).
+    functions: Vec<String>,
     /// The service whose block is being checked, by index in `services`, whose ports `{…}` names alone.
     current_service: Option<usize>,
     /// The bindings used since the start of the current rule.
@@ -526,6 +555,21 @@ fn port_resources(entries: &[ServiceEntry]) -> impl Iterator<Item = &ResourceBlo
         .flatten()
         .filter_map(|entry| match entry {
             BlockEntry::Resource(r) if r.kind.name == "port" => Some(r),
+            _ => None,
+        })
+}
+
+/// The `url` resources of a service's `lambda` platform: its function URL (ADR 0043).
+fn url_resources(entries: &[ServiceEntry]) -> impl Iterator<Item = &ResourceBlock> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::Platform(p) if p.name.name == "lambda" => Some(&p.entries),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|entry| match entry {
+            BlockEntry::Resource(r) if r.kind.name == "url" => Some(r),
             _ => None,
         })
 }
@@ -857,7 +901,7 @@ impl Checker {
                         );
                     }
                     let mut ports: Vec<String> = Vec::new();
-                    for r in port_resources(entries) {
+                    for r in port_resources(entries).chain(url_resources(entries)) {
                         let port = &r.name;
                         if ports.contains(&port.name) {
                             self.error(
@@ -866,6 +910,11 @@ impl Checker {
                             );
                         }
                         ports.push(port.name.clone());
+                    }
+                    if entries.iter().any(
+                        |e| matches!(&e.kind, EntryKind::Platform(p) if p.name.name == "lambda"),
+                    ) {
+                        self.functions.push(name.name.clone());
                     }
                     self.services.push((name.name.clone(), ports));
                 }
@@ -1031,7 +1080,7 @@ impl Checker {
         }
         let port = services
             .first()
-            .and_then(|(s, _)| s.ports.first().map(|(p, _)| format!("{}.{p}", s.name)))
+            .and_then(|(s, _)| s.entry_point().map(|p| format!("{}.{p}", s.name)))
             .unwrap_or_default();
         let services: Vec<ServiceConfig> = services.into_iter().map(|(s, _)| s).collect();
         let mut destinations: Vec<Destination> = Vec::new();
@@ -1331,6 +1380,7 @@ impl Checker {
             env: Vec::new(),
             ports: Vec::new(),
             ready_timeout: DEFAULT_READY_TIMEOUT,
+            lambda: None,
             memory_limit: None,
         };
         // Ports first, so that `command` and `env` can refer to them wherever they are written.
@@ -1434,7 +1484,7 @@ impl Checker {
                         config.env.push((name.name.clone(), t));
                     }
                 }
-                EntryKind::Platform(p) => self.platform(p),
+                EntryKind::Platform(p) => config.lambda = self.platform(p),
                 EntryKind::ReadyTimeout(v) => match v.kind {
                     ExprKind::Duration(n, unit) => {
                         config.ready_timeout = std::time::Duration::from_millis(n * unit.millis());
@@ -1454,6 +1504,21 @@ impl Checker {
                         "`memory_limit` is a size, such as `40MiB`",
                     ),
                 },
+            }
+        }
+        if config.lambda.is_some() {
+            for e in entries {
+                if let EntryKind::Env { name: var, .. } = &e.kind
+                    && pbt_lambda::RESERVED_VARIABLES.contains(&var.name.as_str())
+                {
+                    self.error(
+                        var.span.clone(),
+                        format!(
+                            "Lambda sets `{}` for a function, and does not let it be set",
+                            var.name
+                        ),
+                    );
+                }
             }
         }
         if !seen.contains(&"platform") {
@@ -1478,26 +1543,26 @@ impl Checker {
         config
     }
 
-    /// Checks a `platform` block's settings and resources against its platform's declaration (ADR 0043). The
-    /// ports of `server` are collected with the service's setup.
-    fn platform(&mut self, p: &Platform) {
+    /// Checks a `platform` block's settings and resources against its platform's declaration (ADR 0043), and
+    /// gives a function's setup on `lambda`. The ports of `server` are collected with the service's setup.
+    fn platform(&mut self, p: &Platform) -> Option<LambdaConfig> {
         match p.name.name.as_str() {
-            "server" => {}
-            "lambda" => {
-                self.error(
-                    p.name.span.clone(),
-                    "the `lambda` platform is not supported yet; ADR 0043 adds it after `server`",
-                );
-                return;
+            "server" => {
+                self.server(p);
+                None
             }
+            "lambda" => Some(self.lambda(p)),
             other => {
                 self.error(
                     p.name.span.clone(),
                     format!("`{other}` is not a platform; the platforms are `server` and `lambda`"),
                 );
-                return;
+                None
             }
         }
+    }
+
+    fn server(&mut self, p: &Platform) {
         for entry in &p.entries {
             match entry {
                 BlockEntry::Setting(line) => self.error(
@@ -1514,6 +1579,111 @@ impl Checker {
                 // A port's number is checked with the service's setup.
                 BlockEntry::Resource(_) => {}
             }
+        }
+    }
+
+    fn lambda(&mut self, p: &Platform) -> LambdaConfig {
+        let mut config = LambdaConfig {
+            timeout: LambdaConfig::DEFAULT_TIMEOUT,
+            handler: None,
+            region: LambdaConfig::DEFAULT_REGION.to_string(),
+            url: None,
+        };
+        let mut seen: Vec<&str> = Vec::new();
+        for entry in &p.entries {
+            match entry {
+                BlockEntry::Setting(line) => {
+                    let key = line.name.name.as_str();
+                    if seen.contains(&key) {
+                        self.error(line.name.span.clone(), format!("`{key}` is already set"));
+                        continue;
+                    }
+                    seen.push(key);
+                    match key {
+                        "timeout" => match line.value.kind {
+                            ExprKind::Duration(n, unit)
+                                if (1..=900_000).contains(&(n * unit.millis())) =>
+                            {
+                                config.timeout =
+                                    std::time::Duration::from_millis(n * unit.millis());
+                            }
+                            ExprKind::Duration(..) => self.error(
+                                line.value.span.clone(),
+                                "a function's `timeout` is at most 15 minutes, as Lambda's is",
+                            ),
+                            _ => self.error(
+                                line.value.span.clone(),
+                                "`timeout` is a duration, such as `3s`",
+                            ),
+                        },
+                        "handler" => {
+                            config.handler = self.literal(&line.value, "`handler`", "\"main\"");
+                        }
+                        "region" => {
+                            if let Some(r) = self.literal(&line.value, "`region`", "\"eu-west-1\"")
+                            {
+                                config.region = r;
+                            }
+                        }
+                        _ => self.error(
+                            line.name.span.clone(),
+                            format!(
+                                "`{key}` is neither a setting nor a kind of resource of `lambda`; its settings are `timeout`, `handler` and `region`, and its resources `url` and `event_source`"
+                            ),
+                        ),
+                    }
+                }
+                BlockEntry::Resource(r) => match r.kind.name.as_str() {
+                    "url" => {
+                        if let Some(v) = &r.value {
+                            self.error(
+                                v.span.clone(),
+                                format!("a function URL is written `url {}`", r.name.name),
+                            );
+                        } else if let Some(s) = r.settings.first() {
+                            self.error(
+                                s.name.span.clone(),
+                                format!(
+                                    "a function URL has no settings; `{}` is not one",
+                                    s.name.name
+                                ),
+                            );
+                        }
+                        if config.url.is_some() {
+                            self.error(
+                                r.name.span.clone(),
+                                "a function has at most one URL, as on Lambda",
+                            );
+                            continue;
+                        }
+                        config.url = Some(r.name.name.clone());
+                    }
+                    "event_source" => self.error(
+                        r.kind.span.clone(),
+                        "an `event_source` is not supported yet; ADR 0043 adds it after function URLs",
+                    ),
+                    "port" => self.error(
+                        r.kind.span.clone(),
+                        "a function has no ports: it asks Lambda for work, and is reached through a `url`, such as `url public`",
+                    ),
+                    other => self.error(
+                        r.kind.span.clone(),
+                        format!(
+                            "`{other}` is not a kind of resource of `lambda`; its resources are `url` and `event_source`"
+                        ),
+                    ),
+                },
+            }
+        }
+        config
+    }
+
+    /// What a service's entry points are called, one and several: ports, or a function's URL (ADR 0043).
+    fn entry_word(&self, service: &str) -> (&'static str, &'static str) {
+        if self.functions.iter().any(|f| f == service) {
+            ("URL", "URLs")
+        } else {
+            ("port", "ports")
         }
     }
 
@@ -1623,10 +1793,11 @@ impl Checker {
                                 .map(|p| format!("`{p}`"))
                                 .collect::<Vec<_>>()
                                 .join(", ");
+                            let (one, many) = self.entry_word(&service.name);
                             self.error(
                                 port.span.clone(),
                                 format!(
-                                    "`{}` is not a port of `{}`; its ports are {known}",
+                                    "`{}` is not a {one} of `{}`; its {many} are {known}",
                                     port.name, service.name
                                 ),
                             );
@@ -3751,16 +3922,17 @@ impl Checker {
                 } else {
                     format!("`{}`", r.service.name)
                 };
+                let (one, many) = self.entry_word(&r.service.name);
                 let hint = if known.is_empty() {
-                    format!("{whose} declares no ports")
+                    format!("{whose} declares no {many}")
                 } else if self.services.len() == 1 {
-                    format!("the service's ports are {known}")
+                    format!("the service's {many} are {known}")
                 } else {
-                    format!("its ports are {known}")
+                    format!("its {many} are {known}")
                 };
                 self.error(
                     r.port.span.clone(),
-                    format!("`{}` is not a port of {whose}; {hint}", r.port.name),
+                    format!("`{}` is not a {one} of {whose}; {hint}", r.port.name),
                 );
             }
             Some(_) => {}
