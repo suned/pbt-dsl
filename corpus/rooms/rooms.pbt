@@ -5,8 +5,11 @@ service rooms {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["node", "server.js", "--port", "{api}"]
-  port api = 4000
   ready_timeout = 20s
+
+  platform server {
+    port api = 4000
+  }
 }
 
 protocol graphql {

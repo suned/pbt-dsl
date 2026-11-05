@@ -5,7 +5,10 @@ service checkout {
   layer "checkout" at "/sut"
   workdir = "/sut"
   command = ["node", "server.js", "--port", "{api}", "--inventory", "http://{inventory.api}", "--payments", "http://{payments.api}"]
-  port api = 8080
+
+  platform server {
+    port api = 8080
+  }
 }
 
 service inventory {
@@ -13,7 +16,10 @@ service inventory {
   layer "inventory" at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}"]
-  port api = 8080
+
+  platform server {
+    port api = 8080
+  }
 }
 
 service payments {
@@ -21,7 +27,10 @@ service payments {
   layer "payments" at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}"]
-  port api = 8080
+
+  platform server {
+    port api = 8080
+  }
 }
 
 // The units available and the price of each SKU (inventory), the balance of each account (payments), and

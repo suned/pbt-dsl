@@ -56,8 +56,11 @@ service kv_store {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}"]
-  port api = 8080
   ready_timeout = 10s
+
+  platform server {
+    port api = 8080
+  }
 }
 ```
 
@@ -68,11 +71,25 @@ service kv_store {
 | `workdir = "<path>"` | the working directory | the image's |
 | `command = ["…", …]` | the full command, replacing the image's | the image's |
 | `env NAME = "…"` | an environment variable; repeatable | the image's |
-| `port <name> = <number>` | the number the service listens on for a port name; one port for now | required |
-| `ready_timeout = <duration>` | how long to wait for every port to accept a connection (`500ms`, `10s`, `2m`, `1h`) | `30s` |
+| `ready_timeout = <duration>` | how long to wait for the service to be ready (`500ms`, `10s`, `2m`, `1h`) | `30s` |
 | `memory_limit = <size>` | a hard limit on the service's memory, as a container's (see [Resources](#resources)) | the VM's memory |
+| `platform <name> { … }` | how the service runs and is reached (below) | required |
 
-Strings in `command` and `env` may name a port, as in `"{api}"`, which stands for its number (inside the
+Every `service` block has exactly one `platform` block
+([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)). The rest of the block is what
+runs; the platform says how it runs and where it is reached. Its lines are the platform's settings,
+`<setting> = <value>`, and its resources, written `<kind> <name> = <value>` when one value defines them, as
+a port is, and otherwise as a dependency's are (see [Imitated infrastructure](#imitated-infrastructure)).
+`pbt check` reports a setting or a kind of resource the platform does not have. One platform is
+implemented:
+
+- **`server`**: the service is a server that listens on ports. It has no settings, and one kind of
+  resource, `port <name> = <number>`, the number the service listens on; one port for now, and at least one
+  for a service that actions send requests to. The service is ready once every port accepts a connection.
+
+ADR 0043 adds `lambda`, for AWS Lambda functions, next.
+
+Strings in `command` and `env` may name a port of the service's own platform, as in `"{api}"`, which stands for its number (inside the
 `service` block a port is named alone; elsewhere it is named with its service, `kv_store.api`), or a
 dependency, as in `"http://{sqs}"`, which stands for where the service reaches it (see
 [Imitated infrastructure](#imitated-infrastructure)). With
@@ -90,12 +107,18 @@ examples are from [`shop.pbt`](../corpus/shop/shop.pbt).
 service checkout {
   …
   command = ["node", "server.js", "--port", "{api}", "--inventory", "http://{inventory.api}", "--payments", "http://{payments.api}"]
-  port api = 8080
+
+  platform server {
+    port api = 8080
+  }
 }
 
 service inventory {
   …
-  port api = 8080
+
+  platform server {
+    port api = 8080
+  }
 }
 
 action place(account from accounts, sku from skus, quantity from quantities) {
@@ -817,7 +840,8 @@ action placement(m from one of placed_order) {
 
 - **`dependency <name> { imitate <imitation> at "<host>:<port>" … }`** declares a dependency and the
   imitation that plays it. Its other lines are the imitation's settings, `<setting> = <value>`, and its
-  resources, `<kind> <name> { <setting> = <value> … }`; each value is a literal of the setting's type.
+  resources, `<kind> <name> { <setting> = <value> … }`, or `<kind> <name>` for one without settings; each
+  value is a literal of the setting's type.
   `pbt check` reports a kind or a setting the imitation does not have.
 - **`{<dependency>}`** in `command` and `env` stands for the address the service reaches it at: in a VM,
   the one after `at`, whose connections the VM's network passes to the imitation; without isolation, the
@@ -924,7 +948,9 @@ integer. Looking up a map entry that does not exist is a mistake in the specific
 
 `pbt fmt` writes two-space indentation, one rule per line or block with the `->` of a run of rules
 aligned, a blank line between declarations (consecutive `state` and `random` lines stay together unless
-separated by a blank line), and the `service` entries in a fixed order. A line breaks as formatters break a
+separated by a blank line), and the `service` entries in a fixed order, with the `platform` block last and
+set apart by a blank line. In a `dependency` or `platform` block, a resource with settings is set apart from
+the line before it by a blank line. A line breaks as formatters break a
 call: a list, such as the fields after `with`, an object's fields or a list's elements, is on one line or
 has one item on each line.
 

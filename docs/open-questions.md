@@ -254,8 +254,9 @@ starting points, not recommendations.
   the deposit an event is for is written out in full five times in one action, and the webhook secret
   twice.
 
-  The port names of [ADR 0013](adr/0013-run-configuration.md) (`port api = 8080` in the `service` block,
-  `on api` in a request, `"{api}"` in `command`) are the same kind of name, and are considered a mistake
+  The port names of [ADR 0013](adr/0013-run-configuration.md) (`port api = 8080`, now in
+  `platform server`, `to <service>.api` in a request, `"{api}"` in `command`) are the same kind of name,
+  and are considered a mistake
   of the same kind that ADR 0021 avoided with endpoints: the number is the service's, but the name is one
   the specification gives a value for its own reading, and belongs in the mechanism that holds named
   values, not in the service's configuration. The framework still needs to know the port, to wait for it

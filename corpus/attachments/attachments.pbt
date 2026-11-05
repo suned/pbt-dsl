@@ -4,8 +4,11 @@ service attachments {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}", "--webhook", "http://hooks.test/events"]
-  port api = 8080
   ready_timeout = 10s
+
+  platform server {
+    port api = 8080
+  }
 }
 
 // The value of every stored key, and the name of the file in /data that holds it.

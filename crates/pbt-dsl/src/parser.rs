@@ -332,20 +332,51 @@ impl<'a> Parser<'a> {
                     trailing: comments,
                 }));
             }
-            let word = self.ident("a setting, a resource, or `}`")?;
-            if self.peek().tok == Tok::Eq {
+            entries.push(self.block_entry(comments)?);
+        }
+    }
+
+    /// A `platform` block, after its keyword (ADR 0043).
+    fn platform(&mut self) -> Result<Platform> {
+        let name = self.ident("a platform, such as `server`")?;
+        self.expect_tok(Tok::LBrace, "`{`")?;
+        let mut entries = Vec::new();
+        loop {
+            let comments = self.comments();
+            if self.peek().tok == Tok::RBrace {
                 self.next();
-                entries.push(DependencyEntry::Setting(SettingLine {
-                    comments,
-                    name: word,
-                    value: self.expr()?,
-                }));
-                continue;
+                return Ok(Platform {
+                    name,
+                    entries,
+                    trailing: comments,
+                });
             }
-            let resource = self.ident("a resource name after its kind, or `=` after a setting")?;
-            self.expect_tok(Tok::LBrace, "`{`")?;
-            let mut settings = Vec::new();
-            let trailing = loop {
+            entries.push(self.block_entry(comments)?);
+        }
+    }
+
+    /// A line of a `dependency` or `platform` block: `<setting> = <value>`, or a resource, as
+    /// `<kind> <name> { <setting> = <value> … }`, `<kind> <name> = <value>` or `<kind> <name>` (ADR 0043).
+    fn block_entry(&mut self, comments: Vec<String>) -> Result<BlockEntry> {
+        let word = self.ident("a setting, a resource, or `}`")?;
+        if self.peek().tok == Tok::Eq {
+            self.next();
+            return Ok(BlockEntry::Setting(SettingLine {
+                comments,
+                name: word,
+                value: self.expr()?,
+            }));
+        }
+        let resource = self.ident("a resource name after its kind, or `=` after a setting")?;
+        let mut value = None;
+        let mut settings = Vec::new();
+        let mut trailing = Vec::new();
+        if self.peek().tok == Tok::Eq {
+            self.next();
+            value = Some(self.expr()?);
+        } else if self.peek().tok == Tok::LBrace {
+            self.next();
+            trailing = loop {
                 let comments = self.comments();
                 if self.peek().tok == Tok::RBrace {
                     self.next();
@@ -359,14 +390,15 @@ impl<'a> Parser<'a> {
                     value: self.expr()?,
                 });
             };
-            entries.push(DependencyEntry::Resource(ResourceBlock {
-                comments,
-                kind: word,
-                name: resource,
-                settings,
-                trailing,
-            }));
         }
+        Ok(BlockEntry::Resource(ResourceBlock {
+            comments,
+            kind: word,
+            name: resource,
+            value,
+            settings,
+            trailing,
+        }))
     }
 
     fn service_entry(&mut self) -> Result<EntryKind> {
@@ -409,12 +441,14 @@ impl<'a> Parser<'a> {
                 }
             }
             "port" => {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    "a port is a resource of the service's platform, as in `platform server { port api = 8080 }` (ADR 0043)",
+                ));
+            }
+            "platform" => {
                 self.next();
-                let name = self.ident("a port name")?;
-                EntryKind::Port {
-                    name,
-                    number: value(self)?,
-                }
+                EntryKind::Platform(self.platform()?)
             }
             "ready_timeout" => {
                 self.next();
@@ -426,7 +460,7 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 return Err(self.unexpected(
-                    "`image`, `layer`, `workdir`, `command`, `env`, `port`, `ready_timeout`, `memory_limit` or `}`",
+                    "`image`, `layer`, `workdir`, `command`, `env`, `ready_timeout`, `memory_limit`, `platform` or `}`",
                 ));
             }
         };

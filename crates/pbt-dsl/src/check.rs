@@ -514,6 +514,22 @@ struct RuleSource<'a> {
 
 /// The generators written after an argument's `from`, unless they are just the name of a `random`
 /// definition.
+/// The `port` resources of a service's `server` platform (ADR 0043). Those of any other platform are taken
+/// as well, so that a platform that has no ports is reported and the ports' uses are not.
+fn port_resources(entries: &[ServiceEntry]) -> impl Iterator<Item = &ResourceBlock> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::Platform(p) => Some(&p.entries),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|entry| match entry {
+            BlockEntry::Resource(r) if r.kind.name == "port" => Some(r),
+            _ => None,
+        })
+}
+
 fn inline(p: &Param) -> Option<&[Source]> {
     match p.from.as_slice() {
         [
@@ -841,16 +857,15 @@ impl Checker {
                         );
                     }
                     let mut ports: Vec<String> = Vec::new();
-                    for e in entries {
-                        if let EntryKind::Port { name: port, .. } = &e.kind {
-                            if ports.contains(&port.name) {
-                                self.error(
-                                    port.span.clone(),
-                                    format!("`{}` already has a port `{}`", name.name, port.name),
-                                );
-                            }
-                            ports.push(port.name.clone());
+                    for r in port_resources(entries) {
+                        let port = &r.name;
+                        if ports.contains(&port.name) {
+                            self.error(
+                                port.span.clone(),
+                                format!("`{}` already has a port `{}`", name.name, port.name),
+                            );
                         }
+                        ports.push(port.name.clone());
                     }
                     self.services.push((name.name.clone(), ports));
                 }
@@ -999,7 +1014,7 @@ impl Checker {
         if services.is_empty() {
             self.error(
                 0..0,
-                "a specification needs a `service` block, such as `service my_service { image = \"…\" port api = 8080 }`",
+                "a specification needs a `service` block, such as `service my_service { image = \"…\" platform server { port api = 8080 } }`",
             );
         }
         let portless: Vec<bool> = self.services.iter().map(|(_, p)| p.is_empty()).collect();
@@ -1008,7 +1023,7 @@ impl Checker {
                 self.error(
                     span.clone(),
                     format!(
-                        "`{}` declares no port, so no request can reach it; add `port <name> = <number>`",
+                        "`{}` declares no port, so no request can reach it; add one to its platform, as in `platform server {{ port api = 8080 }}`",
                         service.name
                     ),
                 );
@@ -1319,44 +1334,50 @@ impl Checker {
             memory_limit: None,
         };
         // Ports first, so that `command` and `env` can refer to them wherever they are written.
-        for e in entries {
-            if let EntryKind::Port { name: port, number } = &e.kind {
-                // Its name is declared even when its number is wrong, so that its uses are not reported as
-                // well.
-                let n = match number.kind {
-                    ExprKind::Num(n) if (1..=65535).contains(&n) => n as u16,
-                    ExprKind::Num(_) => {
-                        self.error(number.span.clone(), "a port number is between 1 and 65535");
-                        continue;
-                    }
-                    _ => {
-                        self.error(
-                            number.span.clone(),
-                            format!(
-                                "`port {}` needs a number, such as `port {} = 8080`",
-                                port.name, port.name
-                            ),
-                        );
-                        continue;
-                    }
-                };
-                if !config.ports.is_empty() {
-                    self.error(
-                        port.span.clone(),
-                        "only one port per service is supported for now",
-                    );
+        for r in port_resources(entries) {
+            let port = &r.name;
+            let Some(number) = &r.value else {
+                self.error(
+                    port.span.clone(),
+                    format!(
+                        "`port {}` needs a number, such as `port {} = 8080`",
+                        port.name, port.name
+                    ),
+                );
+                continue;
+            };
+            // Its name is declared even when its number is wrong, so that its uses are not reported as
+            // well.
+            let n = match number.kind {
+                ExprKind::Num(n) if (1..=65535).contains(&n) => n as u16,
+                ExprKind::Num(_) => {
+                    self.error(number.span.clone(), "a port number is between 1 and 65535");
+                    continue;
                 }
-                config.ports.push((port.name.clone(), n));
+                _ => {
+                    self.error(
+                        number.span.clone(),
+                        format!(
+                            "`port {}` needs a number, such as `port {} = 8080`",
+                            port.name, port.name
+                        ),
+                    );
+                    continue;
+                }
+            };
+            if !config.ports.is_empty() {
+                self.error(
+                    port.span.clone(),
+                    "only one port per service is supported for now",
+                );
             }
+            config.ports.push((port.name.clone(), n));
         }
         let mut seen: Vec<&str> = Vec::new();
         let mut env_names: Vec<&str> = Vec::new();
         for e in entries {
             let word = e.kind.word();
-            if !matches!(
-                e.kind,
-                EntryKind::Layer { .. } | EntryKind::Env { .. } | EntryKind::Port { .. }
-            ) {
+            if !matches!(e.kind, EntryKind::Layer { .. } | EntryKind::Env { .. }) {
                 if seen.contains(&word) {
                     self.error(
                         e.span.clone(),
@@ -1413,7 +1434,7 @@ impl Checker {
                         config.env.push((name.name.clone(), t));
                     }
                 }
-                EntryKind::Port { .. } => {}
+                EntryKind::Platform(p) => self.platform(p),
                 EntryKind::ReadyTimeout(v) => match v.kind {
                     ExprKind::Duration(n, unit) => {
                         config.ready_timeout = std::time::Duration::from_millis(n * unit.millis());
@@ -1435,6 +1456,15 @@ impl Checker {
                 },
             }
         }
+        if !seen.contains(&"platform") {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "`{}` needs a `platform`, such as `platform server {{ port api = 8080 }}` for a service that listens on a port (ADR 0043)",
+                    name.name
+                ),
+            );
+        }
         if config.image.is_empty() && !seen.contains(&"image") {
             self.error(
                 name.span.clone(),
@@ -1446,6 +1476,45 @@ impl Checker {
         }
         self.current_service = None;
         config
+    }
+
+    /// Checks a `platform` block's settings and resources against its platform's declaration (ADR 0043). The
+    /// ports of `server` are collected with the service's setup.
+    fn platform(&mut self, p: &Platform) {
+        match p.name.name.as_str() {
+            "server" => {}
+            "lambda" => {
+                self.error(
+                    p.name.span.clone(),
+                    "the `lambda` platform is not supported yet; ADR 0043 adds it after `server`",
+                );
+                return;
+            }
+            other => {
+                self.error(
+                    p.name.span.clone(),
+                    format!("`{other}` is not a platform; the platforms are `server` and `lambda`"),
+                );
+                return;
+            }
+        }
+        for entry in &p.entries {
+            match entry {
+                BlockEntry::Setting(line) => self.error(
+                    line.name.span.clone(),
+                    format!("`server` has no settings; `{}` is not one", line.name.name),
+                ),
+                BlockEntry::Resource(r) if r.kind.name != "port" => self.error(
+                    r.kind.span.clone(),
+                    format!(
+                        "`{}` is not a kind of resource of `server`; its resources are `port`",
+                        r.kind.name
+                    ),
+                ),
+                // A port's number is checked with the service's setup.
+                BlockEntry::Resource(_) => {}
+            }
+        }
     }
 
     /// The names of a service's ports, by the service's name.
@@ -2995,8 +3064,8 @@ impl Checker {
         let mut resources = Vec::new();
         for entry in &d.entries {
             match entry {
-                DependencyEntry::Setting(line) => lines.push(line),
-                DependencyEntry::Resource(r) => {
+                BlockEntry::Setting(line) => lines.push(line),
+                BlockEntry::Resource(r) => {
                     let Some(kind) = decl.resource(&r.kind.name) else {
                         let kinds: Vec<&str> = decl.resources.iter().map(|k| k.name).collect();
                         self.error(
@@ -3018,6 +3087,16 @@ impl Checker {
                         self.error(
                             r.name.span.clone(),
                             format!("`{}` already has a resource `{}`", name.name, r.name.name),
+                        );
+                        continue;
+                    }
+                    if let Some(v) = &r.value {
+                        self.error(
+                            v.span.clone(),
+                            format!(
+                                "a {} is not given by one value; its settings go in `{{ … }}`",
+                                kind.name
+                            ),
                         );
                         continue;
                     }

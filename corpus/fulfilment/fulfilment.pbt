@@ -11,8 +11,11 @@ service fulfilment {
   env AWS_SECRET_ACCESS_KEY = "test"
   env ORDERS_QUEUE_URL = "http://{sqs}/000000000000/orders"
   env SHIPMENTS_QUEUE_URL = "http://{sqs}/000000000000/shipments.fifo"
-  port api = 8080
   ready_timeout = 20s
+
+  platform server {
+    port api = 8080
+  }
 }
 
 // SQS, imitated by the framework: whatever its contract allows is a choice.
