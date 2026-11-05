@@ -193,6 +193,32 @@ pub const FULFILMENT: Entry = Entry {
     },
 };
 
+/// shop: each action as `expected.json` names the request, and orders, whose ids checkout chooses, are
+/// references.
+#[allow(dead_code)]
+pub const SHOP: Entry = Entry {
+    name: "shop",
+    references: &["order"],
+    to_step: |call| {
+        let names: &[(&str, &str)] = &[
+            ("sku", "sku"),
+            ("quantity", "quantity"),
+            ("price", "price"),
+            ("account", "account"),
+            ("balance", "balance"),
+            ("id", "order"),
+        ];
+        let op = match call.action.as_str() {
+            "set_stock" => "stock",
+            "set_balance" => "account",
+            "get_balance" => "get_account",
+            "place" => "order",
+            other => other,
+        };
+        step(op, call, names)
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names

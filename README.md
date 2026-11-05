@@ -21,6 +21,8 @@ observed effect against the specification, and shrinks any failure to a minimal 
 > protocol adapters the framework declares as data
 > ([ADR 0032](docs/adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md),
 > [ADR 0033](docs/adr/0033-graphql-in-the-dsl.md), [ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)).
+> A specification can describe several services that run together, for now as host processes
+> ([ADR 0041](docs/adr/0041-run-several-services-together.md)).
 > Read [`AGENTS.md`](AGENTS.md)
 > before contributing, and check [`docs/adr/`](docs/adr/) for what has been decided.
 
@@ -134,8 +136,9 @@ version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-vers
 ([ADR 0021](docs/adr/0021-effects-in-the-dsl.md)), structured and invalid input for `corpus/orders`
 ([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), resources for `corpus/canvases`
 ([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)), GraphQL for `corpus/projects`
-([ADR 0033](docs/adr/0033-graphql-in-the-dsl.md)), and subscriptions for `corpus/rooms`
-([ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
+([ADR 0033](docs/adr/0033-graphql-in-the-dsl.md)), subscriptions for `corpus/rooms`
+([ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)), and several services for `corpus/shop`
+([ADR 0041](docs/adr/0041-run-several-services-together.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
 
 ### 4. Protocol adapters
 
@@ -185,7 +188,7 @@ corpus/              reference services with planted bugs, the framework's accep
   projects/          projects and tasks over GraphQL (Node, Apollo Server), specified in projects.pbt; its bugs need GraphQL's data and errors
   rooms/             chat rooms over GraphQL (Node, Apollo Server, graphql-ws), specified in rooms.pbt; its bugs show only in subscriptions
   fulfilment/        a warehouse fed by an SQS queue (Node, AWS SDK v3), specified in fulfilment.pbt; its bugs need an imitated queue
-  shop/              three services that call each other (Node and Python); its bugs show only across services, not yet specified
+  shop/              three services that call each other (Node and Python), specified in shop.pbt; its bugs show only across services
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

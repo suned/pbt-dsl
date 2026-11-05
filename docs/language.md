@@ -12,20 +12,22 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 [0033](adr/0033-graphql-in-the-dsl.md) (GraphQL), [0034](adr/0034-graphql-subscriptions-in-the-dsl.md)
 (subscriptions), [0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) and
 [0038](adr/0038-imitated-infrastructure-in-the-dsl.md) (imitated infrastructure) and
-[0039](adr/0039-mark-an-action-s-stimulus-with-do.md) (`do`) and
-[0040](adr/0040-make-the-dsl-s-syntax-consistent.md) (consistent syntax). The examples come from the corpus:
+[0039](adr/0039-mark-an-action-s-stimulus-with-do.md) (`do`),
+[0040](adr/0040-make-the-dsl-s-syntax-consistent.md) (consistent syntax) and
+[0041](adr/0041-run-several-services-together.md) (several services). The examples come from the corpus:
 [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt),
 [`sessions.pbt`](../corpus/sessions/sessions.pbt), [`attachments.pbt`](../corpus/attachments/attachments.pbt),
 [`orders.pbt`](../corpus/orders/orders.pbt), [`canvases.pbt`](../corpus/canvases/canvases.pbt),
-[`projects.pbt`](../corpus/projects/projects.pbt), [`rooms.pbt`](../corpus/rooms/rooms.pbt) and
-[`fulfilment.pbt`](../corpus/fulfilment/fulfilment.pbt).
+[`projects.pbt`](../corpus/projects/projects.pbt), [`rooms.pbt`](../corpus/rooms/rooms.pbt),
+[`fulfilment.pbt`](../corpus/fulfilment/fulfilment.pbt) and [`shop.pbt`](../corpus/shop/shop.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
 
 ## Structure
 
-A file has one `service` block, at most one `protocol` block for each protocol (see
+A file has one or more `service` blocks (see [Several services](#several-services)), at most one
+`protocol` block for each protocol (see
 [Protocols](#protocols)), any number of `dependency` blocks (see
 [Imitated infrastructure](#imitated-infrastructure)), and any number of `state`, `random`, `action` and
 `invariant` declarations, in any order. An `expect` line stands only in an action. Comments start with
@@ -76,6 +78,54 @@ dependency, as in `"http://{sqs}"`, which stands for where the service reaches i
 [Imitated infrastructure](#imitated-infrastructure)). With
 `pbt run --no-isolation`, the command runs on the host; a `workdir` inside a layer's path is that layer's
 directory there.
+
+### Several services
+
+A specification may declare several services, which run together: a system of a team's own services
+that call each other ([ADR 0041](adr/0041-run-several-services-together.md)). Each has its own `service`
+block, with its own image, command and ports, and the model describes the system they make up. The
+examples are from [`shop.pbt`](../corpus/shop/shop.pbt).
+
+```text
+service checkout {
+  …
+  command = ["node", "server.js", "--port", "{api}", "--inventory", "http://{inventory.api}", "--payments", "http://{payments.api}"]
+  port api = 8080
+}
+
+service inventory {
+  …
+  port api = 8080
+}
+
+action place(account from accounts, sku from skus, quantity from quantities) {
+  do http POST "/orders" to checkout.api with
+    body {"account": account, "sku": sku, "quantity": quantity}
+  …
+}
+
+action get_stock(sku from skus) {
+  do http GET "/stock/{sku}" to inventory.api
+  …
+}
+```
+
+- **Names.** Every service has a name of its own, and no dependency has the same name. A port's name
+  belongs to its service: two services may each have an `api`.
+- **`{<service>.<port>}`** in `command` and `env` stands for the address at which that port of that service
+  is reached, `<host>:<port>`, as `{<dependency>}` does for a dependency. Without isolation it is
+  `127.0.0.1` and the port the service listens on. `{api}` alone, in a service's own block, is still the
+  number it listens on.
+- **Every action** acts on any service: its `do` line names the service and port, as every request line
+  does.
+- **Traffic between the services is not an effect.** The specification describes the system from outside:
+  no line states the calls one service makes to another, and none is needed. A rule that a call from
+  `checkout` to `inventory` makes still has no effect line for it.
+- **Running them.** For now, several services run only without isolation: `pbt run --no-isolation
+  --free-ports` starts each as a host process on a port of its own, one after another and in no order
+  they may rely on, and a test case's services are all ready before it starts. Without `--free-ports`,
+  two services that listen on the same number are refused. In a VM, each service will run in its own,
+  with the framework as the network between them (ADR 0041); `pbt run` without `--no-isolation` says so.
 
 ## State
 

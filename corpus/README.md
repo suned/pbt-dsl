@@ -74,8 +74,8 @@ step says. The imitation runs on the host, so its bugs are caught with plain pro
 `delete-before-send`, `failed-entries-ignored` and `skip-seen-messages`, need calls that fail, which wait
 for the record on faults; the acceptance tests leave them out.
 
-`shop` is not yet specified. It is the target for running several services together
-([ADR 0041](../docs/adr/0041-run-several-services-together.md)): checkout, in Node, takes orders
+`shop` runs several services together ([ADR 0041](../docs/adr/0041-run-several-services-together.md)),
+specified in `shop.pbt`: checkout, in Node, takes orders
 and calls inventory and payments, in Python, over HTTP, each with only its standard library and each in a
 directory of its own. Every one of its bugs is invisible from any one service's interface: each shows only
 in a service other than the one the request went to (stock still reserved after a refused order, a balance
@@ -83,8 +83,9 @@ refunded twice), or lives in a part of a service that only another service calls
 oversells, a charge that equals the balance declined). Every service accepts every variant of the entry,
 and a bug is a branch in the service it belongs to. One bug, `retry-new-key`, needs the network between
 checkout and payments to lose an answer after payments applied the charge, which waits for the record on
-faults. Its self-check runs the three services as processes, with a proxy between checkout and payments
-that loses that answer when a step says so.
+faults; the acceptance tests leave it out. For now several services run only as host processes, so its
+bugs are caught with plain processes, and it has no VM test yet. Its self-check runs the three services as
+processes, with a proxy between checkout and payments that loses that answer when a step says so.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

@@ -1,5 +1,5 @@
-//! Setting up the service a specification describes (ADR 0013): in a VM from its image, or as a host
-//! process without isolation.
+//! Setting up the services a specification describes (ADR 0013, 0041): in a VM from its image, or as host
+//! processes without isolation.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,31 +34,35 @@ pub struct SetupFailure(pub String);
 
 static NEXT_SNAPSHOT: AtomicUsize = AtomicUsize::new(0);
 
-/// Prepares the service and returns a factory that gives a fresh, ready service for each test case.
+/// Prepares the services and returns a factory that gives fresh, ready services for each test case.
 pub fn sut_factory<'a>(
     spec: &'a Spec,
     dir: &Path,
     options: &RunOptions,
 ) -> Result<(Factory<'a>, Setup), SetupError> {
-    let service = spec.service().clone();
-    let Some(&(_, port)) = service.ports.first() else {
-        return Err(SetupError::Spec(format!(
-            "`{}` declares no port",
-            service.name
-        )));
-    };
+    let services = spec.services().to_vec();
+    for service in &services {
+        if service.ports.is_empty() {
+            return Err(SetupError::Spec(format!(
+                "`{}` declares no port",
+                service.name
+            )));
+        }
+    }
     if options.free_ports && !options.no_isolation {
         return Err(SetupError::Spec(
             "--free-ports only applies with --no-isolation".into(),
         ));
     }
+    let name = spec.name();
     if options.no_isolation && spec.uses_time() {
         return Err(SetupError::Spec(format!(
-            "`{}` uses time (`now`), which needs the service's clock; run it without --no-isolation",
-            service.name
+            "`{name}` uses time (`now`), which needs the service's clock; run it without --no-isolation"
         )));
     }
-    if options.no_isolation && service.memory_limit.is_some() {
+    if options.no_isolation
+        && let Some(service) = services.iter().find(|s| s.memory_limit.is_some())
+    {
         return Err(SetupError::Spec(format!(
             "`{}` sets a `memory_limit`, which needs a VM to enforce; run it without --no-isolation",
             service.name
@@ -66,84 +70,140 @@ pub fn sut_factory<'a>(
     }
     if options.no_isolation && spec.uses_effects() {
         return Err(SetupError::Spec(format!(
-            "`{}` expects effects, which need a VM to observe; run it without --no-isolation",
-            service.name
+            "`{name}` expects effects, which need a VM to observe; run it without --no-isolation"
         )));
     }
     if options.no_isolation {
-        process(spec, service, dir, options)
+        processes(spec, services, dir, options)
+    } else if services.len() > 1 {
+        Err(SetupError::Setup(format!(
+            "`{name}` runs several services together, which is not yet possible in VMs (ADR 0041); run it with --no-isolation --free-ports"
+        )))
     } else {
+        let service = services.into_iter().next().expect("checked: a service");
+        let port = service.ports[0].1;
         vm(spec, service, port, dir, options)
     }
 }
 
-fn process<'a>(
+/// Every service as a host process (ADR 0013), each reaching the others at `127.0.0.1` and the port they
+/// listen on (ADR 0041).
+fn processes<'a>(
     spec: &'a Spec,
-    service: ServiceConfig,
+    services: Vec<ServiceConfig>,
     dir: &Path,
     options: &RunOptions,
 ) -> Result<(Factory<'a>, Setup), SetupError> {
-    if service.command.is_none() {
-        return Err(SetupError::Spec(format!(
-            "`{}` has no `command`. Without a VM the service runs as a host process, and the image's own command is not available there",
-            service.name
-        )));
+    let mut cwds = Vec::new();
+    for service in &services {
+        if service.command.is_none() {
+            return Err(SetupError::Spec(format!(
+                "`{}` has no `command`. Without a VM the service runs as a host process, and the image's own command is not available there",
+                service.name
+            )));
+        }
+        if options.free_ports && !service.mentions_ports() {
+            return Err(SetupError::Spec(format!(
+                "--free-ports needs `{}`'s `command` or `env` to use its port by name, such as \"{{{}}}\"",
+                service.name, service.ports[0].0
+            )));
+        }
+        cwds.push(host_workdir(service, dir)?);
     }
-    if options.free_ports && !service.mentions_ports() {
-        return Err(SetupError::Spec(format!(
-            "--free-ports needs `{}`'s `command` or `env` to use its port by name, such as \"{{{}}}\"",
-            service.name, service.ports[0].0
-        )));
+    if !options.free_ports {
+        let mut taken: BTreeMap<u16, &str> = BTreeMap::new();
+        for service in &services {
+            for (_, number) in &service.ports {
+                if let Some(other) = taken.insert(*number, &service.name) {
+                    return Err(SetupError::Spec(format!(
+                        "`{other}` and `{}` both listen on port {number}, which they cannot on one host; run with --free-ports, which chooses a port for each",
+                        service.name
+                    )));
+                }
+            }
+        }
     }
-    let cwd = host_workdir(&service, dir)?;
+    let description = if services.len() > 1 {
+        "no isolation: host processes, one for each service, without effects or clock control"
+    } else {
+        "no isolation: host processes, without effects or clock control"
+    };
     let free_ports = options.free_ports;
     let extra = options.extra_args.clone();
     let factory = move || {
-        let ports: BTreeMap<String, u16> = if free_ports {
-            service
-                .ports
-                .iter()
-                .map(|(name, _)| {
-                    let p = pbt_runner::free_port().unwrap_or_else(|e| {
-                        std::panic::panic_any(SetupFailure(format!("no free port: {e}")))
-                    });
-                    (name.clone(), p)
-                })
-                .collect()
-        } else {
-            service.port_numbers()
-        };
-        // The imitated dependencies listen before the service starts, which may use them at once
+        // Each service's port numbers, by service.
+        let numbers: Vec<BTreeMap<String, u16>> = services
+            .iter()
+            .map(|service| {
+                if !free_ports {
+                    return service.port_numbers();
+                }
+                service
+                    .ports
+                    .iter()
+                    .map(|(name, _)| {
+                        let p = pbt_runner::free_port().unwrap_or_else(|e| {
+                            std::panic::panic_any(SetupFailure(format!("no free port: {e}")))
+                        });
+                        (name.clone(), p)
+                    })
+                    .collect()
+            })
+            .collect();
+        let addresses: BTreeMap<String, String> = services
+            .iter()
+            .zip(&numbers)
+            .flat_map(|(service, ports)| {
+                ports
+                    .iter()
+                    .map(|(port, n)| (format!("{}.{port}", service.name), format!("127.0.0.1:{n}")))
+            })
+            .collect();
+        // The imitated dependencies listen before the services start, which may use them at once
         // (ADR 0038).
         let infra = spec.start_infra().unwrap_or_else(|e| {
             std::panic::panic_any(SetupFailure(format!(
                 "the imitated dependencies could not be started: {e}"
             )))
         });
-        let names = Names {
-            dependencies: infra
-                .as_ref()
-                .map(|i| spec.dependency_addresses(i))
-                .unwrap_or_default(),
-            ports,
-        };
-        let mut argv = service.command(&names).expect("checked above");
-        argv.extend(extra.iter().cloned());
-        let launch = Launch {
-            argv,
-            cwd: cwd.clone(),
-            env: service.env(&names),
-            port: names.ports[&service.ports[0].0],
-            ready_timeout: service.ready_timeout,
-        };
-        let process = Process::start(&launch)
-            .unwrap_or_else(|e| std::panic::panic_any(SetupFailure(e.to_string())));
-        spec.ports_with(Box::new(process), infra)
+        let dependencies = infra
+            .as_ref()
+            .map(|i| spec.dependency_addresses(i))
+            .unwrap_or_default();
+        // Started one after another, in no order the services may rely on (ADR 0041). Those started
+        // before one that fails are stopped as the map is dropped.
+        let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
+        for ((service, ports), cwd) in services.iter().zip(numbers).zip(&cwds) {
+            let names = Names {
+                dependencies: dependencies.clone(),
+                addresses: addresses.clone(),
+                ports,
+            };
+            let mut argv = service.command(&names).expect("checked above");
+            argv.extend(extra.iter().cloned());
+            let launch = Launch {
+                argv,
+                cwd: cwd.clone(),
+                env: service.env(&names),
+                port: names.ports[&service.ports[0].0],
+                ready_timeout: service.ready_timeout,
+            };
+            let process = Process::start(&launch).unwrap_or_else(|e| {
+                let e = if services.len() > 1 {
+                    format!("`{}`: {e}", service.name)
+                } else {
+                    e.to_string()
+                };
+                std::panic::panic_any(SetupFailure(e))
+            });
+            suts.insert(service.name.clone(), Box::new(process));
+        }
+        spec.ports_of(suts, infra)
     };
     Ok((
         Box::new(factory),
         Setup {
-            description: "no isolation: host processes, without effects or clock control".into(),
+            description: description.into(),
         },
     ))
 }
@@ -205,6 +265,15 @@ fn vm<'a>(
     // forwards to its imitation on the host (ADR 0038).
     let names = Names {
         ports: service.port_numbers(),
+        // The service reaches itself by its name (ADR 0041).
+        addresses: service
+            .ports
+            .iter()
+            .map(|(port, n)| {
+                let host = service.name.replace('_', "-");
+                (format!("{}.{port}", service.name), format!("{host}:{n}"))
+            })
+            .collect(),
         dependencies: spec
             .dependencies()
             .iter()

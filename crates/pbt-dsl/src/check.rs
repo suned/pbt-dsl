@@ -18,8 +18,9 @@ use crate::value::Value;
 /// A checked specification.
 #[derive(Debug, Clone)]
 pub struct Program {
-    pub service: ServiceConfig,
-    /// The service's one port (one is supported for now).
+    /// Every service, in the order declared; several run together (ADR 0041).
+    pub services: Vec<ServiceConfig>,
+    /// The first service's port, `<service>.<port>`, for a step without a request of its own.
     pub port: String,
     pub states: Vec<(String, Expr)>,
     pub randoms: Vec<RandomDef>,
@@ -109,17 +110,23 @@ pub struct Template(pub Vec<TemplatePart>);
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplatePart {
     Lit(String),
+    /// One of the service's own ports, by name: the number it listens on.
     Port(String),
     /// The address the service reaches a dependency at, `<host>:<port>` (ADR 0038).
     Dependency(String),
+    /// `{<service>.<port>}`: the address at which a port of a service is reached, `<host>:<port>`
+    /// (ADR 0041).
+    Address(String, String),
 }
 
-/// What the names in `command` and `env` stand for: each port's number, and each dependency's address
-/// (ADR 0038).
+/// What the names in `command` and `env` stand for: each of the service's ports' numbers, each
+/// dependency's address (ADR 0038), and the address of each port of each service, by `<service>.<port>`
+/// (ADR 0041).
 #[derive(Debug, Clone, Default)]
 pub struct Names {
     pub ports: BTreeMap<String, u16>,
     pub dependencies: BTreeMap<String, String>,
+    pub addresses: BTreeMap<String, String>,
 }
 
 impl Template {
@@ -131,6 +138,9 @@ impl Template {
                 TemplatePart::Lit(s) => s.clone(),
                 TemplatePart::Port(name) => names.ports[name].to_string(),
                 TemplatePart::Dependency(name) => names.dependencies[name].clone(),
+                TemplatePart::Address(service, port) => {
+                    names.addresses[&format!("{service}.{port}")].clone()
+                }
             })
             .collect()
     }
@@ -392,9 +402,11 @@ struct Checker {
     random_types: Vec<Ty>,
     /// The `random` definitions with an alternative that failed to check.
     incomplete_randoms: std::collections::BTreeSet<usize>,
-    ports: Vec<String>,
-    /// The name of the `service` block, which a request names with its port (ADR 0040).
-    service_name: Option<String>,
+    /// Each `service` block's name and the names of its ports, which a request names together (ADR 0040,
+    /// 0041).
+    services: Vec<(String, Vec<String>)>,
+    /// The service whose block is being checked, by index in `services`, whose ports `{…}` names alone.
+    current_service: Option<usize>,
     /// The bindings used since the start of the current rule.
     used: std::collections::BTreeSet<String>,
     /// Bindings whose kind is known only once the whole file is checked.
@@ -763,8 +775,7 @@ impl Checker {
     }
 
     fn file(&mut self, file: &File) -> Program {
-        let mut service: Option<(ServiceConfig, Span)> = None;
-        let mut port: Option<String> = None;
+        let mut services: Vec<(ServiceConfig, Span)> = Vec::new();
         let mut seen: BTreeMap<String, &'static str> = BTreeMap::new();
         let mut declare = |c: &mut Checker, name: &Ident, what: &'static str| {
             if let Some(prev) = seen.get(&name.name) {
@@ -807,23 +818,41 @@ impl Checker {
         for item in &file.items {
             match &item.kind {
                 ItemKind::Dependency(_) => {}
+                // Several services run together (ADR 0041). Every block is known before any is checked,
+                // since one's `command` may name another's port.
+                // A service's name is used only with its port, `inventory.api`, so it may be the name of a
+                // state too; not of another service or a dependency (ADR 0041). A second block of the same
+                // name is reported, and not checked.
                 ItemKind::Service { name, entries, .. } => {
-                    if service.is_some() {
+                    if self.services.iter().any(|(n, _)| *n == name.name) {
                         self.error(
                             name.span.clone(),
-                            "a specification describes one service; this is a second `service`",
+                            format!("there is already a service `{}`", name.name),
                         );
                         continue;
                     }
+                    if self.dependency_names.contains(&name.name) {
+                        self.error(
+                            name.span.clone(),
+                            format!(
+                                "`{}` is already a dependency; a service and a dependency need different names",
+                                name.name
+                            ),
+                        );
+                    }
+                    let mut ports: Vec<String> = Vec::new();
                     for e in entries {
-                        if let EntryKind::Port { name, .. } = &e.kind {
-                            declare(self, name, "a port");
+                        if let EntryKind::Port { name: port, .. } = &e.kind {
+                            if ports.contains(&port.name) {
+                                self.error(
+                                    port.span.clone(),
+                                    format!("`{}` already has a port `{}`", name.name, port.name),
+                                );
+                            }
+                            ports.push(port.name.clone());
                         }
                     }
-                    self.service_name = Some(name.name.clone());
-                    let config = self.service(name, entries);
-                    port = self.ports.first().cloned();
-                    service = Some((config, name.span.clone()));
+                    self.services.push((name.name.clone(), ports));
                 }
                 ItemKind::State { name, .. } => {
                     declare(self, name, "a state");
@@ -854,6 +883,16 @@ impl Checker {
                 }
                 ItemKind::Invariant { name, .. } => declare(self, name, "an invariant"),
                 ItemKind::Protocol { name, settings, .. } => self.protocol_block(name, settings),
+            }
+        }
+
+        for item in &file.items {
+            if let ItemKind::Service { name, entries, .. } = &item.kind
+                && let Some(i) = self.services.iter().position(|(n, _)| *n == name.name)
+                && services.len() == i
+            {
+                let config = self.service(i, name, entries);
+                services.push((config, name.span.clone()));
             }
         }
 
@@ -957,36 +996,29 @@ impl Checker {
             }
         }
 
-        let (service, service_span) = service.unwrap_or_else(|| {
+        if services.is_empty() {
             self.error(
                 0..0,
                 "a specification needs a `service` block, such as `service my_service { image = \"…\" port api = 8080 }`",
             );
-            let empty = ServiceConfig {
-                name: String::new(),
-                image: String::new(),
-                layers: Vec::new(),
-                workdir: None,
-                command: None,
-                env: Vec::new(),
-                ports: Vec::new(),
-                ready_timeout: DEFAULT_READY_TIMEOUT,
-                memory_limit: None,
-            };
-            (empty, 0..0)
-        });
-        let port = port.unwrap_or_else(|| {
-            if actions.iter().any(|a| a.request.is_some()) {
+        }
+        let portless: Vec<bool> = self.services.iter().map(|(_, p)| p.is_empty()).collect();
+        for ((service, span), portless) in services.iter().zip(portless) {
+            if portless && actions.iter().any(|a| a.request.is_some()) {
                 self.error(
-                    service_span,
+                    span.clone(),
                     format!(
-                        "`{}` declares no port, so its actions cannot send requests; add `port <name> = <number>`",
+                        "`{}` declares no port, so no request can reach it; add `port <name> = <number>`",
                         service.name
                     ),
                 );
             }
-            String::new()
-        });
+        }
+        let port = services
+            .first()
+            .and_then(|(s, _)| s.ports.first().map(|(p, _)| format!("{}.{p}", s.name)))
+            .unwrap_or_default();
+        let services: Vec<ServiceConfig> = services.into_iter().map(|(s, _)| s).collect();
         let mut destinations: Vec<Destination> = Vec::new();
         for (d, span) in std::mem::take(&mut self.destinations) {
             match destinations
@@ -1012,7 +1044,7 @@ impl Checker {
             })
             .collect();
         Program {
-            service,
+            services,
             port,
             states,
             randoms,
@@ -1272,7 +1304,9 @@ impl Checker {
     }
 
     /// Checks a `service` block and collects the service's setup.
-    fn service(&mut self, name: &Ident, entries: &[ServiceEntry]) -> ServiceConfig {
+    /// Checks the `index`th `service` block.
+    fn service(&mut self, index: usize, name: &Ident, entries: &[ServiceEntry]) -> ServiceConfig {
+        self.current_service = Some(index);
         let mut config = ServiceConfig {
             name: name.name.clone(),
             image: String::new(),
@@ -1287,8 +1321,8 @@ impl Checker {
         // Ports first, so that `command` and `env` can refer to them wherever they are written.
         for e in entries {
             if let EntryKind::Port { name: port, number } = &e.kind {
-                // Declared even when its number is wrong, so that its uses are not reported as well.
-                self.ports.push(port.name.clone());
+                // Its name is declared even when its number is wrong, so that its uses are not reported as
+                // well.
                 let n = match number.kind {
                     ExprKind::Num(n) if (1..=65535).contains(&n) => n as u16,
                     ExprKind::Num(_) => {
@@ -1410,7 +1444,25 @@ impl Checker {
                 ),
             );
         }
+        self.current_service = None;
         config
+    }
+
+    /// The names of a service's ports, by the service's name.
+    fn ports_of(&self, service: &str) -> Option<&[String]> {
+        self.services
+            .iter()
+            .find(|(n, _)| n == service)
+            .map(|(_, ports)| ports.as_slice())
+    }
+
+    /// The first service's name and its first port's, for examples in messages.
+    fn example_port(&self) -> (&str, &str) {
+        self.services
+            .first()
+            .map_or(("<service>", "api"), |(s, ports)| {
+                (s.as_str(), ports.first().map_or("api", String::as_str))
+            })
     }
 
     /// A plain string, without `{…}`.
@@ -1440,28 +1492,30 @@ impl Checker {
         }
     }
 
-    /// A string in `command` or `env`, whose `{…}` parts may only name ports.
+    /// A string in `command` or `env`, whose `{…}` parts may only name the service's own ports, a
+    /// dependency, or a port of a service, `{<service>.<port>}` (ADR 0041).
     fn template(&mut self, e: &Expr) -> Option<Template> {
         let ExprKind::Str(parts) = &e.kind else {
             self.error(e.span.clone(), "expected a string");
             return None;
         };
+        let own: Vec<String> = self
+            .current_service
+            .map(|i| self.services[i].1.clone())
+            .unwrap_or_default();
         let mut out = Vec::new();
         let mut ok = true;
         for p in parts {
             match p {
                 StrPart::Lit(s) => out.push(TemplatePart::Lit(s.clone())),
                 StrPart::Interp(inner) => match &inner.kind {
-                    ExprKind::Name(n) if self.ports.contains(n) => {
-                        out.push(TemplatePart::Port(n.clone()))
-                    }
+                    ExprKind::Name(n) if own.contains(n) => out.push(TemplatePart::Port(n.clone())),
                     // A dependency whose block has a mistake is reported there.
                     ExprKind::Name(n) if self.dependency_names.contains(n) => {
                         out.push(TemplatePart::Dependency(n.clone()))
                     }
                     ExprKind::Name(n) => {
-                        let known = self
-                            .ports
+                        let known = own
                             .iter()
                             .map(|p| format!("`{p}`"))
                             .collect::<Vec<_>>()
@@ -1471,7 +1525,14 @@ impl Checker {
                         } else {
                             format!("the service's ports are {known}")
                         };
-                        let message = if self.dependency_names.is_empty() {
+                        let message = if self.ports_of(n).is_some() {
+                            format!(
+                                "`{n}` is a service; name one of its ports, as in `{{{n}.{}}}`, for the address it is reached at",
+                                self.ports_of(n)
+                                    .and_then(|p| p.first())
+                                    .map_or("api", String::as_str)
+                            )
+                        } else if self.dependency_names.is_empty() {
                             format!("`{n}` is not a port of the service; {hint}")
                         } else {
                             let deps =
@@ -1483,10 +1544,42 @@ impl Checker {
                         self.error(inner.span.clone(), message);
                         ok = false;
                     }
+                    ExprKind::Read(service, port) => match self.ports_of(&service.name) {
+                        Some(ports) if ports.contains(&port.name) => out.push(
+                            TemplatePart::Address(service.name.clone(), port.name.clone()),
+                        ),
+                        Some(ports) => {
+                            let known = ports
+                                .iter()
+                                .map(|p| format!("`{p}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.error(
+                                port.span.clone(),
+                                format!(
+                                    "`{}` is not a port of `{}`; its ports are {known}",
+                                    port.name, service.name
+                                ),
+                            );
+                            ok = false;
+                        }
+                        None => {
+                            let known =
+                                protocol::names(self.services.iter().map(|(n, _)| n.as_str()));
+                            self.error(
+                                service.span.clone(),
+                                format!(
+                                    "`{}` is not a service; the services are {known}",
+                                    service.name
+                                ),
+                            );
+                            ok = false;
+                        }
+                    },
                     _ => {
                         self.error(
                             inner.span.clone(),
-                            "only a port's or a dependency's name can be used inside `{…}` here, such as `{api}`",
+                            "only a port's or a dependency's name can be used inside `{…}` here, such as `{api}`, or a port of a service, such as `{inventory.api}`",
                         );
                         ok = false;
                     }
@@ -2248,9 +2341,10 @@ impl Checker {
             self.error(
                 name.span.clone(),
                 format!(
-                    "`{}` has no `do` line; {what} starts with the one thing it does, such as `do http GET \"/\" to {}.api` or `do clock advance delay`",
+                    "`{}` has no `do` line; {what} starts with the one thing it does, such as `do http GET \"/\" to {}.{}` or `do clock advance delay`",
                     name.name,
-                    self.service_name.as_deref().unwrap_or("<service>")
+                    self.example_port().0,
+                    self.example_port().1,
                 ),
             );
         }
@@ -3550,33 +3644,47 @@ impl Checker {
         scope: &Scope,
         action: &str,
     ) -> Option<(RequestDef, Vec<(String, Shape)>)> {
-        if let Some(service) = &self.service_name
-            && *service != r.service.name
-        {
-            self.error(
-                r.service.span.clone(),
-                format!(
-                    "`{}` is not the service; a request goes to a port of `{service}`, such as `to {service}.{}`",
-                    r.service.name,
-                    self.ports.first().map_or("api", String::as_str)
-                ),
-            );
-        } else if !self.ports.contains(&r.port.name) {
-            let known = self
-                .ports
-                .iter()
-                .map(|p| format!("`{p}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let hint = if known.is_empty() {
-                "the service declares no ports".to_string()
-            } else {
-                format!("the service's ports are {known}")
-            };
-            self.error(
-                r.port.span.clone(),
-                format!("`{}` is not a port of the service; {hint}", r.port.name),
-            );
+        match self.ports_of(&r.service.name) {
+            None => {
+                let message = if self.services.len() == 1 {
+                    let (service, port) = self.example_port();
+                    format!(
+                        "`{}` is not the service; a request goes to a port of `{service}`, such as `to {service}.{port}`",
+                        r.service.name
+                    )
+                } else {
+                    let known = protocol::names(self.services.iter().map(|(n, _)| n.as_str()));
+                    format!(
+                        "`{}` is not a service; a request goes to a port of one of {known}",
+                        r.service.name
+                    )
+                };
+                self.error(r.service.span.clone(), message);
+            }
+            Some(ports) if !ports.contains(&r.port.name) => {
+                let known = ports
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let whose = if self.services.len() == 1 {
+                    "the service".to_string()
+                } else {
+                    format!("`{}`", r.service.name)
+                };
+                let hint = if known.is_empty() {
+                    format!("{whose} declares no ports")
+                } else if self.services.len() == 1 {
+                    format!("the service's ports are {known}")
+                } else {
+                    format!("its ports are {known}")
+                };
+                self.error(
+                    r.port.span.clone(),
+                    format!("`{}` is not a port of {whose}; {hint}", r.port.name),
+                );
+            }
+            Some(_) => {}
         }
         let adapter = protocol::adapter(&r.protocol.name).expect("parsed: a known protocol");
         let decl = adapter.declaration();
@@ -3728,7 +3836,7 @@ impl Checker {
                 head,
                 fields,
                 json,
-                port: r.port.name.clone(),
+                port: format!("{}.{}", r.service.name, r.port.name),
                 opens: checked.opens,
             },
             checked.shapes,

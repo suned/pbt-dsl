@@ -8,6 +8,7 @@ const ACCOUNTS: &str = include_str!("../../../corpus/accounts/accounts.pbt");
 const ATTACHMENTS: &str = include_str!("../../../corpus/attachments/attachments.pbt");
 const ORDERS: &str = include_str!("../../../corpus/orders/orders.pbt");
 const CANVASES: &str = include_str!("../../../corpus/canvases/canvases.pbt");
+const SHOP: &str = include_str!("../../../corpus/shop/shop.pbt");
 
 /// The rendered errors after replacing `from` with `to` in the specification `src`, named `name`.
 fn errors_in(name: &str, src: &str, from: &str, to: &str) -> String {
@@ -31,6 +32,58 @@ fn corpus_specifications_are_correct() {
     Spec::parse("attachments.pbt", ATTACHMENTS).unwrap();
     Spec::parse("orders.pbt", ORDERS).unwrap();
     Spec::parse("canvases.pbt", CANVASES).unwrap();
+    Spec::parse("shop.pbt", SHOP).unwrap();
+}
+
+/// The first line of the error after replacing `from` with `to` in shop.pbt, which has three services
+/// (ADR 0041).
+fn shop_error(from: &str, to: &str) -> String {
+    errors_in("shop.pbt", SHOP, from, to)
+        .lines()
+        .next()
+        .expect("an error")
+        .to_string()
+}
+
+#[test]
+fn several_services_errors() {
+    assert_eq!(
+        shop_error("to inventory.api", "to inventry.api"),
+        "shop.pbt:44:33: error: `inventry` is not a service; a request goes to a port of one of `checkout`, `inventory` and `payments`"
+    );
+    assert_eq!(
+        shop_error("to inventory.api", "to inventory.apii"),
+        "shop.pbt:44:43: error: `apii` is not a port of `inventory`; its ports are `api`"
+    );
+    assert_eq!(
+        shop_error("\"http://{inventory.api}\"", "\"http://{inventry.api}\""),
+        "shop.pbt:7:78: error: `inventry` is not a service; the services are `checkout`, `inventory` and `payments`"
+    );
+    assert_eq!(
+        shop_error("\"http://{inventory.api}\"", "\"http://{inventory.apii}\""),
+        "shop.pbt:7:88: error: `apii` is not a port of `inventory`; its ports are `api`"
+    );
+    assert_eq!(
+        shop_error("\"http://{inventory.api}\"", "\"http://{inventory}\""),
+        "shop.pbt:7:78: error: `inventory` is a service; name one of its ports, as in `{inventory.api}`, for the address it is reached at"
+    );
+    let duplicate = errors_in(
+        "shop.pbt",
+        SHOP,
+        "service payments {",
+        "service inventory {",
+    );
+    assert!(
+        duplicate.contains("error: there is already a service `inventory`"),
+        "{duplicate}"
+    );
+    assert_eq!(
+        shop_error(
+            "  port api = 8080\n}\n\nservice inventory",
+            "  port api = 8080\n  port api = 8081\n}\n\nservice inventory"
+        ),
+        "shop.pbt:9:8: error: `checkout` already has a port `api`"
+    );
 }
 
 /// The first line of each error after replacing `from` with `to` in orders.pbt.

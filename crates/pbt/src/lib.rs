@@ -73,8 +73,13 @@ fn run_code(path: &Path, options: &RunOptions) -> u8 {
         }
     };
     let dir = path.parent().unwrap_or(Path::new("."));
-    let name = spec.service().name.clone();
-    eprintln!("{name}: setting up the service");
+    let name = spec.name();
+    let what = if spec.services().len() > 1 {
+        "services"
+    } else {
+        "service"
+    };
+    eprintln!("{name}: setting up the {what}");
     let (factory, setup) = match sut_factory(&spec, dir, options) {
         Ok(f) => f,
         Err(SetupError::Spec(e)) => {

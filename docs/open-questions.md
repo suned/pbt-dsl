@@ -162,6 +162,13 @@ starting points, not recommendations.
   until then. `fulfilment`'s `duplicate-reserve` stops the same way when it is found through an order
   placed twice: one placement's line names a second SKU, whose stock is a step of its own, and removing
   that step would need the line's SKU changed and the first SKU's stock raised at once. A time bound over a sum of sizes would stall the same way.
+  `shop`'s `oversell` stops the same way: found with two units in stock, an order for one and then one for
+  two, it would need the stock and the second order lowered at once to reach one unit and two orders for
+  one. Its `charge-unit-price` shows a related stall:
+  found at a later `get_balance`, it cannot reach its smallest case, which fails at the order itself,
+  because shrinking keeps only cases that fail the same check
+  ([ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md)), and the balance that
+  would move the failure there is the next value down.
 - **Deleting a step that a later value refers to.** An `earlier` value is drawn as an index into the values
   drawn so far, so deleting the step that drew one shifts what later choices mean: deleting
   `delete-keeps-pixels`' harmless first step, a `fill` of a canvas that does not exist, turned the steps
