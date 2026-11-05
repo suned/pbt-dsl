@@ -1,6 +1,6 @@
 # 0040. Make the DSL's syntax consistent
 
-- **Status:** Accepted
+- **Status:** Accepted; `where` after the `any` it constrains, by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md)
 - **Date:** 2026-11-04
 - **Deciders:** project owner
 - **Related:** [0012](0012-syntax-of-the-dsl-version-1.md),

@@ -76,5 +76,6 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0037](0037-imitate-infrastructure-through-an-interface-users-can-implement.md) | Imitate infrastructure through an interface users can implement | Accepted; amended by [0038](0038-imitated-infrastructure-in-the-dsl.md) |
 | [0038](0038-imitated-infrastructure-in-the-dsl.md) | Imitated infrastructure in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0039](0039-mark-an-action-s-stimulus-with-do.md) | Mark an action's stimulus with `do` | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
-| [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted |
+| [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted; amended by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) |
 | [0041](0041-run-several-services-together.md) | Run several services together | Accepted |
+| [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) | Write a condition on a matched value beside its `any` | Accepted |
