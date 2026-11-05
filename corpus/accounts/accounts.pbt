@@ -23,8 +23,7 @@ action open() {
   do http POST "/accounts" to accounts.api
   expect response with
     status 201,
-    body {"id": any id, "balance": 0}
-  where id > 0 and id not in issued
+    body {"id": any id where id > 0 and id not in issued, "balance": 0}
   afterwards balances[id] becomes 0
   afterwards id in issued
 }

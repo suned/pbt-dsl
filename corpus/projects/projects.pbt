@@ -86,8 +86,14 @@ action create_project(viewer from viewers, name from project_names) {
   """ to projects.api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
   expect response with
     status 200,
-    data {"createProject": {"id": any id, "name": name, "owner": {"name": viewer}, "openTasks": 0}}
-  where id not in issued
+    data {
+      "createProject": {
+        "id": any id where id not in issued,
+        "name": name,
+        "owner": {"name": viewer},
+        "openTasks": 0,
+      },
+    }
   afterwards owner[id] becomes viewer
   afterwards names[id] becomes name
   afterwards open[id] becomes 0
@@ -139,7 +145,7 @@ action add_task(viewer from viewers, project from project_ids, title from titles
       status 200,
       data {
         "addTask": {
-          "id": any id,
+          "id": any id where id not in issued,
           "title": title,
           "done": false,
           "assignee": {"name": assignee, "email": null},
@@ -147,7 +153,6 @@ action add_task(viewer from viewers, project from project_ids, title from titles
         },
       },
       errors [{"path": ["addTask", "assignee", "email"], "extensions": {"code": "FORBIDDEN"}, ...}]
-    where id not in issued
     afterwards tasks[id] becomes {
       "title": title,
       "done": false,
@@ -163,14 +168,13 @@ action add_task(viewer from viewers, project from project_ids, title from titles
       status 200,
       data {
         "addTask": {
-          "id": any id,
+          "id": any id where id not in issued,
           "title": title,
           "done": false,
           "assignee": {"name": viewer, "email": emails[viewer]},
           "project": {"id": project, "openTasks": open[project] + 1},
         },
       }
-    where id not in issued
     afterwards tasks[id] becomes {
       "title": title,
       "done": false,
@@ -186,14 +190,13 @@ action add_task(viewer from viewers, project from project_ids, title from titles
       status 200,
       data {
         "addTask": {
-          "id": any id,
+          "id": any id where id not in issued,
           "title": title,
           "done": false,
           "assignee": {"name": viewer, "email": null},
           "project": {"id": project, "openTasks": open[project] + 1},
         },
       }
-    where id not in issued
     afterwards tasks[id] becomes {
       "title": title,
       "done": false,

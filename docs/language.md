@@ -247,8 +247,8 @@ Besides the response, `expect` lines can state what a request does to files and 
 
 ## Expectations
 
-Every `expect` line is `expect <head> [within <duration>] [with <field> <value>, …] [where <condition>]`:
-its head says what it checks, and a comma only separates the items of a list.
+Every `expect` line is `expect <head> [within <duration>] [with <field> <value>, …]`: its head says what
+it checks, and a comma only separates the items of a list.
 
 `expect response [within <duration>] [with <field> <value>, …]` checks what came back from the action's
 `do` line. An action, or a rule, has at most one, and it may stand anywhere among the rule's `expect`
@@ -283,23 +283,26 @@ expect response with status 200, body {"id": id, "balance": balances[id]}
 
 ### Values from the response
 
-`any <name>` in a pattern matches any value there and gives it a name. `where <condition>` after the
-`expect` line adds a condition the response must meet.
+`any <name>` in a pattern matches any value there and gives it a name. `any <name> where <condition>`
+matches only a value for which the condition holds. The condition runs to the end of the value: the `,`,
+`]` or `}` after it, or the end of the line. In text it works the same way, as in `"/data/{any name where
+name != id}"`, but a condition there cannot contain a string, since none can stand inside `{…}`.
 
 ```text
 action open() {
   do http POST "/accounts" to accounts.api
   expect response with
     status 201,
-    body {"id": any id, "balance": 0}
-  where id > 0 and id not in issued
+    body {"id": any id where id > 0 and id not in issued, "balance": 0}
   afterwards balances[id] becomes 0
   afterwards id in issued
 }
 ```
 
-A bound name can be used in `where` and in the rule's `afterwards` lines. A name bound but never used is
-an error: write the value it must have instead.
+A condition may use every name its line binds, before or after it in the line: the line's conditions are
+checked once the whole line has matched, so a condition on two names can follow either one's `any`. A
+bound name can also be used in the rule's `afterwards` lines. A name bound but never used is an error:
+write the value it must have instead.
 
 ## After an action
 
@@ -656,8 +659,7 @@ action put(key from keys, value from values) {
 | `expect http <METHOD> <path> to "<host>:<port>" [with body <value>]` | HTTP request the service sent |
 | `expect connection to "<host>:<port>" [with contents <value>]` | TCP connection, for a protocol other than HTTP |
 
-Each takes `within <duration>` after its head and `where <condition>` at the end, as every `expect` line
-does.
+Each takes `within <duration>` after its head, as every `expect` line does.
 
 - **Everything the request did.** A rule's `expect` lines are all the request may do. An effect that no
   line accounts for is an `effect` violation, and so is a line that no effect matched. A rule, or an
@@ -681,8 +683,8 @@ does.
   is HTTP or not in the whole specification.
 - **The framework's answers.** To an HTTP request it answers `204 No Content`; on any other connection it
   reads until the service closes its side, and answers nothing.
-- **`where`** after an effect line adds conditions on what it and the response bound. Effect lines see
-  what the response bound, too.
+- **`any <name> where <condition>`** in an effect line's patterns adds a condition, which may use what the
+  line and the response bound. Effect lines see what the response bound, too.
 - **`for each <name> in <collection> [if <condition>] { … }`** repeats the effect lines and `afterwards`
   lines in its braces once for each element that meets the condition, with the element as `name`, such as
   one event for each subscription to a room (see [Subscriptions](#subscriptions)). A repeated line binds
@@ -930,15 +932,19 @@ has one item on each line.
   level below the head, which ends with `with`; a comma follows every field but the last. A value still
   too long breaks in turn, one item on each line, each followed by a comma.
 - The head and `within` are not broken; a `"""…"""` document is written as it is.
-- `where` goes on a line of its own, at the head's indentation, whenever the line breaks, and each
-  condition it joins with `and` to one more line if it is still too long.
+- `any <name> where <condition>` stays whole on its field's line when that fits. Otherwise `where` and its
+  condition go on a line of its own, one level below the field, and if that is still too long, each
+  condition it joins with `and` goes on one more line at that level, starting with `and`.
 - A rule written on one line after `->` that does not fit becomes a block, `-> { … }`.
 
 ```text
 expect response with
   status 201,
-  body {"id": any id, "balance": 0}
-where id > 0 and id not in issued
+  body {
+    "id": any id where id not in placed,
+    "total": any total
+      where total = sum(item["quantity"] * item["unit_price"] for each item in order["items"]),
+  }
 ```
 
 A `random` definition that is too long puts each alternative after

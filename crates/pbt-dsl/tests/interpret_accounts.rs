@@ -240,8 +240,12 @@ fn objects_match_exactly_unless_they_end_with_rest() {
     let (f, _) = failure(ACCOUNTS, Bug::ExtraField);
     assert_eq!(f.violation.check, "open");
 
-    let open = r#"body {"id": any id, "balance": 0}"#;
-    let with_rest = ACCOUNTS.replacen(open, r#"body {"id": any id, "balance": 0, ...}"#, 1);
+    let open = r#"body {"id": any id where id > 0 and id not in issued, "balance": 0}"#;
+    let with_rest = ACCOUNTS.replacen(
+        open,
+        r#"body {"id": any id where id > 0 and id not in issued, "balance": 0, ...}"#,
+        1,
+    );
     let report = run(&with_rest, Bug::ExtraField);
     assert!(
         matches!(report.result, RunResult::Passed { .. }),

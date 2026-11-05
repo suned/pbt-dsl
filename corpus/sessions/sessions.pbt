@@ -35,8 +35,7 @@ action create(ttl from ttls) {
   do http POST "/sessions" to sessions.api with body {"ttl": seconds(ttl)}
   expect response with
     status 201,
-    body {"token": any token, "expires_at": unix_seconds(now + ttl)}
-  where token not in issued
+    body {"token": any token where token not in issued, "expires_at": unix_seconds(now + ttl)}
   afterwards expiry[token] becomes now + ttl
   afterwards lifetime[token] becomes ttl
   afterwards token in issued

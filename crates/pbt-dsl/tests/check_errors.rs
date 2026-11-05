@@ -365,7 +365,7 @@ fn equality_in_a_postcondition() {
             "afterwards balances[id] becomes 0",
             "afterwards balances[id] = 0"
         ),
-        "accounts.pbt:28:14: error: `=` states that two things are equal; to say what `balances[id]` is after the action, write `balances[id] becomes 0`\n   |\n28 |   afterwards balances[id] = 0\n   |              ^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:27:14: error: `=` states that two things are equal; to say what `balances[id]` is after the action, write `balances[id] becomes 0`\n   |\n27 |   afterwards balances[id] = 0\n   |              ^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -376,18 +376,15 @@ fn binding_never_used() {
             "{\"id\": id, \"balance\": balances[id]}",
             "{\"id\": any other, \"balance\": balances[id]}"
         ),
-        "accounts.pbt:34:75: error: `other` is bound but never used; use it in `where` or an `afterwards` line, or write the value it must have\n   |\n34 |   when id in balances -> expect response with status 200, body {\"id\": any other, \"balance\": balances[id]}\n   |                                                                           ^^^^^\n"
+        "accounts.pbt:33:75: error: `other` is bound but never used; use it in `where` or an `afterwards` line, or write the value it must have\n   |\n33 |   when id in balances -> expect response with status 200, body {\"id\": any other, \"balance\": balances[id]}\n   |                                                                           ^^^^^\n"
     );
 }
 
 #[test]
 fn binding_twice() {
     assert_eq!(
-        accounts_errors(
-            "{\"id\": any id, \"balance\": 0}",
-            "{\"id\": any id, \"balance\": any id}"
-        ),
-        "accounts.pbt:26:40: error: `id` is bound twice in this pattern\n   |\n26 |     body {\"id\": any id, \"balance\": any id}\n   |                                        ^^\n"
+        accounts_errors("\"balance\": 0}", "\"balance\": any id}"),
+        "accounts.pbt:26:74: error: `id` is bound twice in this pattern\n   |\n26 |     body {\"id\": any id where id > 0 and id not in issued, \"balance\": any id}\n   |                                                                          ^^\n"
     );
 }
 
@@ -398,7 +395,7 @@ fn any_in_a_request() {
             "with body {\"amount\": amount}",
             "with body {\"amount\": any amount}"
         ),
-        "accounts.pbt:39:78: error: `any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`\n   |\n39 |   do http POST \"/accounts/{id}/deposit\" to accounts.api with body {\"amount\": any amount}\n   |                                                                              ^^^^^^^^^^\n"
+        "accounts.pbt:38:78: error: `any` can only be used in a response's `body` pattern, such as `body {\"id\": any id}`\n   |\n38 |   do http POST \"/accounts/{id}/deposit\" to accounts.api with body {\"amount\": any amount}\n   |                                                                              ^^^^^^^^^^\n"
     );
 }
 
@@ -409,7 +406,7 @@ fn object_as_a_status() {
             "    expect response with status 204\n",
             "    expect response with status {\"a\": 1}\n"
         ),
-        "accounts.pbt:95:33: error: `status` is an integer, but this is an object\n   |\n95 |     expect response with status {\"a\": 1}\n   |                                 ^^^^^^^^\n"
+        "accounts.pbt:94:33: error: `status` is an integer, but this is an object\n   |\n94 |     expect response with status {\"a\": 1}\n   |                                 ^^^^^^^^\n"
     );
 }
 
@@ -431,7 +428,7 @@ fn arithmetic_on_text() {
             "body {\"balance\": balances[id] + amount}",
             "body {\"balance\": balances[id] + \"1\"}"
         ),
-        "accounts.pbt:42:70: error: `+` needs integers, durations or times, but this is text\n   |\n42 |     expect response with status 200, body {\"balance\": balances[id] + \"1\"}\n   |                                                                      ^^^\n"
+        "accounts.pbt:41:70: error: `+` needs integers, durations or times, but this is text\n   |\n41 |     expect response with status 200, body {\"balance\": balances[id] + \"1\"}\n   |                                                                      ^^^\n"
     );
 }
 
@@ -447,7 +444,7 @@ fn one_of_a_random() {
 fn rule_block_without_expect() {
     assert_eq!(
         accounts_errors("    expect response with status 204\n", ""),
-        "accounts.pbt:94:3: error: this rule's block needs an `expect response` line\n   |\n94 |   otherwise               -> {\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:93:3: error: this rule's block needs an `expect response` line\n   |\n93 |   otherwise               -> {\n   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -458,7 +455,7 @@ fn duplicate_json_field() {
             "{\"error\": \"balance_not_zero\"}",
             "{\"error\": \"balance_not_zero\", \"error\": \"x\"}"
         ),
-        "accounts.pbt:93:98: error: the field \"error\" appears twice\n   |\n93 |   when balances[id] != 0  -> expect response with status 409, body {\"error\": \"balance_not_zero\", \"error\": \"x\"}\n   |                                                                                                  ^^^^^^^\n"
+        "accounts.pbt:92:98: error: the field \"error\" appears twice\n   |\n92 |   when balances[id] != 0  -> expect response with status 409, body {\"error\": \"balance_not_zero\", \"error\": \"x\"}\n   |                                                                                                  ^^^^^^^\n"
     );
 }
 
@@ -477,7 +474,7 @@ fn request_in_an_invariant() {
             "  all(balances[id] >= 0 for each id in balances)\n",
             "  do http GET \"/accounts\" to accounts.api\n"
         ),
-        "accounts.pbt:101:3: error: an invariant is checked after every action without disturbing the service, so it cannot send a request; to check the service, write an action: `action no_negative_balance() { … }`\n    |\n101 |   do http GET \"/accounts\" to accounts.api\n    |   ^^\n"
+        "accounts.pbt:100:3: error: an invariant is checked after every action without disturbing the service, so it cannot send a request; to check the service, write an action: `action no_negative_balance() { … }`\n    |\n100 |   do http GET \"/accounts\" to accounts.api\n    |   ^^\n"
     );
 }
 
@@ -488,7 +485,7 @@ fn invariant_line_that_is_not_a_condition() {
             "  all(balances[id] >= 0 for each id in balances)\n",
             "  count(balances)\n"
         ),
-        "accounts.pbt:101:3: error: each line of an invariant needs a condition, but this is an integer\n    |\n101 |   count(balances)\n    |   ^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:100:3: error: each line of an invariant needs a condition, but this is an integer\n    |\n100 |   count(balances)\n    |   ^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -499,7 +496,7 @@ fn for_each_over_an_integer() {
             "for each id in balances) = net",
             "for each id in net) = net"
         ),
-        "accounts.pbt:105:35: error: `for each` needs a map, a set or a list after `in`, but this is an integer\n    |\n105 |   sum(balances[id] for each id in net) = net\n    |                                   ^^^\n"
+        "accounts.pbt:104:35: error: `for each` needs a map, a set or a list after `in`, but this is an integer\n    |\n104 |   sum(balances[id] for each id in net) = net\n    |                                   ^^^\n"
     );
 }
 
@@ -510,7 +507,7 @@ fn for_each_name_already_defined() {
             "all(balances[id] >= 0 for each id in balances)",
             "all(balances[issued] >= 0 for each issued in balances)"
         ),
-        "accounts.pbt:101:38: error: `issued` is already defined; choose another name for each element\n    |\n101 |   all(balances[issued] >= 0 for each issued in balances)\n    |                                      ^^^^^^\n"
+        "accounts.pbt:100:38: error: `issued` is already defined; choose another name for each element\n    |\n100 |   all(balances[issued] >= 0 for each issued in balances)\n    |                                      ^^^^^^\n"
     );
 }
 
@@ -518,7 +515,7 @@ fn for_each_name_already_defined() {
 fn sum_of_a_condition() {
     assert_eq!(
         accounts_errors("sum(balances[id] for each", "sum(balances[id] > 0 for each"),
-        "accounts.pbt:105:7: error: `sum` needs integers, but this is a condition\n    |\n105 |   sum(balances[id] > 0 for each id in balances) = net\n    |       ^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:104:7: error: `sum` needs integers, but this is a condition\n    |\n104 |   sum(balances[id] > 0 for each id in balances) = net\n    |       ^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -526,7 +523,7 @@ fn sum_of_a_condition() {
 fn invariant_false_at_the_start() {
     assert_eq!(
         accounts_errors("state net = 0", "state net = 1"),
-        "accounts.pbt:105:3: error: `balances_add_up` does not hold at the start of a test case, where balances is {}, net is 1\n    |\n105 |   sum(balances[id] for each id in balances) = net\n    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:104:3: error: `balances_add_up` does not hold at the start of a test case, where balances is {}, net is 1\n    |\n104 |   sum(balances[id] for each id in balances) = net\n    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -545,7 +542,7 @@ fn sessions_specification_is_correct() {
 fn a_time_converted_as_a_duration() {
     assert_eq!(
         sessions_errors("unix_seconds(now + ttl)}", "seconds(now + ttl)}"),
-        "sessions.pbt:38:45: error: `seconds` converts a duration, but this is a time; a time is converted with `unix_seconds(now + ttl)`\n   |\n38 |     body {\"token\": any token, \"expires_at\": seconds(now + ttl)}\n   |                                             ^^^^^^^^^^^^^^^^^^\n"
+        "sessions.pbt:38:71: error: `seconds` converts a duration, but this is a time; a time is converted with `unix_seconds(now + ttl)`\n   |\n38 |     body {\"token\": any token where token not in issued, \"expires_at\": seconds(now + ttl)}\n   |                                                                       ^^^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -556,7 +553,7 @@ fn a_time_on_the_wire_without_a_conversion() {
             "{\"expires_at\": unix_seconds(expiry[token])}",
             "{\"expires_at\": expiry[token]}"
         ),
-        "sessions.pbt:56:58: error: this is a time, which has no form on the wire of its own; write the form the service uses, such as `unix_seconds(expiry[token])`\n   |\n56 |     expect response with status 200, body {\"expires_at\": expiry[token]}\n   |                                                          ^^^^^^^^^^^^^\n"
+        "sessions.pbt:55:58: error: this is a time, which has no form on the wire of its own; write the form the service uses, such as `unix_seconds(expiry[token])`\n   |\n55 |     expect response with status 200, body {\"expires_at\": expiry[token]}\n   |                                                          ^^^^^^^^^^^^^\n"
     );
 }
 
@@ -697,7 +694,7 @@ fn an_effect_bound_cannot_read_its_own_line() {
 fn a_bound_may_read_the_response() {
     let src = CANVASES.replacen(
         "expect response within 50ms with status 200, body {\"colour\": colour[name]}",
-        "expect response within 50ms with status 200, body {\"colour\": any c} where c = colour[name]",
+        "expect response within 50ms with status 200, body {\"colour\": any c where c = colour[name]}",
         1,
     );
     assert_ne!(src, CANVASES);
@@ -742,7 +739,7 @@ fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
         (
             r#"expect response with status 200, data {"deleteProject": project}"#,
             r#"expect response with status 200, data {"deleteProject": project, "deleted": true}"#,
-            "projects.pbt:300:70: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
+            "projects.pbt:303:70: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
         ),
         (
             r#"expect response with status 200, data {"me": {"name": viewer, "email": emails[viewer]}}"#,
@@ -815,54 +812,54 @@ fn subscription_mistakes() {
         (
             "expect response within 100ms with subscription new s",
             "expect response with subscription new s",
-            "rooms.pbt:70:26: error: nothing acknowledges a subscription, so this line says how long it may take to come into effect, such as `expect response within 100ms with subscription new s`",
+            "rooms.pbt:69:26: error: nothing acknowledges a subscription, so this line says how long it may take to come into effect, such as `expect response within 100ms with subscription new s`",
         ),
         (
             "expect response within 100ms with subscription new s",
             "expect response within 100ms with subscription any s",
-            "rooms.pbt:70:52: error: a subscription is opened by the response, so it is named with `new`, such as `expect response with subscription new s` (ADR 0040)",
+            "rooms.pbt:69:52: error: a subscription is opened by the response, so it is named with `new`, such as `expect response with subscription new s` (ADR 0040)",
         ),
         (
             "  do graphql close s\n",
             "  do graphql close s\n  expect response with data null\n",
-            "rooms.pbt:164:3: error: `do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+            "rooms.pbt:162:3: error: `do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
         ),
         (
             "action unsubscribe(s from subscriptions) {\n  do graphql close s",
             "action unsubscribe(s from room_ids) {\n  do graphql close s",
-            "rooms.pbt:163:20: error: `do graphql close` ends a subscription, but this is text",
+            "rooms.pbt:161:20: error: `do graphql close` ends a subscription, but this is text",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with dta {"messageChanged": {"id": id, "text": body}}"#,
-            "rooms.pbt:102:43: error: `dta` is not a field of an event; its fields are `data` and `errors`",
+            "rooms.pbt:100:43: error: `dta` is not a field of an event; its fields are `data` and `errors`",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "txt": body}}"#,
-            "rooms.pbt:102:67: error: the document also selects `text` in `data.messageChanged`, so this object never matches; add it, or end it with `...`",
+            "rooms.pbt:100:67: error: the document also selects `text` in `data.messageChanged`, so this object never matches; add it, or end it with `...`",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with data {"messageChanged": {"id": any other, "text": body}}"#,
-            "rooms.pbt:102:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other` with `any`; write the value each must have",
+            "rooms.pbt:100:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other` with `any`; write the value each must have",
         ),
         (
             "    expect response within 100ms with subscription new s\n",
             "    expect response within 100ms with subscription new s\n    expect event on s within 100ms with data {\"messageChanged\": {\"id\": any other, \"text\": \"x\"}}\n",
-            "rooms.pbt:71:76: error: events are checked while later actions run, so an event line cannot bind `other` with `any`; write the value the event must have",
+            "rooms.pbt:70:76: error: events are checked while later actions run, so an event line cannot bind `other` with `any`; write the value the event must have",
         ),
         (
             "expect end on s within 100ms",
             "expect end on room within 100ms",
-            "rooms.pbt:155:21: error: an event is on a subscription, but this is text",
+            "rooms.pbt:153:21: error: an event is on a subscription, but this is text",
         ),
         (
             r#"""" to rooms.api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
   when room not in owner     -> expect response with status 200, data {"room": null}"#,
             r#"""" to rooms.api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
   when room not in owner     -> expect response with status 200, data {"room": null}"#,
-            "rooms.pbt:48:51: error: `init` is sent when a subscription opens; this document is not a subscription",
+            "rooms.pbt:47:51: error: `init` is sent when a subscription opens; this document is not a subscription",
         ),
     ] {
         let lines = rooms_first_lines(from, to);

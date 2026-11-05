@@ -44,9 +44,12 @@ action create(order from orders or invalid orders) {
   otherwise                -> {
     expect response with
       status 201,
-      body {"id": any id, "status": "open", "total": any total}
-    where id not in placed
-      and total = sum(item["quantity"] * item["unit_price"] for each item in order["items"])
+      body {
+        "id": any id where id not in placed,
+        "status": "open",
+        "total": any total
+          where total = sum(item["quantity"] * item["unit_price"] for each item in order["items"]),
+      }
     afterwards placed[id] becomes {...order, "id": id, "status": "open", "total": total}
   }
 }

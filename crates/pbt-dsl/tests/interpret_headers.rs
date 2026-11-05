@@ -34,9 +34,8 @@ fn run(expect: &str) -> RunResult {
 
 #[test]
 fn a_header_that_is_present_matches_whatever_its_case() {
-    let result = run(
-        r#"expect response with status 200, headers {"content-length": "{any n}"} where n = "2""#,
-    );
+    let result =
+        run(r#"expect response with status 200, headers {"content-length": any n where n = "2"}"#);
     assert!(matches!(result, RunResult::Passed { .. }), "{result:?}");
 }
 

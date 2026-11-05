@@ -34,8 +34,7 @@ action create_room(viewer from viewers, name from room_names) {
   """ to rooms.api with variables {"name": name}, headers {"Authorization": "Bearer {viewer}"}
   expect response with
     status 200,
-    data {"createRoom": {"id": any id, "name": name}}
-  where id not in owner
+    data {"createRoom": {"id": any id where id not in owner, "name": name}}
   afterwards owner[id] becomes viewer
 }
 
@@ -96,8 +95,7 @@ action post(viewer from viewers, room from room_ids, body from texts) {
   otherwise                  -> {
     expect response with
       status 200,
-      data {"post": {"id": any id, "text": body}}
-    where id not in room_of
+      data {"post": {"id": any id where id not in room_of, "text": body}}
     for each s in listening if listening[s] = room {
       expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}
     }
