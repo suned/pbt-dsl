@@ -325,7 +325,6 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
                             &format!("{h}expect response"),
                             e.within.as_ref(),
                             &named(&e.fields),
-                            e.where_.as_ref(),
                         );
                         if fits(indent, &one) {
                             out.push_str(&one);
@@ -356,9 +355,7 @@ fn statement(kind: &StmtKind, indent: usize) -> String {
         StmtKind::Request(r) => request(r, indent),
         StmtKind::Close(protocol, h) => format!("do {} close {}", protocol.name, expr(h)),
         StmtKind::Advance(d) => format!("do clock advance {}", expr(d)),
-        StmtKind::Operation(op) => {
-            line(&operation("do ", op), None, &named(&op.with), None, indent)
-        }
+        StmtKind::Operation(op) => line(&operation("do ", op), None, &named(&op.with), indent),
         StmtKind::Expect(e) => response("expect response", e, indent),
         StmtKind::Effect(e) => match &e.each {
             None => effect(e, indent),
@@ -445,18 +442,12 @@ fn request(r: &Request, indent: usize) -> String {
         r.service.name,
         r.port.name
     );
-    line(&head, None, &named(&r.with), None, indent)
+    line(&head, None, &named(&r.with), indent)
 }
 
 /// `expect response` after `head`.
 fn response(head: &str, e: &Expect, indent: usize) -> String {
-    line(
-        head,
-        e.within.as_ref(),
-        &named(&e.fields),
-        e.where_.as_ref(),
-        indent,
-    )
+    line(head, e.within.as_ref(), &named(&e.fields), indent)
 }
 
 /// An effect line (ADR 0021, 0040).
@@ -499,21 +490,14 @@ fn effect(e: &Effect, indent: usize) -> String {
             (format!("expect end on {}", expr(handle)), named(fields))
         }
     };
-    line(&head, e.within.as_ref(), &with, e.where_.as_ref(), indent)
+    line(&head, e.within.as_ref(), &with, indent)
 }
 
-/// A `do` or `expect` line at `indent`: its head, then `within`, the fields after `with` and `where`, each
-/// if it is there. It is one line when it fits. Otherwise, as a call breaks (ADR 0040), the fields go one on
-/// each line below the head, a value still too long is broken in turn, and `where` goes on a line of its
-/// own. The head and `within` are not broken.
-fn line(
-    head: &str,
-    within: Option<&Expr>,
-    with: &[(&str, &Expr)],
-    where_: Option<&Expr>,
-    indent: usize,
-) -> String {
-    let one = one_line(head, within, with, where_);
+/// A `do` or `expect` line at `indent`: its head, then `within` and the fields after `with`, each if it is
+/// there. It is one line when it fits. Otherwise, as a call breaks (ADR 0040), the fields go one on each line
+/// below the head, and a value still too long is broken in turn. The head and `within` are not broken.
+fn line(head: &str, within: Option<&Expr>, with: &[(&str, &Expr)], indent: usize) -> String {
+    let one = one_line(head, within, with);
     if fits_last(indent, &one) {
         return one;
     }
@@ -533,23 +517,11 @@ fn line(
             ));
         }
     }
-    if let Some(w) = where_ {
-        s.push_str(&format!(
-            "\n{}{}",
-            " ".repeat(indent),
-            where_clause(w, indent)
-        ));
-    }
     s
 }
 
 /// A `do` or `expect` line on one line.
-fn one_line(
-    head: &str,
-    within: Option<&Expr>,
-    with: &[(&str, &Expr)],
-    where_: Option<&Expr>,
-) -> String {
+fn one_line(head: &str, within: Option<&Expr>, with: &[(&str, &Expr)]) -> String {
     let mut s = head.to_string();
     if let Some(d) = within {
         s.push_str(&format!(" within {}", expr(d)));
@@ -560,9 +532,6 @@ fn one_line(
             .map(|(n, v)| format!("{n} {}", expr(v)))
             .collect();
         s.push_str(&format!(" with {}", fields.join(", ")));
-    }
-    if let Some(w) = where_ {
-        s.push_str(&format!(" where {}", expr(w)));
     }
     s
 }
@@ -618,12 +587,14 @@ fn fits_last(indent: usize, s: &str) -> bool {
     }
 }
 
-/// `where <condition>` on a line of its own at `indent`. When it is too long, each condition joined by `and`
-/// goes on a line of its own, starting with `and`.
-fn where_clause(w: &Expr, indent: usize) -> String {
+/// `any <name> where <condition>` that does not fit on its line, at `indent` (ADR 0042): `where` and its
+/// condition on a line of its own, one level deeper, and when that is still too long, each condition joined
+/// by `and` on a line of its own at that level, starting with `and`.
+fn any_where(name: &Ident, w: &Expr, indent: usize) -> String {
+    let pad = " ".repeat(indent + 2);
     let one = format!("where {}", expr(w));
-    if fits(indent, &one) {
-        return one;
+    if fits(indent + 2, &format!("{one},")) {
+        return format!("any {}\n{pad}{one}", name.name);
     }
     fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
         match &e.kind {
@@ -636,15 +607,15 @@ fn where_clause(w: &Expr, indent: usize) -> String {
     }
     let mut parts = Vec::new();
     conjuncts(w, &mut parts);
-    if parts.len() == 1 {
-        return one;
-    }
-    let pad = " ".repeat(indent + 2);
     let lines: Vec<String> = parts
         .iter()
         .map(|c| prec_expr(c, BinOp::And.precedence() + 1))
         .collect();
-    format!("where {}", lines.join(&format!("\n{pad}and ")))
+    format!(
+        "any {}\n{pad}where {}",
+        name.name,
+        lines.join(&format!("\n{pad}and "))
+    )
 }
 
 /// A list or an object with one element or field on each line, each followed by a comma, and the closing
@@ -693,6 +664,7 @@ fn broken(e: &Expr, indent: usize) -> String {
             s.push('}');
             s
         }
+        ExprKind::Any(name, Some(w)) => any_where(name, w, indent),
         _ => text_value(e, indent),
     }
 }
@@ -728,6 +700,8 @@ fn precedence(e: &Expr) -> u8 {
         ExprKind::Not(_) => NOT,
         ExprKind::Neg(_) => NEG,
         ExprKind::Num(n) if *n < 0 => NEG,
+        // Its condition runs to the end of the value, so it is in parentheses inside another expression.
+        ExprKind::Any(_, Some(_)) => 0,
         _ => POSTFIX + 1,
     }
 }
@@ -741,7 +715,8 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         ExprKind::EmptyMap => "empty map".into(),
         ExprKind::EmptySet => "empty set".into(),
         ExprKind::Neg(inner) => format!("-{}", prec_expr(inner, NEG)),
-        ExprKind::Any(name) => format!("any {}", name.name),
+        ExprKind::Any(name, None) => format!("any {}", name.name),
+        ExprKind::Any(name, Some(w)) => format!("any {} where {}", name.name, expr(w)),
         ExprKind::New(name) => format!("new {}", name.name),
         ExprKind::Read(dependency, resource) => format!("{}.{}", dependency.name, resource.name),
         ExprKind::Object {
@@ -891,10 +866,10 @@ mod tests {
 
     #[test]
     fn a_long_line_breaks_as_a_call_does() {
-        let src = "action a() {\ndo http GET \"/\" to s.api\nwhen x->expect response within 10ms+1ms*n with status 200 where n>0\notherwise->{\nexpect response within 50ms\nexpect http POST \"/capture\" to \"analytics.test:80\" within 50ms with body {\"event\": \"created\", \"name\": name}\nexpect http POST \"/capture\" to \"analytics.test:80\" within 50ms with body {\"event\": \"canvas_created\", \"name\": name, \"size\": 1, \"colour\": \"#ffffff\"}\nexpect response with status 201, body {\"id\": any id, \"balance\": 0, \"reference\": reference} where id > 0 and id not in issued\n}\nwhen y -> expect response within 50ms with status 404, body {\"error\": \"not_found\", \"detail\": \"there is no such canvas\"}\n}\n";
+        let src = "action a() {\ndo http GET \"/\" to s.api\nwhen x->expect response within 10ms+1ms*n with status any c where c>n\notherwise->{\nexpect response within 50ms\nexpect http POST \"/capture\" to \"analytics.test:80\" within 50ms with body {\"event\": \"created\", \"name\": name}\nexpect http POST \"/capture\" to \"analytics.test:80\" within 50ms with body {\"event\": \"canvas_created\", \"name\": name, \"size\": 1, \"colour\": \"#ffffff\"}\nexpect response with status 201, body {\"id\": any id where id > 0 and id not in issued, \"balance\": 0, \"reference\": reference}\n}\nwhen y -> expect response within 50ms with status 404, body {\"error\": \"not_found\", \"detail\": \"there is no such canvas\"}\n}\n";
         let want = r##"action a() {
   do http GET "/" to s.api
-  when x    -> expect response within 10ms + 1ms * n with status 200 where n > 0
+  when x    -> expect response within 10ms + 1ms * n with status any c where c > n
   otherwise -> {
     expect response within 50ms
     expect http POST "/capture" to "analytics.test:80" within 50ms with
@@ -903,8 +878,7 @@ mod tests {
       body {"event": "canvas_created", "name": name, "size": 1, "colour": "#ffffff"}
     expect response with
       status 201,
-      body {"id": any id, "balance": 0, "reference": reference}
-    where id > 0 and id not in issued
+      body {"id": any id where id > 0 and id not in issued, "balance": 0, "reference": reference}
   }
   when y    -> {
     expect response within 50ms with
@@ -913,6 +887,29 @@ mod tests {
   }
 }
 "##;
+        assert_eq!(fmt(src), want);
+        assert_eq!(fmt(want), want);
+    }
+
+    #[test]
+    fn a_condition_too_long_for_its_value_goes_below_it() {
+        let src = "action a() {\ndo http GET \"/\" to s.api\nexpect response with status 201, body {\"id\": any id where id > 0 and id not in issued and id not in retired and id not in reserved and id not in held_elsewhere, \"total\": any total where total = sum(item[\"quantity\"] * item[\"unit_price\"] for each item in items)}\n}\n";
+        let want = r#"action a() {
+  do http GET "/" to s.api
+  expect response with
+    status 201,
+    body {
+      "id": any id
+        where id > 0
+        and id not in issued
+        and id not in retired
+        and id not in reserved
+        and id not in held_elsewhere,
+      "total": any total
+        where total = sum(item["quantity"] * item["unit_price"] for each item in items),
+    }
+}
+"#;
         assert_eq!(fmt(src), want);
         assert_eq!(fmt(want), want);
     }

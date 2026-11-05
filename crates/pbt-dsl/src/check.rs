@@ -636,7 +636,7 @@ fn is_json(e: &Expr) -> bool {
 
 /// Whether an expression is a string that binds a value with `{any name}`: a text pattern.
 pub(crate) fn binds_in_text(e: &Expr) -> bool {
-    matches!(&e.kind, ExprKind::Str(parts) if parts.iter().any(|p| matches!(p, StrPart::Interp(x) if matches!(x.kind, ExprKind::Any(_)))))
+    matches!(&e.kind, ExprKind::Str(parts) if parts.iter().any(|p| matches!(p, StrPart::Interp(x) if matches!(x.kind, ExprKind::Any(..)))))
 }
 
 /// Whether `e` reads any of `names`.
@@ -3523,7 +3523,7 @@ impl Checker {
                 .find(|f| f.name == field.name)
                 .expect("checked above")
                 .ty;
-            if let ExprKind::Any(id) = &value.kind {
+            if let ExprKind::Any(id, _) = &value.kind {
                 bound.push((id.name.clone(), self.fresh(), id.span.clone()));
             } else {
                 self.imitation_value(ty, value, scope, &format!("`{}`", field.name));
@@ -4030,7 +4030,7 @@ impl Checker {
                 continue;
             }
             // `any <name>` as a field's whole value binds it, with the field's type (ADR 0028).
-            if let ExprKind::Any(id) = &value.kind
+            if let ExprKind::Any(id, _) = &value.kind
                 && field_ty != FieldType::Handle
             {
                 if bound.iter().any(|(n, _, _)| *n == id.name) {
@@ -4058,7 +4058,7 @@ impl Checker {
             }
             match field_ty {
                 FieldType::Handle => {
-                    if !matches!(value.kind, ExprKind::Any(_)) {
+                    if !matches!(value.kind, ExprKind::Any(..)) {
                         self.infer(value, scope);
                     }
                     self.error(
@@ -4136,7 +4136,7 @@ impl Checker {
         };
         for f in fields {
             match &f.value.kind {
-                ExprKind::Any(id) => self.bind_text(id, bound),
+                ExprKind::Any(id, _) => self.bind_text(id, bound),
                 _ if binds_in_text(&f.value) => self.text_pattern(&f.value, scope, bound),
                 _ => {
                     let t = self.infer(&f.value, scope);
@@ -4378,7 +4378,7 @@ impl Checker {
             }
             if is_json(value) {
                 self.json(value, scope, Some(bound));
-            } else if let ExprKind::Any(id) = &value.kind {
+            } else if let ExprKind::Any(id, _) = &value.kind {
                 if bound.iter().any(|(n, _, _)| *n == id.name) {
                     self.error(
                         id.span.clone(),
@@ -4486,7 +4486,7 @@ impl Checker {
         for part in parts {
             match part {
                 StrPart::Interp(x) => match &x.kind {
-                    ExprKind::Any(id) => {
+                    ExprKind::Any(id, _) => {
                         if after_any {
                             self.error(
                                 x.span.clone(),
@@ -4648,7 +4648,7 @@ impl Checker {
             }
             ExprKind::Null => {}
             ExprKind::New(_) => self.error(e.span.clone(), NEW_ONLY_FOR_HANDLES),
-            ExprKind::Any(id) => match bound {
+            ExprKind::Any(id, _) => match bound {
                 Some(bound) => {
                     if bound.iter().any(|(n, _, _)| *n == id.name) {
                         self.error(
@@ -4969,7 +4969,7 @@ impl Checker {
                 let body = self.binder(b, scope, "`for each`");
                 Ty::List(Box::new(body))
             }
-            ExprKind::Any(_) => {
+            ExprKind::Any(..) => {
                 self.error(e.span.clone(), ANY_ONLY_IN_PATTERNS);
                 self.fresh()
             }

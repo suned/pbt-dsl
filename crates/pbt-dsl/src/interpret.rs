@@ -721,7 +721,7 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             .unwrap_or(Value::List(Vec::new())),
         ExprKind::Num(n) => Value::Num(*n),
         ExprKind::Bool(b) => Value::Bool(*b),
-        ExprKind::Any(_) | ExprKind::New(_) => {
+        ExprKind::Any(..) | ExprKind::New(_) => {
             unreachable!("checked: `any` and `new` appear only in patterns and in handles' places")
         }
         ExprKind::Null => Value::Null,
@@ -1068,7 +1068,7 @@ fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
             }
             format!("[{}]", parts.join(", "))
         }
-        ExprKind::Any(_) => "any".into(),
+        ExprKind::Any(..) => "any".into(),
         ExprKind::New(_) => "new".into(),
         // Text that binds with `{any …}`: the values it inserts, and the bindings as written.
         ExprKind::Str(parts) if check::binds_in_text(e) => {
@@ -1077,7 +1077,7 @@ fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
                 match part {
                     StrPart::Lit(s) => text.push_str(s),
                     StrPart::Interp(x) => match &x.kind {
-                        ExprKind::Any(id) => text.push_str(&format!("{{any {}}}", id.name)),
+                        ExprKind::Any(id, _) => text.push_str(&format!("{{any {}}}", id.name)),
                         _ => text.push_str(&eval(x, env)?.to_text()),
                     },
                 }
@@ -1159,7 +1159,7 @@ fn matches(
             true
         }
         ExprKind::Null => actual.is_null(),
-        ExprKind::Any(id) => {
+        ExprKind::Any(id, _) => {
             let kind = kinds
                 .iter()
                 .find(|(n, _)| *n == id.name)
@@ -1189,8 +1189,10 @@ fn show_fields(fields: &[(String, Expr)], env: &Env) -> Result<String, EvalError
     let mut expected = Vec::new();
     for (f, e) in fields {
         let shown = if is_json(e)
-            || matches!(e.kind, ExprKind::Any(_) | ExprKind::New(_) | ExprKind::Null)
-        {
+            || matches!(
+                e.kind,
+                ExprKind::Any(..) | ExprKind::New(_) | ExprKind::Null
+            ) {
             show_pattern(e, env)?
         } else {
             eval(e, env)?.to_string()
@@ -1246,7 +1248,7 @@ fn match_fields(
             observed.push(format!("{f} {actual}"));
             continue;
         }
-        if let ExprKind::Any(id) = &e.kind {
+        if let ExprKind::Any(id, _) = &e.kind {
             bound.push((id.name.clone(), actual.clone()));
             observed.push(format!("{f} {actual}"));
         } else if is_json(e) {
@@ -1325,7 +1327,7 @@ fn match_headers(
             return Ok(false);
         };
         match &f.value.kind {
-            ExprKind::Any(id) => bound.push((id.name.clone(), Value::Text(value.clone()))),
+            ExprKind::Any(id, _) => bound.push((id.name.clone(), Value::Text(value.clone()))),
             ExprKind::Str(parts) if check::binds_in_text(&f.value) => {
                 match match_text(parts, value, env, &|s| s.to_string(), false, false)? {
                     Some(b) => bound.extend(b),
@@ -1364,7 +1366,7 @@ fn match_text(
         match part {
             StrPart::Lit(s) => pieces.push(Piece::Lit(s.clone())),
             StrPart::Interp(e) => match &e.kind {
-                ExprKind::Any(id) => pieces.push(Piece::Any(id.name.clone())),
+                ExprKind::Any(id, _) => pieces.push(Piece::Any(id.name.clone())),
                 _ => pieces.push(Piece::Lit(encode(&eval(e, env)?.to_text()))),
             },
         }
@@ -1699,7 +1701,7 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
             match part {
                 StrPart::Lit(l) => s.push_str(l),
                 StrPart::Interp(e) => match &e.kind {
-                    ExprKind::Any(id) => s.push_str(&format!("{{any {}}}", id.name)),
+                    ExprKind::Any(id, _) => s.push_str(&format!("{{any {}}}", id.name)),
                     _ => s.push_str(&encode(&eval(e, env)?.to_text())),
                 },
             }

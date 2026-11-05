@@ -91,14 +91,13 @@ action place(account from accounts, sku from skus, quantity from quantities) {
     expect response with
       status 201,
       body {
-        "id": any id,
+        "id": any id where id not in orders,
         "account": account,
         "sku": sku,
         "quantity": quantity,
         "amount": quantity * stock[sku]["price"],
         "status": "placed",
       }
-    where id not in orders
     afterwards orders[id] becomes {
       "id": id,
       "account": account,

@@ -38,6 +38,8 @@ pub(crate) struct Parser<'a> {
     services: Vec<String>,
     /// The names of the file's dependencies.
     dependencies: Vec<String>,
+    /// The conditions after `any <name> where` read since the current `expect` line began (ADR 0042).
+    conditions: Vec<Expr>,
 }
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -51,6 +53,7 @@ impl<'a> Parser<'a> {
             imitations: Vec::new(),
             services: Vec::new(),
             dependencies: Vec::new(),
+            conditions: Vec::new(),
         }
     }
 
@@ -911,6 +914,7 @@ impl<'a> Parser<'a> {
 
     /// The line after `expect`.
     fn expectation(&mut self) -> Result<StmtKind> {
+        self.conditions.clear();
         if self.eat_word("response") {
             return Ok(StmtKind::Expect(self.response()?));
         }
@@ -933,8 +937,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `[within <duration>] [with <field> <value>, …] [where <condition>]` after an `expect` line's head
-    /// (ADR 0040).
+    /// `[within <duration>] [with <field> <value>, …]` after an `expect` line's head (ADR 0040), with the
+    /// conditions after the line's `any`s, joined with `and` (ADR 0042).
     #[allow(clippy::type_complexity)]
     fn tail(&mut self) -> Result<(Option<Expr>, Vec<(Ident, Expr)>, Option<Expr>)> {
         if self.peek().tok == Tok::Comma {
@@ -955,11 +959,21 @@ impl<'a> Parser<'a> {
                 "`within` comes after the line's head, before `with`, as in `expect response within 50ms with status 200` (ADR 0040)",
             ));
         }
-        let where_ = if self.eat_word("where") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
+        if self.is_word("where") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "a condition follows the `any` it constrains, as in `\"id\": any id where id > 0` (ADR 0042)",
+            ));
+        }
+        let where_ = std::mem::take(&mut self.conditions)
+            .into_iter()
+            .reduce(|a, b| {
+                let span = a.span.start..b.span.end;
+                Expr {
+                    kind: ExprKind::Binary(BinOp::And, Box::new(a), Box::new(b)),
+                    span,
+                }
+            });
         Ok((within, with, where_))
     }
 
@@ -1411,7 +1425,15 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(w) if w == "any" => {
                 self.next();
-                ExprKind::Any(self.ident("a name for the value")?)
+                let name = self.ident("a name for the value")?;
+                let condition = if self.eat_word("where") {
+                    let c = self.expr()?;
+                    self.conditions.push(c.clone());
+                    Some(Box::new(c))
+                } else {
+                    None
+                };
+                ExprKind::Any(name, condition)
             }
             Tok::Ident(w) if w == "new" => {
                 self.next();
@@ -1542,7 +1564,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses the expression inside a string's `{…}`, which starts at byte `span.start` of the source.
-    fn interpolation(&self, span: Span) -> Result<Expr> {
+    fn interpolation(&mut self, span: Span) -> Result<Expr> {
         let inner = &self.src[span.clone()];
         let shift = |mut d: Diagnostic| {
             d.span = d.span.start + span.start..d.span.end + span.start;
@@ -1567,6 +1589,7 @@ impl<'a> Parser<'a> {
         if p.peek().tok != Tok::Eof {
             return Err(p.unexpected("`}`"));
         }
+        self.conditions.append(&mut p.conditions);
         Ok(e)
     }
 }
@@ -1647,7 +1670,7 @@ mod tests {
         let src = r#"action a(x from xs) {
   do http POST "/a" to s.api with body {"x": x}
   when x > 0 -> {
-    expect response with status 201, body {"id": any id, ...} where id > 0
+    expect response with status 201, body {"id": any id where id > 0, ...}
     afterwards s[id] becomes x
   }
   otherwise -> expect response with status 400
@@ -1667,7 +1690,7 @@ mod tests {
             panic!()
         };
         assert!(*rest);
-        assert!(matches!(fields[0].value.kind, ExprKind::Any(_)));
+        assert!(matches!(fields[0].value.kind, ExprKind::Any(..)));
         assert!(matches!(
             block.stmts[1].kind,
             StmtKind::Afterwards(Post::Becomes(..))
@@ -1746,10 +1769,39 @@ mod tests {
     }
 
     #[test]
+    fn a_condition_follows_its_any_and_the_line_joins_them() {
+        let src = r#"action a() {
+  do http GET "/a" to s.api
+  expect response with status any c where c < 500, body {"lo": any lo where lo <= hi, "hi": any hi}
+}"#;
+        let file = parse(src).unwrap();
+        let ItemKind::Action { body, .. } = &file.items[0].kind else {
+            panic!()
+        };
+        let StmtKind::Expect(e) = &body.stmts[1].kind else {
+            panic!()
+        };
+        assert!(matches!(e.fields[0].1.kind, ExprKind::Any(_, Some(_))));
+        let Some(Expr {
+            kind: ExprKind::Binary(BinOp::And, first, second),
+            ..
+        }) = &e.where_
+        else {
+            panic!("{:?}", e.where_)
+        };
+        assert!(matches!(first.kind, ExprKind::Binary(BinOp::Lt, _, _)));
+        assert!(matches!(second.kind, ExprKind::Binary(BinOp::Le, _, _)));
+
+        let old = "action a() {\n  do http GET \"/a\" to s.api\n  expect response with body {\"id\": any id}\n  where id > 0\n}";
+        let err = parse(old).unwrap_err();
+        assert!(err.message.contains("follows the `any`"), "{}", err.message);
+    }
+
+    #[test]
     fn every_expect_line_has_a_head_and_within_comes_before_with() {
         let src = r#"action a() {
   do http GET "/a" to s.api
-  expect response within 10ms + 1ms * n with status 200, body "" where n > 0
+  expect response within 10ms + 1ms * n with status any c where c > n, body "{any b where b != c}"
   expect http POST "/e" to "h.test:80" within 50ms with body "x"
   expect file created at "/d/x" within 100ms with contents "x"
   expect connection to "h.test:443" within 1s

@@ -262,18 +262,20 @@ pub enum HeadArg {
     Expr(Expr),
 }
 
-/// `expect response [within <duration>] [with <field> <expr>, …] [where <condition>]` (ADR 0040)
+/// `expect response [within <duration>] [with <field> <expr>, …]` (ADR 0040)
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expect {
     pub fields: Vec<(Ident, Expr)>,
     /// The longest the request may take (ADR 0030).
     pub within: Option<Expr>,
+    /// The conditions after the line's `any`s, joined with `and`, which the parser collects (ADR 0042).
     pub where_: Option<Expr>,
 }
 
 /// An `expect` line for something the service does outside its response (ADR 0021), with an optional
-/// bound on when it happens (ADR 0030) and an optional `where` on what its patterns bind. `each` is set by
-/// the checker for a line in a `for each` block, which makes it one line for each element (ADR 0034, 0040).
+/// bound on when it happens (ADR 0030) and the conditions after its patterns' `any`s, joined with `and`
+/// (ADR 0042). `each` is set by the checker for a line in a `for each` block, which makes it one line for
+/// each element (ADR 0034, 0040).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effect {
     pub kind: EffectKind,
@@ -412,8 +414,9 @@ pub enum ExprKind {
         fields: Vec<Field>,
         rest: bool,
     },
-    /// `any <name>` in a response pattern: matches any value and gives it the name.
-    Any(Ident),
+    /// `any <name> [where <condition>]` in a response pattern: matches any value and gives it the name,
+    /// if the condition holds (ADR 0042).
+    Any(Ident, Option<Box<Expr>>),
     /// `new <name>` where a step creates a handle: names the thing created (ADR 0040).
     New(Ident),
     /// `count(<value>)`.
