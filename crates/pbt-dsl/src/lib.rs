@@ -18,7 +18,9 @@ mod value;
 
 pub use check::{EventSourceConfig, LambdaConfig, Names, ServiceConfig, Template, TemplatePart};
 pub use infra::Infra;
-pub use interpret::{Call, Delivery, InfraStep, Model, Ports, Response, START, Spec, SpecMistake};
+pub use interpret::{
+    Call, Delivery, InfraStep, Model, NEW_ENVIRONMENT, Ports, Response, START, Spec, SpecMistake,
+};
 pub use protocol::server;
 pub use value::Value;
 

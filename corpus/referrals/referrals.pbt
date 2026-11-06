@@ -68,8 +68,9 @@ state signups = empty map
 state fills = empty map
 state others = empty set
 
-// Few users, so that referrals, orders and accounts meet. SPEC.md allows any of /[A-Za-z0-9_-]{1,32}/.
-random users = text matching /[a-c]/
+// Two users, so that referrals, orders and accounts meet; every bug needs no more. SPEC.md allows any of
+// /[A-Za-z0-9_-]{1,32}/.
+random users = text matching /[ab]/
 random any_signup = {
   "type": "signed_up",
   "user": text matching /[A-Za-z0-9_-]{1,32}/,

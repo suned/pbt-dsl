@@ -48,9 +48,12 @@ fn status_inferred() {
     common::assert_caught(&REFERRALS, Mode::Process, "status-inferred", 200);
 }
 
+// It needs two users who referred each other, both accounts open, both orders filled, and a new execution
+// environment between the two grants, so it is rare among the cases drawn; with seed 0 it is found after
+// some 1300.
 #[test]
 fn counter_ids() {
-    common::assert_caught(&REFERRALS, Mode::Process, "counter-ids", 2000);
+    common::assert_caught(&REFERRALS, Mode::Process, "counter-ids", 4000);
 }
 
 #[test]

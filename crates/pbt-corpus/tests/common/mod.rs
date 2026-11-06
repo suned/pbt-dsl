@@ -258,7 +258,7 @@ pub const REFERRALS: Entry = Entry {
                 if call
                     .delivery
                     .as_ref()
-                    .is_some_and(|d| d.departures.contains(&"new environment"))
+                    .is_some_and(|d| d.departures.contains(&pbt_dsl::NEW_ENVIRONMENT))
                 {
                     args.insert("cold_start".into(), serde_json::Value::Bool(true));
                 }

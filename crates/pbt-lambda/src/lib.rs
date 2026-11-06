@@ -94,6 +94,8 @@ pub struct Function {
     invocations: AtomicU64,
     /// Environments started, the first included.
     started: AtomicU64,
+    /// The timeouts of the invocations stopped at them since `take_timeouts` was last called.
+    timeouts: Mutex<Vec<Duration>>,
 }
 
 impl Function {
@@ -106,6 +108,7 @@ impl Function {
             environment: Mutex::new(None),
             invocations: AtomicU64::new(0),
             started: AtomicU64::new(0),
+            timeouts: Mutex::new(Vec::new()),
         };
         let environment = function.new_environment_now()?;
         *function.environment.lock().expect("environment") = Some(environment);
@@ -141,10 +144,18 @@ impl Function {
         let id = format!("00000000-0000-4000-8000-{n:012x}");
         let deadline_ms = unix_ms() + self.launch.timeout.as_millis() as i64;
         let outcome = environment.invoke(&id, payload, deadline_ms, self.launch.timeout);
+        if let Outcome::TimedOut(t) = outcome {
+            self.timeouts.lock().expect("timeouts").push(t);
+        }
         if matches!(outcome, Outcome::TimedOut(_) | Outcome::Failed(_)) {
             slot.take();
         }
         outcome
+    }
+
+    /// The timeouts of the invocations stopped at them since the last call, for reports.
+    pub fn take_timeouts(&self) -> Vec<Duration> {
+        std::mem::take(&mut *self.timeouts.lock().expect("timeouts"))
     }
 
     /// Stops the current environment's program, if there is one.

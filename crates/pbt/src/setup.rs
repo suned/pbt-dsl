@@ -249,9 +249,7 @@ fn processes<'a>(
                     );
                     suts.insert(service.name.clone(), Box::new(url));
                 }
-                if !lambda.event_sources.is_empty() {
-                    functions.push((service, function));
-                }
+                functions.push((service, function));
                 continue;
             }
             let launch = Launch {
@@ -265,7 +263,8 @@ fn processes<'a>(
             suts.insert(service.name.clone(), Box::new(process));
         }
         let mut ports = spec.ports_of(suts, infra);
-        // Each event source polls its queue once the function is ready (ADR 0043).
+        // Each function is kept for the platform's choices and reports, and each event source polls its
+        // queue once the function is ready (ADR 0043).
         for (service, function) in functions {
             let lambda = service.lambda.as_ref().expect("a function");
             let pollers = lambda

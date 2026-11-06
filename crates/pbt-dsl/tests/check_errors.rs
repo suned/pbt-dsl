@@ -1144,7 +1144,7 @@ fn lambda_mistakes() {
         (
             "to api.public",
             "to api.publik",
-            "referrals.pbt:101:42: error: `publik` is not a URL of `api`; its URLs are `public`",
+            "referrals.pbt:102:42: error: `publik` is not a URL of `api`; its URLs are `public`",
         ),
     ] {
         assert_eq!(first_line(from, to), want, "{to}");

@@ -142,9 +142,10 @@ in:
   message, unless `report_batch_item_failures` is set and the response lists `batchItemFailures`, when it
   deletes those not listed, and none if one is named by anything but the message id of one of the batch's
   messages. The step ends once the poller waits for messages again, even with messages still in flight.
-  Before a delivery through an event source, the platform may give the function a new execution
-  environment, as Lambda may before any invocation; it is a choice, 0 being none, and a report shows it as
-  `(new environment)`.
+  Before a request to its URL or a delivery through an event source, the platform may give the function a
+  new execution environment, as Lambda may before any invocation; it is a choice, 0 being none, and a
+  report shows it on the step's line as `(new environment)`. An invocation stopped at its timeout during a
+  step is told with what was observed, as ``(`events` was stopped at its timeout of 2s)``.
 
   For now a function runs only with `pbt run --no-isolation`, as a host process, and needs a `url` or an
   `event_source` ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)).
