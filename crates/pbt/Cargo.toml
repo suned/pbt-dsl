@@ -9,6 +9,8 @@ publish.workspace = true
 pbt-dsl = { path = "../pbt-dsl" }
 pbt-image = { path = "../pbt-image" }
 pbt-runner.workspace = true
+pbt-lambda = { path = "../pbt-lambda" }
+pbt-imitation = { path = "../pbt-imitation" }
 pbt-runtime.workspace = true
 pbt-vm = { path = "../pbt-vm" }
 clap = { version = "4", features = ["derive"] }

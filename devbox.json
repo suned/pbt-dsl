@@ -17,6 +17,7 @@
         "npm ci --prefix corpus/projects --no-audit --no-fund",
         "npm ci --prefix corpus/rooms --no-audit --no-fund",
         "npm ci --prefix corpus/fulfilment --no-audit --no-fund",
+        "go -C corpus/referrals build -o bin/ ./...",
         "cargo test --workspace",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
@@ -24,6 +25,7 @@
         "npm ci --prefix corpus/projects --no-audit --no-fund",
         "npm ci --prefix corpus/rooms --no-audit --no-fund",
         "npm ci --prefix corpus/fulfilment --no-audit --no-fund",
+        "go -C corpus/referrals build -o bin/ ./...",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
       "test-virt": [

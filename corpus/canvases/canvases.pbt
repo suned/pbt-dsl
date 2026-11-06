@@ -4,11 +4,14 @@ service canvases {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}", "--analytics", "http://analytics.test/capture"]
-  port api = 8080
   ready_timeout = 10s
   // Python's 12 MiB once ready, 12 MiB for the canvases at full capacity, and 8 MiB for the rest,
   // including the page cache it needs.
   memory_limit = 32MiB
+
+  platform server {
+    port api = 8080
+  }
 }
 
 // The size and the colour of every canvas.

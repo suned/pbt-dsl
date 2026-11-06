@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pbt_runner::{Effect, FileChange, IO_TIMEOUT, Received, Sut};
@@ -43,6 +44,9 @@ pub struct Call {
     now: i64,
     /// For an action that a dependency delivers to, what the imitation chose (ADR 0038).
     pub delivery: Option<Delivery>,
+    /// For a request to a function URL, whether the function starts a new execution environment first,
+    /// as Lambda may before any invocation (ADR 0043).
+    pub new_environment: bool,
 }
 
 /// A delivery an imitation chose when the step was drawn (ADR 0038): the choices it made, which it makes
@@ -51,6 +55,9 @@ pub struct Call {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Delivery {
     choices: Vec<u64>,
+    /// The function an event source invokes with the delivery starts a new execution environment first
+    /// (ADR 0043).
+    new_environment: Option<String>,
     /// The choice points at which the imitation departed from the well-behaved choice, in order, for the
     /// report, such as `redelivery`.
     pub departures: Vec<&'static str>,
@@ -199,6 +206,14 @@ fn refusal(r: Refusal) -> EvalError {
     }
 }
 
+/// How a report names the platform's choice of a new execution environment (ADR 0043).
+pub const NEW_ENVIRONMENT: &str = "new environment";
+
+/// The service of an entry point, `<service>.<port>`.
+fn service_of(port: &str) -> &str {
+    port.split_once('.').map_or(port, |(s, _)| s)
+}
+
 /// Chooses with the test case's choices, and records them, so that the same choices can be made again
 /// when the step runs (ADR 0038).
 struct Recording<'a> {
@@ -273,6 +288,14 @@ pub struct Ports {
     sessions: Sessions,
     /// The imitated dependencies, when the specification has any (ADR 0038).
     infra: Option<Infra>,
+    /// The Lambda functions, by service name, with the pollers of their event sources (ADR 0043).
+    functions: BTreeMap<
+        String,
+        (
+            Arc<pbt_lambda::Function>,
+            Vec<pbt_lambda::event_source::EventSource>,
+        ),
+    >,
 }
 
 /// What a request did: the response's fields, or why there is no response; how long it took; the effects
@@ -297,6 +320,9 @@ pub struct Response {
     pub taken: Instant,
     /// What happened to the imitated dependencies during the step (ADR 0038).
     pub infra: Option<InfraStep>,
+    /// What the Lambda platform did during the step that a report should say, such as an invocation stopped
+    /// at its timeout (ADR 0043).
+    pub platform: Vec<String>,
 }
 
 /// What happened to the imitated dependencies during a step (ADR 0038).
@@ -337,6 +363,7 @@ impl Response {
             events,
             taken: now,
             infra: None,
+            platform: Vec::new(),
         }
     }
 }
@@ -451,6 +478,7 @@ impl Spec {
             by_name: BTreeMap::from([(self.program.port.clone(), sut)]),
             sessions: Sessions::default(),
             infra: None,
+            functions: BTreeMap::new(),
         }
     }
 
@@ -474,7 +502,7 @@ impl Spec {
             .services
             .iter()
             .filter_map(|s| {
-                let (port, _) = s.ports.first()?;
+                let port = s.entry_point()?;
                 let sut = suts
                     .remove(&s.name)
                     .expect("a running service for every service");
@@ -485,7 +513,31 @@ impl Spec {
             by_name,
             sessions: Sessions::default(),
             infra,
+            functions: BTreeMap::new(),
         }
+    }
+
+    /// Adds a Lambda function, with the pollers of its event sources, each by the dependency it reads
+    /// (ADR 0043). A step on that dependency is over once the function's pollers wait for messages again.
+    pub fn add_function(
+        &self,
+        ports: &mut Ports,
+        service: &str,
+        function: Arc<pbt_lambda::Function>,
+        pollers: Vec<(String, pbt_lambda::event_source::EventSource)>,
+    ) {
+        let mut kept = Vec::new();
+        for (dependency, poller) in pollers {
+            let infra = ports
+                .infra
+                .as_ref()
+                .expect("an event source reads an imitated dependency");
+            infra.add_consumer(self.dependency_index(&dependency), poller.waiting_flag());
+            kept.push(poller);
+        }
+        ports
+            .functions
+            .insert(service.to_string(), (function, kept));
     }
 
     /// Starts the imitated dependencies for a test case, before the service, which finds them at the
@@ -2015,313 +2067,55 @@ impl StateMachine for Spec {
                 args = draw_args(c);
             }
         }
+        // A request to a function URL may find the function in a new execution environment, as Lambda may
+        // give it one before any invocation (ADR 0043).
+        let new_environment = action
+            .request
+            .as_ref()
+            .is_some_and(|r| self.is_function(service_of(&r.port)))
+            && c.draw(1) == 1;
         Some(Call {
             action: action.name.clone(),
             args,
             index,
             now,
             delivery: None,
+            new_environment,
         })
     }
 
     fn run(&self, ports: &mut Ports, model: &Model, call: &Call) -> Response {
-        let action = self.action(call);
-        if let Some(infra) = &ports.infra {
-            infra.advance(call.now);
+        if call.new_environment
+            && let Some(service) = self
+                .action(call)
+                .request
+                .as_ref()
+                .map(|r| service_of(&r.port))
+            && let Some((function, _)) = ports.functions.get(service)
+        {
+            function.new_environment();
         }
-        if let Some(op) = &action.operation {
-            return self.run_operation(ports, model, call, action, op);
-        }
-        // An action without a request changes only the model's `now`, and the imitations' clocks with it.
-        if action.request.is_none() && action.close.is_none() {
-            let mut response = Response::without_request(ports.sessions.take());
-            if let Some(infra) = &ports.infra {
-                let env = Env {
-                    args: &call.args,
-                    bindings: &[],
-                    state: &model.state,
-                    defs: &self.program.randoms,
-                    members: Some(&model.members),
-                };
-                for u in &action.updates {
-                    if let Update::Set(x, e) = u
-                        && x == NOW
-                        && let Ok(Value::Time(t)) = eval(e, &env)
-                    {
-                        infra.advance(t);
-                    }
-                }
-                let start = Instant::now();
-                response.infra = Some(self.infra_step(
-                    infra,
-                    start + IO_TIMEOUT,
-                    IO_TIMEOUT,
-                    Vec::new(),
-                    None,
-                    &[],
+        let mut response = self.run_step(ports, model, call);
+        // An invocation stopped at its timeout is told on the step's line (ADR 0043).
+        for (name, (function, _)) in &ports.functions {
+            for timeout in function.take_timeouts() {
+                response.platform.push(format!(
+                    "`{name}` was stopped at its timeout of {}",
+                    value::duration(timeout.as_millis() as i64)
                 ));
             }
-            return response;
         }
-        // Requests are built from the arguments only; the checker rejects state in a request.
-        let no_state = BTreeMap::new();
-        let args_env = Env {
-            args: &call.args,
-            bindings: &[],
-            state: &no_state,
-            defs: &self.program.randoms,
-            members: None,
-        };
-
-        // The rule that applies is known before the request is sent, and so is its bound, unless the bound
-        // reads the response. The framework waits that long and no longer (ADR 0030); for an opening, that
-        // long for the session to come into effect (ADR 0034). A mistake in the specification found here is
-        // reported by `check`, which finds it again.
-        let env = Env {
-            args: &call.args,
-            bindings: &[],
-            state: &model.state,
-            defs: &self.program.randoms,
-            members: Some(&model.members),
-        };
-        let rule = rule(action, &env).ok();
-        let limit = rule
-            .filter(|r| !r.within_reads_response)
-            .and_then(|r| r.within.as_ref())
-            .and_then(|d| positive(d, &env).ok())
-            .unwrap_or(IO_TIMEOUT);
-
-        let port = action
-            .request
-            .as_ref()
-            .map_or(&self.program.port, |r| &r.port);
-        let Ports {
-            by_name,
-            sessions,
-            infra,
-        } = ports;
-        let sut = by_name.get_mut(port).expect("checked: a port");
-        let mut start = Instant::now();
-        let fields = match (&action.request, &action.close) {
-            (_, Some(h)) => {
-                let handle = eval(h, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
-                sessions.close(&handle);
-                Ok(Vec::new())
-            }
-            (Some(req), None) => {
-                let args =
-                    request_args(req, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
-                match sut.set_clock(call.now) {
-                    Err(e) => Err(NoResponse::Failed(format!(
-                        "the service's clock could not be set: {e}"
-                    ))),
-                    Ok(()) => match sut.connect() {
-                        Err(e) => Err(NoResponse::Failed(e.to_string())),
-                        Ok(stream) if req.opens => {
-                            start = Instant::now();
-                            self.open(sessions, stream, req, &args, start + limit)
-                        }
-                        Ok(mut stream) => {
-                            start = Instant::now();
-                            exchange(
-                                &mut *stream,
-                                &req.protocol,
-                                &args,
-                                &self.program.settings,
-                                start + limit,
-                            )
-                            .map_err(|e| {
-                                if start.elapsed() >= limit {
-                                    NoResponse::TimedOut(limit)
-                                } else {
-                                    NoResponse::Failed(e)
-                                }
-                            })
-                        }
-                    },
-                }
-            }
-            (None, None) => unreachable!("an action with a request or a `close`"),
-        };
-        let elapsed = start.elapsed();
-
-        // Event lines are judged in windows, while later actions run, so the action does not wait for them
-        // (ADR 0036).
-        let defs: Vec<&EffectDef> = rule
-            .map(|r| {
-                r.effects
-                    .iter()
-                    .chain(&action.effects)
-                    .filter(|d| !is_event(d) && !is_dependency(d))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // The effect lines with a bound may be matched after the response, until their bound has passed.
-        // Their bounds, and what they match, may read the response's bindings. A wrong response is reported
-        // before any effect, so there is nothing to wait for then.
-        let bound = match (rule, &fields) {
-            (Some(r), Ok(f)) => {
-                match match_fields(&r.fields, &r.bindings, f, self.fields_of(action), &env) {
-                    Ok((true, _, bound)) => Some(bound),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let lines = match &bound {
-            Some(b) => expand(&defs, &env.with(b)).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let mut matched = vec![None; lines.len()];
-        let effects = (|| {
-            let waits = lines.iter().any(|l| l.def.within.is_some());
-            let bound = bound.as_deref().unwrap_or_default();
-            let env = env.with(bound);
-            let deadlines: Vec<Option<Instant>> = lines
-                .iter()
-                .map(|l| {
-                    let d = l.with(&env, |env| positive(l.def.within.as_ref()?, env).ok())?;
-                    Some(start + d)
-                })
-                .collect();
-            // When each line first matched: an outbound request's or an event's own time, or the time of the
-            // check that saw a file so.
-            let note = |seen: &[Observed], checked: Instant, matched: &mut [Option<Duration>]| {
-                for (i, line) in lines.iter().enumerate() {
-                    if deadlines[i].is_none() || matched[i].is_some() {
-                        continue;
-                    }
-                    for o in seen {
-                        if effect_matches(line, o, &env, &rule.expect("bound").bindings)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                        {
-                            let t = o.at().unwrap_or(checked).saturating_duration_since(start);
-                            matched[i] = Some(matched[i].map_or(t, |m: Duration| m.min(t)));
-                        }
-                    }
-                }
-            };
-            // A runner that cannot look without taking is checked once, below, unless events can come.
-            if waits {
-                loop {
-                    let checked = Instant::now();
-                    let Some(effects) = sut.peek_effects()? else {
-                        break;
-                    };
-                    let seen = observed(effects);
-                    note(&seen, checked, &mut matched);
-                    let now = Instant::now();
-                    let waiting = deadlines
-                        .iter()
-                        .zip(matched.iter())
-                        .any(|(d, m)| m.is_none() && d.is_some_and(|d| now < d));
-                    if !waiting {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-            let checked = Instant::now();
-            let Some(effects) = sut.effects()? else {
-                return Ok(None);
-            };
-            let seen = observed(effects);
-            if waits {
-                note(&seen, checked, &mut matched);
-            }
-            Ok::<_, std::io::Error>(Some(seen))
-        })()
-        .map_err(|e| e.to_string())
-        .transpose();
-        let out_of_memory = sut.out_of_memory().unwrap_or(false);
-        let events = sessions.take();
-        // The service may use its dependencies in answering (ADR 0038).
-        let infra = infra.as_ref().map(|infra| {
-            self.infra_step(
-                infra,
-                Instant::now() + IO_TIMEOUT,
-                IO_TIMEOUT,
-                Vec::new(),
-                None,
-                &[],
-            )
-        });
-        Response {
-            fields,
-            elapsed,
-            effects,
-            matched,
-            out_of_memory,
-            start,
-            events,
-            taken: Instant::now(),
-            infra,
-        }
+        response
     }
 
     fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
-        let Some(step) = &response.infra else {
-            return self.check_one(model, call, response, &mut Vec::new());
-        };
-        let action = self.action(call);
-        // What the dependencies hold is read as it is once the step has ended (ADR 0038).
-        model.infra = step.snapshot.clone();
-        let mut state = std::mem::take(&mut model.state);
-        self.read_infra(&model.infra, &mut state);
-        model.state = state;
-        let deps = &self.program.dependencies;
-        // What belongs to the whole step of a delivery, its end and the calls made during it, is named
-        // after the delivery rather than after the action that handled what came first: shrinking may
-        // change that, and the failure is the same (ADR 0038).
-        let step_check = match (&action.operation, &call.delivery) {
-            (Some(op), Some(_)) => format!("{} {} on {}", op.dependency, op.operation, op.resource),
-            _ => action.name.clone(),
-        };
-        if let Some((i, what)) = step.unsupported.first() {
-            return Err(Violation {
-                kind: Kind::Imitation,
-                check: format!("{} imitation", deps[*i].name),
-                expected: format!(
-                    "the service uses `{}` within what the `{}` imitation implements",
-                    deps[*i].name, deps[*i].imitation
-                ),
-                observed: format!("it sent {what}, which the imitation does not implement"),
-            });
-        }
-        if let Err(waited) = step.settled {
-            let shown = value::duration(waited.as_millis() as i64);
-            return Err(Violation {
-                kind: Kind::Timeout,
-                check: step_check,
-                expected: format!("the service done with the step within {shown}"),
-                observed: format!("it was not done within {shown}"),
-            });
-        }
-        let mut call = call.clone();
-        call.args.extend(step.binds.iter().cloned());
-        let more = call
-            .delivery
-            .as_ref()
-            .map(|d| d.more.clone())
-            .unwrap_or_default();
-        let mut expected = Vec::new();
-        self.check_one(model, &call, response, &mut expected)?;
-        // Several things delivered in one step are that many actions, in the order delivered, each seeing
-        // the model as the one before left it.
-        for (k, sub) in more.iter().enumerate() {
-            let sub_response = Response {
-                fields: Ok(step.results.get(k + 1).cloned().unwrap_or_default()),
-                effects: None,
-                matched: Vec::new(),
-                events: Vec::new(),
-                infra: None,
-                ..response.clone()
-            };
-            self.check_one(model, sub, &sub_response, &mut expected)?;
-        }
-        self.check_dependency_calls(&step_check, &expected, &step.observed)
+        // What the Lambda platform did during the step explains what was observed (ADR 0043).
+        self.check_step(model, call, response).map_err(|mut v| {
+            if !response.platform.is_empty() {
+                v.observed = format!("{} ({})", v.observed, response.platform.join("; "));
+            }
+            v
+        })
     }
 
     /// Waits until the last window has closed, and judges what is left (ADR 0036). What arrives after that
@@ -3228,6 +3022,26 @@ impl Spec {
         }
     }
 
+    /// Whether service `name` is a Lambda function (ADR 0043).
+    fn is_function(&self, name: &str) -> bool {
+        self.program
+            .services
+            .iter()
+            .any(|s| s.name == name && s.lambda.is_some())
+    }
+
+    /// The function whose event source reads queue `resource` of dependency `dependency`, if one does.
+    fn event_source_function(&self, dependency: &str, resource: &str) -> Option<&str> {
+        self.program.services.iter().find_map(|s| {
+            let lambda = s.lambda.as_ref()?;
+            lambda
+                .event_sources
+                .iter()
+                .any(|e| e.dependency == dependency && e.queue == resource)
+                .then_some(s.name.as_str())
+        })
+    }
+
     fn dependency_index(&self, name: &str) -> usize {
         self.program
             .dependencies
@@ -3334,12 +3148,23 @@ impl Spec {
                     index: j,
                     now,
                     delivery: None,
+            new_environment: false,
                 }
             })
             .collect();
+        // A function that an event source invokes with the delivery may get a new execution environment
+        // first, as Lambda may give it one before any invocation (ADR 0043).
+        let mut new_environment = None;
+        if let Some(function) = self.event_source_function(&op.dependency, &op.resource)
+            && c.draw(1) == 1
+        {
+            new_environment = Some(function.to_string());
+            departures.push(NEW_ENVIRONMENT);
+        }
         let mut first = calls.remove(0);
         first.delivery = Some(Delivery {
             choices,
+            new_environment,
             departures,
             more: calls,
         });
@@ -3372,6 +3197,14 @@ impl Spec {
             .unwrap_or(IO_TIMEOUT);
         let d = self.dependency_index(&op.dependency);
         let handle = self.handle_word(d);
+        if let Some(function) = call
+            .delivery
+            .as_ref()
+            .and_then(|d| d.new_environment.as_ref())
+            && let Some((f, _)) = ports.functions.get(function)
+        {
+            f.new_environment();
+        }
         let infra = ports
             .infra
             .as_ref()
@@ -3482,6 +3315,7 @@ impl Spec {
             events: sessions.take(),
             taken: Instant::now(),
             infra: Some(step),
+            platform: Vec::new(),
         }
     }
 
@@ -3735,6 +3569,334 @@ impl Change {
                     }
                 }
             }
+        }
+    }
+}
+
+impl Spec {
+    /// Checks a step's response, without what the platform did during it.
+    fn check_step(
+        &self,
+        model: &mut Model,
+        call: &Call,
+        response: &Response,
+    ) -> Result<(), Violation> {
+        let Some(step) = &response.infra else {
+            return self.check_one(model, call, response, &mut Vec::new());
+        };
+        let action = self.action(call);
+        // What the dependencies hold is read as it is once the step has ended (ADR 0038).
+        model.infra = step.snapshot.clone();
+        let mut state = std::mem::take(&mut model.state);
+        self.read_infra(&model.infra, &mut state);
+        model.state = state;
+        let deps = &self.program.dependencies;
+        // What belongs to the whole step of a delivery, its end and the calls made during it, is named
+        // after the delivery rather than after the action that handled what came first: shrinking may
+        // change that, and the failure is the same (ADR 0038).
+        let step_check = match (&action.operation, &call.delivery) {
+            (Some(op), Some(_)) => format!("{} {} on {}", op.dependency, op.operation, op.resource),
+            _ => action.name.clone(),
+        };
+        if let Some((i, what)) = step.unsupported.first() {
+            return Err(Violation {
+                kind: Kind::Imitation,
+                check: format!("{} imitation", deps[*i].name),
+                expected: format!(
+                    "the service uses `{}` within what the `{}` imitation implements",
+                    deps[*i].name, deps[*i].imitation
+                ),
+                observed: format!("it sent {what}, which the imitation does not implement"),
+            });
+        }
+        if let Err(waited) = step.settled {
+            let shown = value::duration(waited.as_millis() as i64);
+            return Err(Violation {
+                kind: Kind::Timeout,
+                check: step_check,
+                expected: format!("the service done with the step within {shown}"),
+                observed: format!("it was not done within {shown}"),
+            });
+        }
+        let mut call = call.clone();
+        call.args.extend(step.binds.iter().cloned());
+        let more = call
+            .delivery
+            .as_ref()
+            .map(|d| d.more.clone())
+            .unwrap_or_default();
+        // What a delivery's actions expect of the things delivered is named after the delivery too: a
+        // consumer may handle what comes together as one, as Lambda's poller does a batch, so shrinking may
+        // change which action sees the failure first (ADR 0043). Invariants keep their names.
+        let delivered = call.delivery.is_some();
+        let named = |sub: &Call, r: Result<(), Violation>| {
+            r.map_err(|mut v| {
+                if delivered && v.check == sub.action {
+                    v.check = step_check.clone();
+                }
+                v
+            })
+        };
+        let mut expected = Vec::new();
+        named(&call, self.check_one(model, &call, response, &mut expected))?;
+        // Several things delivered in one step are that many actions, in the order delivered, each seeing
+        // the model as the one before left it.
+        for (k, sub) in more.iter().enumerate() {
+            let sub_response = Response {
+                fields: Ok(step.results.get(k + 1).cloned().unwrap_or_default()),
+                effects: None,
+                matched: Vec::new(),
+                events: Vec::new(),
+                infra: None,
+                ..response.clone()
+            };
+            named(
+                sub,
+                self.check_one(model, sub, &sub_response, &mut expected),
+            )?;
+        }
+        self.check_dependency_calls(&step_check, &expected, &step.observed)
+    }
+}
+
+impl Spec {
+    /// Runs the step of `call`: its request, its operation, or only its move of the clock.
+    fn run_step(&self, ports: &mut Ports, model: &Model, call: &Call) -> Response {
+        let action = self.action(call);
+        if let Some(infra) = &ports.infra {
+            infra.advance(call.now);
+        }
+        if let Some(op) = &action.operation {
+            return self.run_operation(ports, model, call, action, op);
+        }
+        // An action without a request changes only the model's `now`, and the imitations' clocks with it.
+        if action.request.is_none() && action.close.is_none() {
+            let mut response = Response::without_request(ports.sessions.take());
+            if let Some(infra) = &ports.infra {
+                let env = Env {
+                    args: &call.args,
+                    bindings: &[],
+                    state: &model.state,
+                    defs: &self.program.randoms,
+                    members: Some(&model.members),
+                };
+                for u in &action.updates {
+                    if let Update::Set(x, e) = u
+                        && x == NOW
+                        && let Ok(Value::Time(t)) = eval(e, &env)
+                    {
+                        infra.advance(t);
+                    }
+                }
+                let start = Instant::now();
+                response.infra = Some(self.infra_step(
+                    infra,
+                    start + IO_TIMEOUT,
+                    IO_TIMEOUT,
+                    Vec::new(),
+                    None,
+                    &[],
+                ));
+            }
+            return response;
+        }
+        // Requests are built from the arguments only; the checker rejects state in a request.
+        let no_state = BTreeMap::new();
+        let args_env = Env {
+            args: &call.args,
+            bindings: &[],
+            state: &no_state,
+            defs: &self.program.randoms,
+            members: None,
+        };
+
+        // The rule that applies is known before the request is sent, and so is its bound, unless the bound
+        // reads the response. The framework waits that long and no longer (ADR 0030); for an opening, that
+        // long for the session to come into effect (ADR 0034). A mistake in the specification found here is
+        // reported by `check`, which finds it again.
+        let env = Env {
+            args: &call.args,
+            bindings: &[],
+            state: &model.state,
+            defs: &self.program.randoms,
+            members: Some(&model.members),
+        };
+        let rule = rule(action, &env).ok();
+        let limit = rule
+            .filter(|r| !r.within_reads_response)
+            .and_then(|r| r.within.as_ref())
+            .and_then(|d| positive(d, &env).ok())
+            .unwrap_or(IO_TIMEOUT);
+
+        let port = action
+            .request
+            .as_ref()
+            .map_or(&self.program.port, |r| &r.port);
+        let Ports {
+            by_name,
+            sessions,
+            infra,
+            ..
+        } = ports;
+        let sut = by_name.get_mut(port).expect("checked: a port");
+        let mut start = Instant::now();
+        let fields = match (&action.request, &action.close) {
+            (_, Some(h)) => {
+                let handle = eval(h, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
+                sessions.close(&handle);
+                Ok(Vec::new())
+            }
+            (Some(req), None) => {
+                let args =
+                    request_args(req, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
+                match sut.set_clock(call.now) {
+                    Err(e) => Err(NoResponse::Failed(format!(
+                        "the service's clock could not be set: {e}"
+                    ))),
+                    Ok(()) => match sut.connect() {
+                        Err(e) => Err(NoResponse::Failed(e.to_string())),
+                        Ok(stream) if req.opens => {
+                            start = Instant::now();
+                            self.open(sessions, stream, req, &args, start + limit)
+                        }
+                        Ok(mut stream) => {
+                            start = Instant::now();
+                            exchange(
+                                &mut *stream,
+                                &req.protocol,
+                                &args,
+                                &self.program.settings,
+                                start + limit,
+                            )
+                            .map_err(|e| {
+                                if start.elapsed() >= limit {
+                                    NoResponse::TimedOut(limit)
+                                } else {
+                                    NoResponse::Failed(e)
+                                }
+                            })
+                        }
+                    },
+                }
+            }
+            (None, None) => unreachable!("an action with a request or a `close`"),
+        };
+        let elapsed = start.elapsed();
+
+        // Event lines are judged in windows, while later actions run, so the action does not wait for them
+        // (ADR 0036).
+        let defs: Vec<&EffectDef> = rule
+            .map(|r| {
+                r.effects
+                    .iter()
+                    .chain(&action.effects)
+                    .filter(|d| !is_event(d) && !is_dependency(d))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The effect lines with a bound may be matched after the response, until their bound has passed.
+        // Their bounds, and what they match, may read the response's bindings. A wrong response is reported
+        // before any effect, so there is nothing to wait for then.
+        let bound = match (rule, &fields) {
+            (Some(r), Ok(f)) => {
+                match match_fields(&r.fields, &r.bindings, f, self.fields_of(action), &env) {
+                    Ok((true, _, bound)) => Some(bound),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let lines = match &bound {
+            Some(b) => expand(&defs, &env.with(b)).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut matched = vec![None; lines.len()];
+        let effects = (|| {
+            let waits = lines.iter().any(|l| l.def.within.is_some());
+            let bound = bound.as_deref().unwrap_or_default();
+            let env = env.with(bound);
+            let deadlines: Vec<Option<Instant>> = lines
+                .iter()
+                .map(|l| {
+                    let d = l.with(&env, |env| positive(l.def.within.as_ref()?, env).ok())?;
+                    Some(start + d)
+                })
+                .collect();
+            // When each line first matched: an outbound request's or an event's own time, or the time of the
+            // check that saw a file so.
+            let note = |seen: &[Observed], checked: Instant, matched: &mut [Option<Duration>]| {
+                for (i, line) in lines.iter().enumerate() {
+                    if deadlines[i].is_none() || matched[i].is_some() {
+                        continue;
+                    }
+                    for o in seen {
+                        if effect_matches(line, o, &env, &rule.expect("bound").bindings)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            let t = o.at().unwrap_or(checked).saturating_duration_since(start);
+                            matched[i] = Some(matched[i].map_or(t, |m: Duration| m.min(t)));
+                        }
+                    }
+                }
+            };
+            // A runner that cannot look without taking is checked once, below, unless events can come.
+            if waits {
+                loop {
+                    let checked = Instant::now();
+                    let Some(effects) = sut.peek_effects()? else {
+                        break;
+                    };
+                    let seen = observed(effects);
+                    note(&seen, checked, &mut matched);
+                    let now = Instant::now();
+                    let waiting = deadlines
+                        .iter()
+                        .zip(matched.iter())
+                        .any(|(d, m)| m.is_none() && d.is_some_and(|d| now < d));
+                    if !waiting {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            let checked = Instant::now();
+            let Some(effects) = sut.effects()? else {
+                return Ok(None);
+            };
+            let seen = observed(effects);
+            if waits {
+                note(&seen, checked, &mut matched);
+            }
+            Ok::<_, std::io::Error>(Some(seen))
+        })()
+        .map_err(|e| e.to_string())
+        .transpose();
+        let out_of_memory = sut.out_of_memory().unwrap_or(false);
+        let events = sessions.take();
+        // The service may use its dependencies in answering (ADR 0038).
+        let infra = infra.as_ref().map(|infra| {
+            self.infra_step(
+                infra,
+                Instant::now() + IO_TIMEOUT,
+                IO_TIMEOUT,
+                Vec::new(),
+                None,
+                &[],
+            )
+        });
+        Response {
+            fields,
+            elapsed,
+            effects,
+            matched,
+            out_of_memory,
+            start,
+            events,
+            taken: Instant::now(),
+            infra,
+            platform: Vec::new(),
         }
     }
 }

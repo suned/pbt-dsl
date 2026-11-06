@@ -4,8 +4,11 @@ service kv_store {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}"]
-  port api = 8080
   ready_timeout = 10s
+
+  platform server {
+    port api = 8080
+  }
 }
 
 state store = empty map

@@ -17,6 +17,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`rooms`](rooms/SPEC.md) | GraphQL subscriptions held open across actions: who may subscribe, events caused by other actions, delivery to exactly the right subscriptions, closing and ending | Node, Apollo Server, graphql-ws |
 | [`fulfilment`](fulfilment/SPEC.md) | infrastructure the framework imitates: an SQS queue that delivers at least once, in any order and in batches, a FIFO queue that deduplicates, calls and batch entries that fail, visibility timeouts, bodies that are not JSON | Node, AWS SDK v3 |
 | [`shop`](shop/SPEC.md) | several of the team's own services run together, each from its own image: checkout calling inventory and payments over HTTP, compensation of a refused order, a price read from another service, idempotency relied on across services, a retry whose first answer was lost between two services | Node and Python (standard libraries) |
+| [`referrals`](referrals/SPEC.md) | services packaged as AWS Lambda functions: a function URL, an SQS event source with batches and partial failures, a new execution environment for an invocation, an invocation stopped at its timeout | Go, aws-lambda-go |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -86,6 +87,20 @@ checkout and payments to lose an answer after payments applied the charge, which
 faults; the acceptance tests leave it out. For now several services run only as host processes, so its
 bugs are caught with plain processes, and it has no VM test yet. Its self-check runs the three services as
 processes, with a proxy between checkout and payments that loses that answer when a step says so.
+
+`referrals` is specified in `referrals.pbt`. It is the target for running services packaged as AWS
+Lambda functions ([ADR 0043](../docs/adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)): two functions in
+Go with `aws-lambda-go`, `api` behind a function URL and `events` behind an SQS event source, with `store`
+and `bank`, two plain HTTP services, standing in for a table and the service that pays rewards. Every one
+of its bugs passes a unit test that calls a handler with a hand-written event, one message at a time; each
+shows only in something the Lambda platform does: a new execution environment between two invocations,
+several messages in one invocation and how a partial failure is reported for them, an invocation stopped
+at its timeout, header names in lower case, or a response that is not a function URL response. It is the
+first entry whose services are compiled: its self-check builds them with `go build`, which fetches
+`aws-lambda-go` on its first run, and plays the Lambda platform itself, with a Runtime API server for each
+execution environment. The acceptance tests run `go build` into `bin/` first, as `devbox run test-pbt`
+does, and `pbt run --no-isolation` serves the Lambda platform to the functions. Every one of its bugs is
+caught.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

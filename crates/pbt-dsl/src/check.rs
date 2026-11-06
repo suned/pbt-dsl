@@ -101,6 +101,39 @@ pub struct ServiceConfig {
     pub ready_timeout: std::time::Duration,
     /// The hard limit on the service's memory, in bytes (ADR 0030).
     pub memory_limit: Option<u64>,
+    /// How the service runs on `lambda`, or `None` on `server` (ADR 0043).
+    pub lambda: Option<LambdaConfig>,
+}
+
+/// A service on the `lambda` platform: an AWS Lambda function (ADR 0043).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LambdaConfig {
+    /// How long an invocation may take before it is stopped.
+    pub timeout: std::time::Duration,
+    pub handler: Option<String>,
+    pub region: String,
+    /// The name of the function's URL, if it has one.
+    pub url: Option<String>,
+    pub event_sources: Vec<EventSourceConfig>,
+}
+
+/// An SQS event source of a function (ADR 0043): the platform's poller reads a queue of an imitated
+/// dependency and invokes the function with batches of its messages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventSourceConfig {
+    pub name: String,
+    /// The dependency and its queue, as `<dependency>.<resource>` names them.
+    pub dependency: String,
+    pub queue: String,
+    /// The most messages in one invocation.
+    pub batch_size: u64,
+    /// Whether the function reports the messages it could not apply (`ReportBatchItemFailures`).
+    pub report_batch_item_failures: bool,
+}
+
+impl LambdaConfig {
+    pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    pub const DEFAULT_REGION: &str = "eu-west-1";
 }
 
 /// A string in `command` or `env`, which may refer to ports by name.
@@ -151,6 +184,15 @@ impl Template {
 }
 
 impl ServiceConfig {
+    /// The name of the entry point requests reach the service at: its port, or its function URL
+    /// (ADR 0043). One for now.
+    pub fn entry_point(&self) -> Option<&str> {
+        match &self.lambda {
+            Some(l) => l.url.as_deref(),
+            None => self.ports.first().map(|(p, _)| p.as_str()),
+        }
+    }
+
     /// The declared port numbers, by name.
     pub fn port_numbers(&self) -> BTreeMap<String, u16> {
         self.ports.iter().cloned().collect()
@@ -405,6 +447,8 @@ struct Checker {
     /// Each `service` block's name and the names of its ports, which a request names together (ADR 0040,
     /// 0041).
     services: Vec<(String, Vec<String>)>,
+    /// The services on `lambda`, whose entry point is a function URL rather than a port (ADR 0043).
+    functions: Vec<String>,
     /// The service whose block is being checked, by index in `services`, whose ports `{…}` names alone.
     current_service: Option<usize>,
     /// The bindings used since the start of the current rule.
@@ -514,6 +558,37 @@ struct RuleSource<'a> {
 
 /// The generators written after an argument's `from`, unless they are just the name of a `random`
 /// definition.
+/// The `port` resources of a service's `server` platform (ADR 0043). Those of any other platform are taken
+/// as well, so that a platform that has no ports is reported and the ports' uses are not.
+fn port_resources(entries: &[ServiceEntry]) -> impl Iterator<Item = &ResourceBlock> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::Platform(p) => Some(&p.entries),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|entry| match entry {
+            BlockEntry::Resource(r) if r.kind.name == "port" => Some(r),
+            _ => None,
+        })
+}
+
+/// The `url` resources of a service's `lambda` platform: its function URL (ADR 0043).
+fn url_resources(entries: &[ServiceEntry]) -> impl Iterator<Item = &ResourceBlock> {
+    entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::Platform(p) if p.name.name == "lambda" => Some(&p.entries),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|entry| match entry {
+            BlockEntry::Resource(r) if r.kind.name == "url" => Some(r),
+            _ => None,
+        })
+}
+
 fn inline(p: &Param) -> Option<&[Source]> {
     match p.from.as_slice() {
         [
@@ -841,16 +916,20 @@ impl Checker {
                         );
                     }
                     let mut ports: Vec<String> = Vec::new();
-                    for e in entries {
-                        if let EntryKind::Port { name: port, .. } = &e.kind {
-                            if ports.contains(&port.name) {
-                                self.error(
-                                    port.span.clone(),
-                                    format!("`{}` already has a port `{}`", name.name, port.name),
-                                );
-                            }
-                            ports.push(port.name.clone());
+                    for r in port_resources(entries).chain(url_resources(entries)) {
+                        let port = &r.name;
+                        if ports.contains(&port.name) {
+                            self.error(
+                                port.span.clone(),
+                                format!("`{}` already has a port `{}`", name.name, port.name),
+                            );
                         }
+                        ports.push(port.name.clone());
+                    }
+                    if entries.iter().any(
+                        |e| matches!(&e.kind, EntryKind::Platform(p) if p.name.name == "lambda"),
+                    ) {
+                        self.functions.push(name.name.clone());
                     }
                     self.services.push((name.name.clone(), ports));
                 }
@@ -999,16 +1078,17 @@ impl Checker {
         if services.is_empty() {
             self.error(
                 0..0,
-                "a specification needs a `service` block, such as `service my_service { image = \"…\" port api = 8080 }`",
+                "a specification needs a `service` block, such as `service my_service { image = \"…\" platform server { port api = 8080 } }`",
             );
         }
         let portless: Vec<bool> = self.services.iter().map(|(_, p)| p.is_empty()).collect();
         for ((service, span), portless) in services.iter().zip(portless) {
-            if portless && actions.iter().any(|a| a.request.is_some()) {
+            // A function is invoked by its platform, through a URL or an event source (ADR 0043).
+            if portless && service.lambda.is_none() && actions.iter().any(|a| a.request.is_some()) {
                 self.error(
                     span.clone(),
                     format!(
-                        "`{}` declares no port, so no request can reach it; add `port <name> = <number>`",
+                        "`{}` declares no port, so no request can reach it; add one to its platform, as in `platform server {{ port api = 8080 }}`",
                         service.name
                     ),
                 );
@@ -1016,7 +1096,7 @@ impl Checker {
         }
         let port = services
             .first()
-            .and_then(|(s, _)| s.ports.first().map(|(p, _)| format!("{}.{p}", s.name)))
+            .and_then(|(s, _)| s.entry_point().map(|p| format!("{}.{p}", s.name)))
             .unwrap_or_default();
         let services: Vec<ServiceConfig> = services.into_iter().map(|(s, _)| s).collect();
         let mut destinations: Vec<Destination> = Vec::new();
@@ -1316,47 +1396,54 @@ impl Checker {
             env: Vec::new(),
             ports: Vec::new(),
             ready_timeout: DEFAULT_READY_TIMEOUT,
+            lambda: None,
             memory_limit: None,
         };
         // Ports first, so that `command` and `env` can refer to them wherever they are written.
-        for e in entries {
-            if let EntryKind::Port { name: port, number } = &e.kind {
-                // Its name is declared even when its number is wrong, so that its uses are not reported as
-                // well.
-                let n = match number.kind {
-                    ExprKind::Num(n) if (1..=65535).contains(&n) => n as u16,
-                    ExprKind::Num(_) => {
-                        self.error(number.span.clone(), "a port number is between 1 and 65535");
-                        continue;
-                    }
-                    _ => {
-                        self.error(
-                            number.span.clone(),
-                            format!(
-                                "`port {}` needs a number, such as `port {} = 8080`",
-                                port.name, port.name
-                            ),
-                        );
-                        continue;
-                    }
-                };
-                if !config.ports.is_empty() {
-                    self.error(
-                        port.span.clone(),
-                        "only one port per service is supported for now",
-                    );
+        for r in port_resources(entries) {
+            let port = &r.name;
+            let Some(number) = &r.value else {
+                self.error(
+                    port.span.clone(),
+                    format!(
+                        "`port {}` needs a number, such as `port {} = 8080`",
+                        port.name, port.name
+                    ),
+                );
+                continue;
+            };
+            // Its name is declared even when its number is wrong, so that its uses are not reported as
+            // well.
+            let n = match number.kind {
+                ExprKind::Num(n) if (1..=65535).contains(&n) => n as u16,
+                ExprKind::Num(_) => {
+                    self.error(number.span.clone(), "a port number is between 1 and 65535");
+                    continue;
                 }
-                config.ports.push((port.name.clone(), n));
+                _ => {
+                    self.error(
+                        number.span.clone(),
+                        format!(
+                            "`port {}` needs a number, such as `port {} = 8080`",
+                            port.name, port.name
+                        ),
+                    );
+                    continue;
+                }
+            };
+            if !config.ports.is_empty() {
+                self.error(
+                    port.span.clone(),
+                    "only one port per service is supported for now",
+                );
             }
+            config.ports.push((port.name.clone(), n));
         }
         let mut seen: Vec<&str> = Vec::new();
         let mut env_names: Vec<&str> = Vec::new();
         for e in entries {
             let word = e.kind.word();
-            if !matches!(
-                e.kind,
-                EntryKind::Layer { .. } | EntryKind::Env { .. } | EntryKind::Port { .. }
-            ) {
+            if !matches!(e.kind, EntryKind::Layer { .. } | EntryKind::Env { .. }) {
                 if seen.contains(&word) {
                     self.error(
                         e.span.clone(),
@@ -1413,7 +1500,7 @@ impl Checker {
                         config.env.push((name.name.clone(), t));
                     }
                 }
-                EntryKind::Port { .. } => {}
+                EntryKind::Platform(p) => config.lambda = self.platform(p),
                 EntryKind::ReadyTimeout(v) => match v.kind {
                     ExprKind::Duration(n, unit) => {
                         config.ready_timeout = std::time::Duration::from_millis(n * unit.millis());
@@ -1435,6 +1522,30 @@ impl Checker {
                 },
             }
         }
+        if config.lambda.is_some() {
+            for e in entries {
+                if let EntryKind::Env { name: var, .. } = &e.kind
+                    && pbt_lambda::RESERVED_VARIABLES.contains(&var.name.as_str())
+                {
+                    self.error(
+                        var.span.clone(),
+                        format!(
+                            "Lambda sets `{}` for a function, and does not let it be set",
+                            var.name
+                        ),
+                    );
+                }
+            }
+        }
+        if !seen.contains(&"platform") {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "`{}` needs a `platform`, such as `platform server {{ port api = 8080 }}` for a service that listens on a port (ADR 0043)",
+                    name.name
+                ),
+            );
+        }
         if config.image.is_empty() && !seen.contains(&"image") {
             self.error(
                 name.span.clone(),
@@ -1446,6 +1557,254 @@ impl Checker {
         }
         self.current_service = None;
         config
+    }
+
+    /// Checks a `platform` block's settings and resources against its platform's declaration (ADR 0043), and
+    /// gives a function's setup on `lambda`. The ports of `server` are collected with the service's setup.
+    fn platform(&mut self, p: &Platform) -> Option<LambdaConfig> {
+        match p.name.name.as_str() {
+            "server" => {
+                self.server(p);
+                None
+            }
+            "lambda" => Some(self.lambda(p)),
+            other => {
+                self.error(
+                    p.name.span.clone(),
+                    format!("`{other}` is not a platform; the platforms are `server` and `lambda`"),
+                );
+                None
+            }
+        }
+    }
+
+    fn server(&mut self, p: &Platform) {
+        for entry in &p.entries {
+            match entry {
+                BlockEntry::Setting(line) => self.error(
+                    line.name.span.clone(),
+                    format!("`server` has no settings; `{}` is not one", line.name.name),
+                ),
+                BlockEntry::Resource(r) if r.kind.name != "port" => self.error(
+                    r.kind.span.clone(),
+                    format!(
+                        "`{}` is not a kind of resource of `server`; its resources are `port`",
+                        r.kind.name
+                    ),
+                ),
+                // A port's number is checked with the service's setup.
+                BlockEntry::Resource(_) => {}
+            }
+        }
+    }
+
+    fn lambda(&mut self, p: &Platform) -> LambdaConfig {
+        let mut config = LambdaConfig {
+            timeout: LambdaConfig::DEFAULT_TIMEOUT,
+            handler: None,
+            region: LambdaConfig::DEFAULT_REGION.to_string(),
+            url: None,
+            event_sources: Vec::new(),
+        };
+        let mut seen: Vec<&str> = Vec::new();
+        for entry in &p.entries {
+            match entry {
+                BlockEntry::Setting(line) => {
+                    let key = line.name.name.as_str();
+                    if seen.contains(&key) {
+                        self.error(line.name.span.clone(), format!("`{key}` is already set"));
+                        continue;
+                    }
+                    seen.push(key);
+                    match key {
+                        "timeout" => match line.value.kind {
+                            ExprKind::Duration(n, unit)
+                                if (1..=900_000).contains(&(n * unit.millis())) =>
+                            {
+                                config.timeout =
+                                    std::time::Duration::from_millis(n * unit.millis());
+                            }
+                            ExprKind::Duration(..) => self.error(
+                                line.value.span.clone(),
+                                "a function's `timeout` is at most 15 minutes, as Lambda's is",
+                            ),
+                            _ => self.error(
+                                line.value.span.clone(),
+                                "`timeout` is a duration, such as `3s`",
+                            ),
+                        },
+                        "handler" => {
+                            config.handler = self.literal(&line.value, "`handler`", "\"main\"");
+                        }
+                        "region" => {
+                            if let Some(r) = self.literal(&line.value, "`region`", "\"eu-west-1\"")
+                            {
+                                config.region = r;
+                            }
+                        }
+                        _ => self.error(
+                            line.name.span.clone(),
+                            format!(
+                                "`{key}` is neither a setting nor a kind of resource of `lambda`; its settings are `timeout`, `handler` and `region`, and its resources `url` and `event_source`"
+                            ),
+                        ),
+                    }
+                }
+                BlockEntry::Resource(r) => match r.kind.name.as_str() {
+                    "url" => {
+                        if let Some(v) = &r.value {
+                            self.error(
+                                v.span.clone(),
+                                format!("a function URL is written `url {}`", r.name.name),
+                            );
+                        } else if let Some(s) = r.settings.first() {
+                            self.error(
+                                s.name.span.clone(),
+                                format!(
+                                    "a function URL has no settings; `{}` is not one",
+                                    s.name.name
+                                ),
+                            );
+                        }
+                        if config.url.is_some() {
+                            self.error(
+                                r.name.span.clone(),
+                                "a function has at most one URL, as on Lambda",
+                            );
+                            continue;
+                        }
+                        config.url = Some(r.name.name.clone());
+                    }
+                    "event_source" => {
+                        if let Some(v) = &r.value {
+                            self.error(
+                                v.span.clone(),
+                                "an event source's settings go in `{ … }`, such as `{ queue = sqs.events }`",
+                            );
+                            continue;
+                        }
+                        if config.event_sources.iter().any(|e| e.name == r.name.name) {
+                            self.error(
+                                r.name.span.clone(),
+                                format!("there is already an event source `{}`", r.name.name),
+                            );
+                            continue;
+                        }
+                        if let Some(e) = self.event_source(r) {
+                            config.event_sources.push(e);
+                        }
+                    }
+                    "port" => self.error(
+                        r.kind.span.clone(),
+                        "a function has no ports: it asks Lambda for work, and is reached through a `url`, such as `url public`",
+                    ),
+                    other => self.error(
+                        r.kind.span.clone(),
+                        format!(
+                            "`{other}` is not a kind of resource of `lambda`; its resources are `url` and `event_source`"
+                        ),
+                    ),
+                },
+            }
+        }
+        config
+    }
+
+    /// An `event_source` resource of `lambda`: an SQS queue of an imitated dependency, and how its poller
+    /// invokes the function (ADR 0043).
+    fn event_source(&mut self, r: &ResourceBlock) -> Option<EventSourceConfig> {
+        let mut queue = None;
+        let mut batch_size = 10;
+        let mut report = false;
+        let mut seen: Vec<&str> = Vec::new();
+        for line in &r.settings {
+            let key = line.name.name.as_str();
+            if seen.contains(&key) {
+                self.error(line.name.span.clone(), format!("`{key}` is already set"));
+                continue;
+            }
+            seen.push(key);
+            match (key, &line.value.kind) {
+                ("queue", ExprKind::Read(d, q)) => {
+                    let Some(def) = self.dependencies.iter().find(|x| x.name == d.name) else {
+                        let known = protocol::names(self.dependency_names.iter().map(String::as_str));
+                        self.error(
+                            d.span.clone(),
+                            format!("`{}` is not a dependency; the dependencies are {known}", d.name),
+                        );
+                        continue;
+                    };
+                    if def.imitation != "sqs" {
+                        self.error(
+                            d.span.clone(),
+                            format!(
+                                "an event source reads an SQS queue, but `{}` imitates `{}`",
+                                d.name, def.imitation
+                            ),
+                        );
+                        continue;
+                    }
+                    if !def.resources.iter().any(|x| x.kind == "queue" && x.name == q.name) {
+                        let known = protocol::names(def.resources.iter().map(|x| x.name.as_str()));
+                        self.error(
+                            q.span.clone(),
+                            format!(
+                                "`{}` is not a queue of `{}`; its queues are {known}",
+                                q.name, d.name
+                            ),
+                        );
+                        continue;
+                    }
+                    queue = Some((d.name.clone(), q.name.clone()));
+                }
+                ("queue", _) => self.error(
+                    line.value.span.clone(),
+                    "`queue` names a queue of a dependency, such as `sqs.events`",
+                ),
+                ("batch_size", ExprKind::Num(n)) if (1..=10).contains(n) => batch_size = *n as u64,
+                ("batch_size", _) => self.error(
+                    line.value.span.clone(),
+                    "`batch_size` is a number of messages from 1 to 10",
+                ),
+                ("report_batch_item_failures", ExprKind::Bool(b)) => report = *b,
+                ("report_batch_item_failures", _) => self.error(
+                    line.value.span.clone(),
+                    "`report_batch_item_failures` is `true` or `false`",
+                ),
+                _ => self.error(
+                    line.name.span.clone(),
+                    format!(
+                        "`{key}` is not a setting of an event source; its settings are `queue`, `batch_size` and `report_batch_item_failures`"
+                    ),
+                ),
+            }
+        }
+        if !seen.contains(&"queue") {
+            self.error(
+                r.name.span.clone(),
+                format!(
+                    "the event source `{}` needs a `queue`, such as `queue = sqs.events`",
+                    r.name.name
+                ),
+            );
+        }
+        let (dependency, queue) = queue?;
+        Some(EventSourceConfig {
+            name: r.name.name.clone(),
+            dependency,
+            queue,
+            batch_size,
+            report_batch_item_failures: report,
+        })
+    }
+
+    /// What a service's entry points are called, one and several: ports, or a function's URL (ADR 0043).
+    fn entry_word(&self, service: &str) -> (&'static str, &'static str) {
+        if self.functions.iter().any(|f| f == service) {
+            ("URL", "URLs")
+        } else {
+            ("port", "ports")
+        }
     }
 
     /// The names of a service's ports, by the service's name.
@@ -1554,10 +1913,11 @@ impl Checker {
                                 .map(|p| format!("`{p}`"))
                                 .collect::<Vec<_>>()
                                 .join(", ");
+                            let (one, many) = self.entry_word(&service.name);
                             self.error(
                                 port.span.clone(),
                                 format!(
-                                    "`{}` is not a port of `{}`; its ports are {known}",
+                                    "`{}` is not a {one} of `{}`; its {many} are {known}",
                                     port.name, service.name
                                 ),
                             );
@@ -2995,8 +3355,8 @@ impl Checker {
         let mut resources = Vec::new();
         for entry in &d.entries {
             match entry {
-                DependencyEntry::Setting(line) => lines.push(line),
-                DependencyEntry::Resource(r) => {
+                BlockEntry::Setting(line) => lines.push(line),
+                BlockEntry::Resource(r) => {
                     let Some(kind) = decl.resource(&r.kind.name) else {
                         let kinds: Vec<&str> = decl.resources.iter().map(|k| k.name).collect();
                         self.error(
@@ -3018,6 +3378,16 @@ impl Checker {
                         self.error(
                             r.name.span.clone(),
                             format!("`{}` already has a resource `{}`", name.name, r.name.name),
+                        );
+                        continue;
+                    }
+                    if let Some(v) = &r.value {
+                        self.error(
+                            v.span.clone(),
+                            format!(
+                                "a {} is not given by one value; its settings go in `{{ … }}`",
+                                kind.name
+                            ),
                         );
                         continue;
                     }
@@ -3672,16 +4042,17 @@ impl Checker {
                 } else {
                     format!("`{}`", r.service.name)
                 };
+                let (one, many) = self.entry_word(&r.service.name);
                 let hint = if known.is_empty() {
-                    format!("{whose} declares no ports")
+                    format!("{whose} declares no {many}")
                 } else if self.services.len() == 1 {
-                    format!("the service's ports are {known}")
+                    format!("the service's {many} are {known}")
                 } else {
-                    format!("its ports are {known}")
+                    format!("its {many} are {known}")
                 };
                 self.error(
                     r.port.span.clone(),
-                    format!("`{}` is not a port of {whose}; {hint}", r.port.name),
+                    format!("`{}` is not a {one} of {whose}; {hint}", r.port.name),
                 );
             }
             Some(_) => {}

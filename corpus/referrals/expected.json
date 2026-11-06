@@ -1,0 +1,271 @@
+{
+  "service": "referrals",
+  "spec": "SPEC.md",
+  "services": [
+    "api",
+    "events",
+    "store",
+    "bank"
+  ],
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "counter-ids": {
+      "service": "events",
+      "description": "Transaction ids for grants are numbered by a counter kept in memory, which is unique for as long as one execution environment lives. A new environment counts from the start again, so its first grant reuses the id of an earlier one: the bank answers it as already credited, and the reward is recorded as granted though nothing was paid.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "open_account",
+          "user": "a"
+        },
+        {
+          "op": "open_account",
+          "user": "b"
+        },
+        {
+          "op": "send",
+          "id": "m0",
+          "body": {
+            "type": "signed_up",
+            "user": "a",
+            "ref": "b"
+          }
+        },
+        {
+          "op": "send",
+          "id": "m1",
+          "body": {
+            "type": "order_filled",
+            "user": "a"
+          }
+        },
+        {
+          "op": "send",
+          "id": "m2",
+          "body": {
+            "type": "signed_up",
+            "user": "b",
+            "ref": "a"
+          }
+        },
+        {
+          "op": "send",
+          "id": "m3",
+          "body": {
+            "type": "order_filled",
+            "user": "b"
+          }
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            "m0",
+            "m1",
+            "m2"
+          ]
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            "m3"
+          ],
+          "cold_start": true
+        },
+        {
+          "op": "get_account",
+          "user": "b"
+        }
+      ],
+      "failure": {
+        "step": 8,
+        "expected": {
+          "status": 200,
+          "body": {
+            "user": "b",
+            "balance": 150
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "user": "b",
+            "balance": 50
+          }
+        }
+      }
+    },
+    "item-id-receipt": {
+      "service": "events",
+      "description": "A message that could not be applied is reported as a batch item failure by its receipt handle instead of its message id. Lambda takes a failure it cannot match to a message of the batch as a failure of the whole batch, so the messages that were applied with it are not deleted. With one message in a batch the outcome is the same as the correct one.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "send",
+          "id": "m0",
+          "body": {
+            "type": "signed_up",
+            "user": "a",
+            "ref": "b"
+          }
+        },
+        {
+          "op": "send",
+          "id": "m1",
+          "body": {
+            "type": "order_filled",
+            "user": "a"
+          }
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            "m0",
+            "m1"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "deleted": [
+            "m0"
+          ]
+        },
+        "observed": {
+          "deleted": []
+        }
+      }
+    },
+    "refusal-deleted": {
+      "service": "events",
+      "description": "A reward the bank refuses because the account is not open is taken as done: the message is not reported as a failure, so it is deleted and never delivered again, and the reward is never paid.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "send",
+          "id": "m0",
+          "body": {
+            "type": "signed_up",
+            "user": "a",
+            "ref": "b"
+          }
+        },
+        {
+          "op": "send",
+          "id": "m1",
+          "body": {
+            "type": "order_filled",
+            "user": "a"
+          }
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            "m0",
+            "m1"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "deleted": [
+            "m0"
+          ]
+        },
+        "observed": {
+          "deleted": [
+            "m0",
+            "m1"
+          ]
+        }
+      }
+    },
+    "poison-hangs": {
+      "service": "events",
+      "description": "A body that is not JSON makes the function wait for one that parses, until Lambda stops the invocation at its timeout. The batch fails, so the message is not deleted and is delivered again for ever, with whatever came with it.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "send",
+          "id": "m0",
+          "text": "a"
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            "m0"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "deleted": [
+            "m0"
+          ]
+        },
+        "observed": {
+          "deleted": []
+        }
+      }
+    },
+    "header-case": {
+      "service": "api",
+      "description": "The function reads the viewer from the X-User header under the name as the client wrote it. A function URL gives header names in lower case, so no viewer is ever found and every request is refused.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "get_referral",
+          "user": "a",
+          "viewer": "a"
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 404,
+          "body": {
+            "error": "not_found"
+          }
+        },
+        "observed": {
+          "status": 403,
+          "body": {
+            "error": "forbidden"
+          }
+        }
+      }
+    },
+    "status-inferred": {
+      "service": "api",
+      "description": "For a user with no referral the function returns the error object itself instead of a function URL response. A function URL answers JSON without a statusCode with 200 and the JSON as its body.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "get_referral",
+          "user": "a",
+          "viewer": "a"
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 404,
+          "body": {
+            "error": "not_found"
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "error": "not_found"
+          }
+        }
+      }
+    }
+  }
+}

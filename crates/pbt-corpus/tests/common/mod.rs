@@ -219,6 +219,59 @@ pub const SHOP: Entry = Entry {
     },
 };
 
+/// referrals: a message sent is a `send` with its body, or its text when it is not JSON; a delivery is a
+/// `deliver` of the messages delivered together, with `cold_start` when the function got a new execution
+/// environment first (ADR 0043); messages are references.
+#[allow(dead_code)]
+pub const REFERRALS: Entry = Entry {
+    name: "referrals",
+    references: &["id", "messages"],
+    to_step: |call| {
+        let arg = |name: &str| {
+            call.arg(name)
+                .map_or(serde_json::Value::Null, Value::to_json)
+        };
+        let send = |field: &str, value: serde_json::Value| Step {
+            op: "send".into(),
+            args: [(field.to_string(), value)].into_iter().collect(),
+        };
+        match call.action.as_str() {
+            "sign_up" => send(
+                "body",
+                serde_json::json!({"type": "signed_up", "user": arg("user"), "ref": arg("ref")}),
+            ),
+            "fill_order" => send(
+                "body",
+                serde_json::json!({"type": "order_filled", "user": arg("user")}),
+            ),
+            "send_invalid" => send("body", arg("body")),
+            "send_text" => send("text", arg("body")),
+            "signup" | "order_filled" | "invalid_message" => {
+                let messages = std::iter::once(call)
+                    .chain(call.delivery.iter().flat_map(|d| &d.more))
+                    .map(|c| serde_json::Value::from(c.args[0].1.to_string()))
+                    .collect();
+                let mut args = std::collections::BTreeMap::from([(
+                    "messages".to_string(),
+                    serde_json::Value::Array(messages),
+                )]);
+                if call
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|d| d.departures.contains(&pbt_dsl::NEW_ENVIRONMENT))
+                {
+                    args.insert("cold_start".into(), serde_json::Value::Bool(true));
+                }
+                Step {
+                    op: "deliver".into(),
+                    args,
+                }
+            }
+            other => step(other, call, &[("user", "user"), ("viewer", "viewer")]),
+        }
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names
@@ -386,12 +439,13 @@ fn caught(entry: &Entry, mode: Mode, variant: &str, cases: usize, compare_size: 
         Size::of(minimal, entry.references),
     );
     println!(
-        "[{variant}] caught after {} cases, {} shrink attempts\n  shrunk:  {}  ({size:?})\n  minimal: {}  ({minimal_size:?})\n  same shape: {}",
+        "[{variant}] caught after {} cases, {} shrink attempts\n  shrunk:  {}  ({size:?})\n  minimal: {}  ({minimal_size:?})\n  same shape: {}\n  violation: {:?}",
         failure.cases_to_detect,
         failure.shrink_attempts,
         render(&steps),
         render(minimal),
         same_shape(&steps, minimal, entry.references),
+        failure.violation,
     );
 
     assert_eq!(

@@ -56,8 +56,11 @@ service kv_store {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}"]
-  port api = 8080
   ready_timeout = 10s
+
+  platform server {
+    port api = 8080
+  }
 }
 ```
 
@@ -68,11 +71,86 @@ service kv_store {
 | `workdir = "<path>"` | the working directory | the image's |
 | `command = ["…", …]` | the full command, replacing the image's | the image's |
 | `env NAME = "…"` | an environment variable; repeatable | the image's |
-| `port <name> = <number>` | the number the service listens on for a port name; one port for now | required |
-| `ready_timeout = <duration>` | how long to wait for every port to accept a connection (`500ms`, `10s`, `2m`, `1h`) | `30s` |
+| `ready_timeout = <duration>` | how long to wait for the service to be ready (`500ms`, `10s`, `2m`, `1h`) | `30s` |
 | `memory_limit = <size>` | a hard limit on the service's memory, as a container's (see [Resources](#resources)) | the VM's memory |
+| `platform <name> { … }` | how the service runs and is reached (below) | required |
 
-Strings in `command` and `env` may name a port, as in `"{api}"`, which stands for its number (inside the
+Every `service` block has exactly one `platform` block
+([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)). The rest of the block is what
+runs; the platform says how it runs and where it is reached. Its lines are the platform's settings,
+`<setting> = <value>`, and its resources, written `<kind> <name> = <value>` when one value defines them, as
+a port is, and otherwise as a dependency's are (see [Imitated infrastructure](#imitated-infrastructure)).
+`pbt check` reports a setting or a kind of resource the platform does not have. Two platforms are built
+in:
+
+- **`server`**: the service is a server that listens on ports. It has no settings, and one kind of
+  resource, `port <name> = <number>`, the number the service listens on; one port for now, and at least one
+  for a service that actions send requests to. The service is ready once every port accepts a connection.
+
+- **`lambda`**: the service is an AWS Lambda function. Its program does not listen: it asks the Lambda
+  Runtime API for work, as every Lambda runtime does, and the framework serves that API to it. `command`
+  starts the program, as the platform would, and `env` adds to the variables Lambda sets, which it may not
+  set itself (`AWS_LAMBDA_RUNTIME_API`, `AWS_REGION`, `_HANDLER`, `TZ` and the others Lambda sets).
+
+  ```text
+  service api {
+    …
+    command = ["./api"]
+    env STORE_URL = "http://{store.api}"
+
+    platform lambda {
+      timeout = 2s
+      url public
+    }
+  }
+
+  service events {
+    …
+    command = ["./events"]
+
+    platform lambda {
+      event_source events {
+        queue = sqs.events
+        batch_size = 10
+        report_batch_item_failures = true
+      }
+    }
+  }
+  ```
+
+  | Line | Meaning | Default |
+  |---|---|---|
+  | `timeout = <duration>` | how long an invocation may take, at most `15m`; one that takes longer is stopped and fails | `3s` |
+  | `handler = "<text>"` | `_HANDLER`, which AWS's runtime interface clients read | none |
+  | `region = "<text>"` | `AWS_REGION` | `"eu-west-1"` |
+  | `url <name>` | a function URL, at most one; requests reach it as `to api.public`, and other services as `"{api.public}"` | none |
+  | `event_source <name> { … }` | an SQS event source: `queue`, a queue of an imitated dependency, as `sqs.events` (required); `batch_size`, the most messages in one invocation, 1 to 10 (`10`); `report_batch_item_failures`, whether the function reports the messages it could not apply (`false`) | none |
+
+  A function has one execution environment, which handles one invocation at a time. It is ready once its
+  program first asks for an invocation; one that reports an initialisation error or exits first stops the
+  run with its output. An invocation that outlives the `timeout`, measured on the host, or whose program
+  exits, fails, and the next invocation starts a new environment, which runs the program's initialisation
+  again. A function URL turns each request into an event in payload format 2.0, with header names in lower
+  case, and answers with the `statusCode`, `headers`, `cookies` and `body` of the function's response; a
+  response that is JSON without a `statusCode` is answered `200` with the JSON as its body, and a function
+  error `502`.
+
+  An event source's poller receives from its queue as Lambda's does, and invokes the function with each
+  batch, as `{"Records": [...]}`. `do sqs deliver m from sqs.events` delivers through it: what is
+  delivered, and how many messages come together, are SQS's choices, and the action's `deleted` says what
+  the poller deleted. After a function error or a timeout it deletes nothing; otherwise it deletes every
+  message, unless `report_batch_item_failures` is set and the response lists `batchItemFailures`, when it
+  deletes those not listed, and none if one is named by anything but the message id of one of the batch's
+  messages. The step ends once the poller waits for messages again, even with messages still in flight.
+  Before a request to its URL or a delivery through an event source, the platform may give the function a
+  new execution environment, as Lambda may before any invocation; it is a choice, 0 being none, and a
+  report shows it on the step's line as `(new environment)`. An invocation stopped at its timeout during a
+  step is told with what was observed, as ``(`events` was stopped at its timeout of 2s)``.
+
+  For now a function runs only with `pbt run --no-isolation`, as a host process, and needs a `url` or an
+  `event_source` ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)).
+
+Strings in `command` and `env` may name a port of the service's own platform, as in `"{api}"`, which stands for its number (inside the
 `service` block a port is named alone; elsewhere it is named with its service, `kv_store.api`), or a
 dependency, as in `"http://{sqs}"`, which stands for where the service reaches it (see
 [Imitated infrastructure](#imitated-infrastructure)). With
@@ -90,12 +168,18 @@ examples are from [`shop.pbt`](../corpus/shop/shop.pbt).
 service checkout {
   …
   command = ["node", "server.js", "--port", "{api}", "--inventory", "http://{inventory.api}", "--payments", "http://{payments.api}"]
-  port api = 8080
+
+  platform server {
+    port api = 8080
+  }
 }
 
 service inventory {
   …
-  port api = 8080
+
+  platform server {
+    port api = 8080
+  }
 }
 
 action place(account from accounts, sku from skus, quantity from quantities) {
@@ -817,7 +901,8 @@ action placement(m from one of placed_order) {
 
 - **`dependency <name> { imitate <imitation> at "<host>:<port>" … }`** declares a dependency and the
   imitation that plays it. Its other lines are the imitation's settings, `<setting> = <value>`, and its
-  resources, `<kind> <name> { <setting> = <value> … }`; each value is a literal of the setting's type.
+  resources, `<kind> <name> { <setting> = <value> … }`, or `<kind> <name>` for one without settings; each
+  value is a literal of the setting's type.
   `pbt check` reports a kind or a setting the imitation does not have.
 - **`{<dependency>}`** in `command` and `env` stands for the address the service reaches it at: in a VM,
   the one after `at`, whose connections the VM's network passes to the imitation; without isolation, the
@@ -837,10 +922,13 @@ action placement(m from one of placed_order) {
   an action has that one argument. Several things delivered at once, such as messages in one receive, are
   that many actions in one step, in the order delivered, each seeing the model as the one before left it;
   a report shows them on one line, with the choice points at which the infrastructure departed from what
-  it usually does, such as `(redelivery)`. A thing no action handles, or more than one would, is a mistake
-  in the specification.
+  it usually does, such as `(redelivery)`. What those actions expect is checked under the delivery's name,
+  such as `sqs deliver on orders`, since a consumer may handle what comes together as one, and shrinking
+  may change which of them sees a failure first. A thing no action handles, or more than one would, is a
+  mistake in the specification.
 - **The step ends when the service is done**: every imitation has nothing left to do, such as no message
-  delivered and not yet deleted, and the service has sent nothing new for a moment. The `expect response`
+  delivered and not yet deleted, or every Lambda event source reading it waits for messages again, and the
+  service has sent nothing new for a moment. The `expect response`
   line's `within` bounds how long that may take, 5 s without it; a service that is not done in time fails
   with `timeout`. Every action waits so, whatever its stimulus, since a request can make the service use
   its dependencies too.
@@ -924,7 +1012,9 @@ integer. Looking up a map entry that does not exist is a mistake in the specific
 
 `pbt fmt` writes two-space indentation, one rule per line or block with the `->` of a run of rules
 aligned, a blank line between declarations (consecutive `state` and `random` lines stay together unless
-separated by a blank line), and the `service` entries in a fixed order. A line breaks as formatters break a
+separated by a blank line), and the `service` entries in a fixed order, with the `platform` block last and
+set apart by a blank line. In a `dependency` or `platform` block, a resource with settings is set apart from
+the line before it by a blank line. A line breaks as formatters break a
 call: a list, such as the fields after `with`, an object's fields or a list's elements, is on one line or
 has one item on each line.
 

@@ -9,6 +9,7 @@ publish.workspace = true
 pbt-runtime.workspace = true
 pbt-http.workspace = true
 pbt-runner.workspace = true
+pbt-lambda = { path = "../pbt-lambda" }
 pbt-imitation = { path = "../pbt-imitation" }
 pbt-sqs = { path = "../pbt-sqs" }
 serde_json = { version = "1", features = ["preserve_order"] }

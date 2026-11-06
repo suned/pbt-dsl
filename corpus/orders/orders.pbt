@@ -4,8 +4,11 @@ service orders {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}"]
-  port api = 8080
   ready_timeout = 10s
+
+  platform server {
+    port api = 8080
+  }
 }
 
 // Every order the service accepted, by id: the order as it was sent, with its id, status and total.

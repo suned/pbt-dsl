@@ -167,6 +167,7 @@ crates/
   pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037)
   pbt-sqs/           Amazon SQS, imitated against that interface only
   pbt-runner/        runs the SUT as a plain process, without isolation
+  pbt-lambda/        the AWS Lambda platform: the Runtime API, execution environments and function URLs (ADR 0043)
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
   pbt-vmm/           the macOS VM driver (Virtualization.framework); must be signed
@@ -189,6 +190,7 @@ corpus/              reference services with planted bugs, the framework's accep
   rooms/             chat rooms over GraphQL (Node, Apollo Server, graphql-ws), specified in rooms.pbt; its bugs show only in subscriptions
   fulfilment/        a warehouse fed by an SQS queue (Node, AWS SDK v3), specified in fulfilment.pbt; its bugs need an imitated queue
   shop/              three services that call each other (Node and Python), specified in shop.pbt; its bugs show only across services
+  referrals/         two AWS Lambda functions and two services they use (Go, aws-lambda-go), specified in referrals.pbt; its bugs show only on Lambda
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

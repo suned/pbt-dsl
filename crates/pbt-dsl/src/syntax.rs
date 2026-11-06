@@ -73,24 +73,36 @@ pub struct Dependency {
     pub imitation: Ident,
     /// Where the service reaches it in a VM, after `at`: `"<host>:<port>"`.
     pub at: Expr,
-    pub entries: Vec<DependencyEntry>,
+    pub entries: Vec<BlockEntry>,
     /// Comments before the closing brace.
     pub trailing: Vec<String>,
 }
 
-/// A line of a `dependency` block after `imitate`: a setting of the imitation, or a resource.
+/// `platform <name> { … }` in a `service` block: how the service runs and is reached (ADR 0043).
 #[derive(Debug, Clone, PartialEq)]
-pub enum DependencyEntry {
+pub struct Platform {
+    pub name: Ident,
+    pub entries: Vec<BlockEntry>,
+    /// Comments before the closing brace.
+    pub trailing: Vec<String>,
+}
+
+/// A line of a `dependency` block after `imitate`, or of a `platform` block: a setting, or a resource.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlockEntry {
     Setting(SettingLine),
     Resource(ResourceBlock),
 }
 
-/// `<kind> <name> { <setting> = <value> … }` in a `dependency` block.
+/// `<kind> <name> { <setting> = <value> … }` in a `dependency` or `platform` block; `<kind> <name>` for one
+/// without settings, and `<kind> <name> = <value>` for one that one value defines (ADR 0043).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResourceBlock {
     pub comments: Vec<String>,
     pub kind: Ident,
     pub name: Ident,
+    /// The value after `=`.
+    pub value: Option<Expr>,
     pub settings: Vec<SettingLine>,
     /// Comments before the closing brace.
     pub trailing: Vec<String>,
@@ -132,10 +144,8 @@ pub enum EntryKind {
         name: Ident,
         value: Expr,
     },
-    Port {
-        name: Ident,
-        number: Expr,
-    },
+    /// How the service runs and is reached (ADR 0043).
+    Platform(Platform),
     ReadyTimeout(Expr),
     /// A hard limit on the service's memory (ADR 0030).
     MemoryLimit(Expr),
@@ -150,7 +160,7 @@ impl EntryKind {
             EntryKind::Workdir(_) => "workdir",
             EntryKind::Command(_) => "command",
             EntryKind::Env { .. } => "env",
-            EntryKind::Port { .. } => "port",
+            EntryKind::Platform(_) => "platform",
             EntryKind::ReadyTimeout(_) => "ready_timeout",
             EntryKind::MemoryLimit(_) => "memory_limit",
         }
@@ -608,7 +618,7 @@ impl BinOp {
 pub const KEYWORDS: &[&str] = &[
     "service",
     "protocol",
-    "port",
+    "platform",
     "state",
     "random",
     "action",

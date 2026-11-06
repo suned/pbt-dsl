@@ -109,6 +109,10 @@ fn failure(
                 line.push_str(&format!(" ({})", d.departures.join(", ")));
             }
         }
+        // So does a request to a function that started a new execution environment first (ADR 0043).
+        if call.new_environment {
+            line.push_str(&format!(" ({})", pbt_dsl::NEW_ENVIRONMENT));
+        }
         let _ = writeln!(out, "  {:>width$}. {line}", i + 1);
     }
     let indent = " ".repeat(width + 4);

@@ -26,7 +26,13 @@ const QUIET: Duration = Duration::from_millis(25);
 /// The imitated dependencies of one test case, in the order the specification declares them.
 pub struct Infra {
     hosts: Vec<Host>,
+    /// The framework's own consumers of each dependency, by its index: Lambda's pollers (ADR 0043), each
+    /// with whether it is waiting for messages.
+    consumers: Mutex<Vec<(usize, Consumer)>>,
 }
+
+/// Whether one of the framework's own consumers is waiting for messages, with nothing in progress.
+pub type Consumer = Box<dyn Fn() -> bool + Send + Sync>;
 
 struct Host {
     shared: Arc<Shared>,
@@ -79,7 +85,30 @@ impl Infra {
             thread::spawn(move || accept(listener, s, st));
             hosts.push(Host { shared, addr, stop });
         }
-        Ok(Infra { hosts })
+        Ok(Infra {
+            hosts,
+            consumers: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Adds one of the framework's own consumers of dependency `i`, such as a Lambda event source's poller
+    /// (ADR 0043). A step is then over for the dependency once each of its consumers waits for messages
+    /// again, in a receive the imitation holds, even with messages still in flight: the framework knows that
+    /// no one will act on them.
+    pub fn add_consumer(&self, i: usize, waiting: Consumer) {
+        self.consumers.lock().expect("consumers").push((i, waiting));
+    }
+
+    /// Whether dependency `i`, holding `held` requests, has consumers of the framework's own, all of them
+    /// waiting for messages.
+    fn consumed(&self, i: usize, held: usize) -> bool {
+        let consumers = self.consumers.lock().expect("consumers");
+        let mine: Vec<&Consumer> = consumers
+            .iter()
+            .filter(|(d, _)| *d == i)
+            .map(|(_, c)| c)
+            .collect();
+        !mine.is_empty() && held >= mine.len() && mine.iter().all(|waiting| waiting())
     }
 
     /// Where each dependency listens on the host, by its index: `127.0.0.1:<port>`.
@@ -128,9 +157,10 @@ impl Infra {
         loop {
             let now = Instant::now();
             let mut wait = None;
-            for h in &self.hosts {
+            for (i, h) in self.hosts.iter().enumerate() {
                 let inner = h.shared.inner.lock().expect("imitation");
-                if inner.busy > 0 || !inner.instance.idle() {
+                if inner.busy > 0 || !(inner.instance.idle() || self.consumed(i, inner.held.len()))
+                {
                     wait = Some(Duration::from_millis(2));
                     break;
                 }

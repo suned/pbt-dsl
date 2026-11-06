@@ -758,6 +758,8 @@ dependencies = [
  "clap",
  "pbt-dsl",
  "pbt-image",
+ "pbt-imitation",
+ "pbt-lambda",
  "pbt-runner",
  "pbt-runtime",
  "pbt-vm",
@@ -788,6 +790,7 @@ dependencies = [
  "apollo-compiler",
  "pbt-http",
  "pbt-imitation",
+ "pbt-lambda",
  "pbt-runner",
  "pbt-runtime",
  "pbt-sqs",
@@ -814,6 +817,15 @@ dependencies = [
 name = "pbt-imitation"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "pbt-lambda"
+version = "0.1.0"
+dependencies = [
+ "pbt-http",
+ "pbt-runner",
  "serde_json",
 ]
 

@@ -4,8 +4,11 @@ service sessions {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}"]
-  port api = 8080
   ready_timeout = 10s
+
+  platform server {
+    port api = 8080
+  }
 }
 
 // The expiry and the lifetime of every session that has not been deleted, and every token the

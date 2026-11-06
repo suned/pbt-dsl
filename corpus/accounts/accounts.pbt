@@ -4,8 +4,11 @@ service accounts {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["python3", "server.py", "--port", "{api}"]
-  port api = 8080
   ready_timeout = 10s
+
+  platform server {
+    port api = 8080
+  }
 }
 
 // The open accounts and their balances, and every id the service has returned.

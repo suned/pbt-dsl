@@ -55,7 +55,19 @@ fn item(out: &mut String, kind: &ItemKind) {
             // A fixed order, so that every service block reads the same way. Comments move with their entry.
             let mut entries: Vec<&ServiceEntry> = entries.iter().collect();
             entries.sort_by_key(|e| ENTRY_ORDER.iter().position(|w| *w == e.kind.word()));
-            for e in entries {
+            for (i, e) in entries.iter().enumerate() {
+                if let EntryKind::Platform(p) = &e.kind {
+                    // The platform's block is set apart from the lines before it by a blank line.
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    comments(out, &e.comments, "  ");
+                    out.push_str(&format!("  platform {} {{\n", p.name.name));
+                    block_entries(out, &p.entries, false);
+                    comments(out, &p.trailing, "    ");
+                    out.push_str("  }\n");
+                    continue;
+                }
                 comments(out, &e.comments, "  ");
                 let line = match &e.kind {
                     EntryKind::Image(v)
@@ -67,9 +79,7 @@ fn item(out: &mut String, kind: &ItemKind) {
                     EntryKind::Env { name, value } => {
                         format!("env {} = {}", name.name, expr(value))
                     }
-                    EntryKind::Port { name, number } => {
-                        format!("port {} = {}", name.name, expr(number))
-                    }
+                    EntryKind::Platform(_) => unreachable!("written above"),
                 };
                 out.push_str(&format!("  {line}\n"));
             }
@@ -100,35 +110,7 @@ fn item(out: &mut String, kind: &ItemKind) {
                 d.imitation.name,
                 expr(&d.at)
             ));
-            for (i, entry) in d.entries.iter().enumerate() {
-                match entry {
-                    DependencyEntry::Setting(setting) => {
-                        comments(out, &setting.comments, "  ");
-                        out.push_str(&format!(
-                            "  {} = {}\n",
-                            setting.name.name,
-                            expr(&setting.value)
-                        ));
-                    }
-                    DependencyEntry::Resource(r) => {
-                        // A resource block is set apart from what comes before it by a blank line.
-                        let _ = i;
-                        out.push('\n');
-                        comments(out, &r.comments, "  ");
-                        out.push_str(&format!("  {} {} {{\n", r.kind.name, r.name.name));
-                        for setting in &r.settings {
-                            comments(out, &setting.comments, "    ");
-                            out.push_str(&format!(
-                                "    {} = {}\n",
-                                setting.name.name,
-                                expr(&setting.value)
-                            ));
-                        }
-                        comments(out, &r.trailing, "    ");
-                        out.push_str("  }\n");
-                    }
-                }
-            }
+            block_entries(out, &d.entries, true);
             comments(out, &d.trailing, "  ");
             out.push_str("}\n");
         }
@@ -169,10 +151,54 @@ const ENTRY_ORDER: &[&str] = &[
     "workdir",
     "command",
     "env",
-    "port",
     "ready_timeout",
     "memory_limit",
+    "platform",
 ];
+
+/// The lines of a `dependency` block after `imitate`, or of a `platform` block (ADR 0043), whose own lines
+/// are indented by `indent` spaces. A resource with settings is set apart from what comes before it by a
+/// blank line; `after_line` says whether the block has a line before its first entry, as `imitate` is.
+fn block_entries(out: &mut String, entries: &[BlockEntry], after_line: bool) {
+    let indent = if after_line { "  " } else { "    " };
+    for (i, entry) in entries.iter().enumerate() {
+        match entry {
+            BlockEntry::Setting(setting) => {
+                comments(out, &setting.comments, indent);
+                out.push_str(&format!(
+                    "{indent}{} = {}\n",
+                    setting.name.name,
+                    expr(&setting.value)
+                ));
+            }
+            BlockEntry::Resource(r) => {
+                let braced = !r.settings.is_empty() || !r.trailing.is_empty();
+                if braced && (after_line || i > 0) {
+                    out.push('\n');
+                }
+                comments(out, &r.comments, indent);
+                let head = format!("{indent}{} {}", r.kind.name, r.name.name);
+                if let Some(v) = &r.value {
+                    out.push_str(&format!("{head} = {}\n", expr(v)));
+                } else if !braced {
+                    out.push_str(&format!("{head}\n"));
+                } else {
+                    out.push_str(&format!("{head} {{\n"));
+                    for setting in &r.settings {
+                        comments(out, &setting.comments, &format!("{indent}  "));
+                        out.push_str(&format!(
+                            "{indent}  {} = {}\n",
+                            setting.name.name,
+                            expr(&setting.value)
+                        ));
+                    }
+                    comments(out, &r.trailing, &format!("{indent}  "));
+                    out.push_str(&format!("{indent}}}\n"));
+                }
+            }
+        }
+    }
+}
 
 /// Generators separated by `or`, on one line.
 fn alternatives(sources: &[Source]) -> String {
@@ -828,9 +854,18 @@ mod tests {
     }
 
     #[test]
+    fn a_platform_block_comes_last_and_its_resources_take_three_forms() {
+        // Formatting does not check the platform's declaration, so a resource of each form can be shown.
+        let messy = "service f{platform p{timeout=2s url public\nsource events{queue=sqs.events} port api=1} command=[\"./f\"]}\n";
+        let want = "service f {\n  command = [\"./f\"]\n\n  platform p {\n    timeout = 2s\n    url public\n\n    source events {\n      queue = sqs.events\n    }\n    port api = 1\n  }\n}\n";
+        assert_eq!(fmt(messy), want);
+        assert_eq!(fmt(want), want);
+    }
+
+    #[test]
     fn messy_input_becomes_canonical() {
-        let messy = "// A store.\nservice s{port api=1 image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){do http PUT \"/kv/{key}\" to s.api with body key\nwhen key in a->expect response with status 200,body \"\"\n// New keys.\notherwise->expect response with status 201\nafterwards a[key]=key}\ninvariant small{\n// At most one.\ncount(a)<=1\nall(b>= 0 for each k in a)}\n";
-        let want = "// A store.\nservice s {\n  image = \"i\"\n  port api = 1\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  do http PUT \"/kv/{key}\" to s.api with body key\n  when key in a -> expect response with status 200, body \"\"\n  // New keys.\n  otherwise     -> expect response with status 201\n  afterwards a[key] = key\n}\n\ninvariant small {\n  // At most one.\n  count(a) <= 1\n  all(b >= 0 for each k in a)\n}\n";
+        let messy = "// A store.\nservice s{platform server{port api=1} image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){do http PUT \"/kv/{key}\" to s.api with body key\nwhen key in a->expect response with status 200,body \"\"\n// New keys.\notherwise->expect response with status 201\nafterwards a[key]=key}\ninvariant small{\n// At most one.\ncount(a)<=1\nall(b>= 0 for each k in a)}\n";
+        let want = "// A store.\nservice s {\n  image = \"i\"\n\n  platform server {\n    port api = 1\n  }\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  do http PUT \"/kv/{key}\" to s.api with body key\n  when key in a -> expect response with status 200, body \"\"\n  // New keys.\n  otherwise     -> expect response with status 201\n  afterwards a[key] = key\n}\n\ninvariant small {\n  // At most one.\n  count(a) <= 1\n  all(b >= 0 for each k in a)\n}\n";
         assert_eq!(fmt(messy), want);
         assert_eq!(fmt(want), want);
     }

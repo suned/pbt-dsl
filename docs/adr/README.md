@@ -48,8 +48,8 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0009](0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md) | Pin the Rust toolchain with rustup inside devbox | Accepted |
 | [0010](0010-package-suts-as-oci-images.md) | Package SUTs as OCI images | Accepted |
 | [0011](0011-form-of-the-dsl-and-its-model-language.md) | Form of the DSL and its model language | Accepted |
-| [0012](0012-syntax-of-the-dsl-version-1.md) | Syntax of the DSL, version 1 | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md) |
-| [0013](0013-run-configuration.md) | Run configuration | Accepted |
+| [0012](0012-syntax-of-the-dsl-version-1.md) | Syntax of the DSL, version 1 | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md), [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) |
+| [0013](0013-run-configuration.md) | Run configuration | Accepted; amended by [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) |
 | [0014](0014-command-line-interface.md) | Command-line interface | Accepted |
 | [0015](0015-syntax-of-the-dsl-version-2.md) | Syntax of the DSL, version 2 | Accepted |
 | [0016](0016-test-command-line-programs-as-well-as-network-services.md) | Test command-line programs as well as network services | Proposed |
@@ -79,3 +79,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted; amended by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) |
 | [0041](0041-run-several-services-together.md) | Run several services together | Accepted |
 | [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) | Write a condition on a matched value beside its `any` | Accepted |
+| [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) | Run every service on a platform, and add AWS Lambda | Accepted |
