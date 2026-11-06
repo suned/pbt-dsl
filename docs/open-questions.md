@@ -66,6 +66,25 @@ starting points, not recommendations.
   than an image ([ADR 0010](adr/0010-package-suts-as-oci-images.md)), and how a layer that holds a
   compiled function for one operating system only is named (a Linux build in a VM, a host build without
   isolation). Joins the question on local images.
+- **Lambda functions in a VM.** [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)
+  runs functions only without isolation for now, and its last step puts them in VMs once several services
+  run in VMs ([ADR 0041](adr/0041-run-several-services-together.md)), which a system of functions needs
+  first. Two questions are the function's own:
+  - **The saved state holds an open connection.** A service in a VM is saved once it is ready and restored
+    for every test case. A server is saved listening, with no connection open; a function is ready while
+    it waits in `GET …/invocation/next`, on a connection to the framework's Runtime API that is saved with
+    the guest, while the host's side of it belongs to the run that saved it. After a restore the guest
+    waits on a connection the host does not know, and a runtime that treats a failed `/next` as fatal, as
+    aws-lambda-go does, exits. Undecided: saving before the program first connects (simple, but every test
+    case then pays for the function's initialisation, which saving was for); carrying that connection's
+    state across the restore in the VM's network, which is what the ADR's "the saved state is the
+    initialised environment, as SnapStart saves one" asks for; or resetting it and relying on runtimes
+    that retry, which not every one does.
+  - **A new environment inside a VM.** On the host a new execution environment is a new process, and so
+    is the end of an invocation stopped at its timeout. In a VM it is either the guest agent stopping and
+    starting the program again, which needs a message of its own and repeats the initialisation, as a
+    new environment should, or restoring the saved VM again, which is faithful but costs a restore for
+    each one.
 - **Event buses and delivery to functions.** Between functions, messages often go through a bus that
   routes by rules on the event's fields (EventBridge) into queues, from which a poller the platform runs
   invokes the handler in batches, retries a failed message and moves it to a dead-letter queue after a
