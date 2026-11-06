@@ -114,6 +114,21 @@ pub struct LambdaConfig {
     pub region: String,
     /// The name of the function's URL, if it has one.
     pub url: Option<String>,
+    pub event_sources: Vec<EventSourceConfig>,
+}
+
+/// An SQS event source of a function (ADR 0043): the platform's poller reads a queue of an imitated
+/// dependency and invokes the function with batches of its messages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventSourceConfig {
+    pub name: String,
+    /// The dependency and its queue, as `<dependency>.<resource>` names them.
+    pub dependency: String,
+    pub queue: String,
+    /// The most messages in one invocation.
+    pub batch_size: u64,
+    /// Whether the function reports the messages it could not apply (`ReportBatchItemFailures`).
+    pub report_batch_item_failures: bool,
 }
 
 impl LambdaConfig {
@@ -1068,7 +1083,8 @@ impl Checker {
         }
         let portless: Vec<bool> = self.services.iter().map(|(_, p)| p.is_empty()).collect();
         for ((service, span), portless) in services.iter().zip(portless) {
-            if portless && actions.iter().any(|a| a.request.is_some()) {
+            // A function is invoked by its platform, through a URL or an event source (ADR 0043).
+            if portless && service.lambda.is_none() && actions.iter().any(|a| a.request.is_some()) {
                 self.error(
                     span.clone(),
                     format!(
@@ -1588,6 +1604,7 @@ impl Checker {
             handler: None,
             region: LambdaConfig::DEFAULT_REGION.to_string(),
             url: None,
+            event_sources: Vec::new(),
         };
         let mut seen: Vec<&str> = Vec::new();
         for entry in &p.entries {
@@ -1658,10 +1675,25 @@ impl Checker {
                         }
                         config.url = Some(r.name.name.clone());
                     }
-                    "event_source" => self.error(
-                        r.kind.span.clone(),
-                        "an `event_source` is not supported yet; ADR 0043 adds it after function URLs",
-                    ),
+                    "event_source" => {
+                        if let Some(v) = &r.value {
+                            self.error(
+                                v.span.clone(),
+                                "an event source's settings go in `{ … }`, such as `{ queue = sqs.events }`",
+                            );
+                            continue;
+                        }
+                        if config.event_sources.iter().any(|e| e.name == r.name.name) {
+                            self.error(
+                                r.name.span.clone(),
+                                format!("there is already an event source `{}`", r.name.name),
+                            );
+                            continue;
+                        }
+                        if let Some(e) = self.event_source(r) {
+                            config.event_sources.push(e);
+                        }
+                    }
                     "port" => self.error(
                         r.kind.span.clone(),
                         "a function has no ports: it asks Lambda for work, and is reached through a `url`, such as `url public`",
@@ -1676,6 +1708,94 @@ impl Checker {
             }
         }
         config
+    }
+
+    /// An `event_source` resource of `lambda`: an SQS queue of an imitated dependency, and how its poller
+    /// invokes the function (ADR 0043).
+    fn event_source(&mut self, r: &ResourceBlock) -> Option<EventSourceConfig> {
+        let mut queue = None;
+        let mut batch_size = 10;
+        let mut report = false;
+        let mut seen: Vec<&str> = Vec::new();
+        for line in &r.settings {
+            let key = line.name.name.as_str();
+            if seen.contains(&key) {
+                self.error(line.name.span.clone(), format!("`{key}` is already set"));
+                continue;
+            }
+            seen.push(key);
+            match (key, &line.value.kind) {
+                ("queue", ExprKind::Read(d, q)) => {
+                    let Some(def) = self.dependencies.iter().find(|x| x.name == d.name) else {
+                        let known = protocol::names(self.dependency_names.iter().map(String::as_str));
+                        self.error(
+                            d.span.clone(),
+                            format!("`{}` is not a dependency; the dependencies are {known}", d.name),
+                        );
+                        continue;
+                    };
+                    if def.imitation != "sqs" {
+                        self.error(
+                            d.span.clone(),
+                            format!(
+                                "an event source reads an SQS queue, but `{}` imitates `{}`",
+                                d.name, def.imitation
+                            ),
+                        );
+                        continue;
+                    }
+                    if !def.resources.iter().any(|x| x.kind == "queue" && x.name == q.name) {
+                        let known = protocol::names(def.resources.iter().map(|x| x.name.as_str()));
+                        self.error(
+                            q.span.clone(),
+                            format!(
+                                "`{}` is not a queue of `{}`; its queues are {known}",
+                                q.name, d.name
+                            ),
+                        );
+                        continue;
+                    }
+                    queue = Some((d.name.clone(), q.name.clone()));
+                }
+                ("queue", _) => self.error(
+                    line.value.span.clone(),
+                    "`queue` names a queue of a dependency, such as `sqs.events`",
+                ),
+                ("batch_size", ExprKind::Num(n)) if (1..=10).contains(n) => batch_size = *n as u64,
+                ("batch_size", _) => self.error(
+                    line.value.span.clone(),
+                    "`batch_size` is a number of messages from 1 to 10",
+                ),
+                ("report_batch_item_failures", ExprKind::Bool(b)) => report = *b,
+                ("report_batch_item_failures", _) => self.error(
+                    line.value.span.clone(),
+                    "`report_batch_item_failures` is `true` or `false`",
+                ),
+                _ => self.error(
+                    line.name.span.clone(),
+                    format!(
+                        "`{key}` is not a setting of an event source; its settings are `queue`, `batch_size` and `report_batch_item_failures`"
+                    ),
+                ),
+            }
+        }
+        if !seen.contains(&"queue") {
+            self.error(
+                r.name.span.clone(),
+                format!(
+                    "the event source `{}` needs a `queue`, such as `queue = sqs.events`",
+                    r.name.name
+                ),
+            );
+        }
+        let (dependency, queue) = queue?;
+        Some(EventSourceConfig {
+            name: r.name.name.clone(),
+            dependency,
+            queue,
+            batch_size,
+            report_batch_item_failures: report,
+        })
     }
 
     /// What a service's entry points are called, one and several: ports, or a function's URL (ADR 0043).

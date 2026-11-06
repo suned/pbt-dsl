@@ -14,6 +14,7 @@
 
 mod api;
 mod base64;
+pub mod event_source;
 pub mod url;
 
 use std::io::{self, Read};

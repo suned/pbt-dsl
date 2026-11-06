@@ -1,12 +1,11 @@
 //! Acceptance test for `corpus/referrals` (ADR 0004, 0043), driven by its specification `referrals.pbt`,
-//! with its function run on the Lambda platform the framework serves and its services as host processes:
-//! the correct version raises no violation across many seeds, and every planted bug the specification can
-//! reach so far is caught with the expected kind and shrunk to no larger than its known minimal case.
-//! Metrics are printed; run with `--nocapture` to see them.
+//! with its functions run on the Lambda platform the framework serves and its services as host processes:
+//! the correct version raises no violation across many seeds, and every planted bug is caught with the
+//! expected kind and shrunk to no larger than its known minimal case. Metrics are printed; run with
+//! `--nocapture` to see them.
 //!
 //! The programs are built into `corpus/referrals/bin/` with `go build` beforehand, as `devbox run test-pbt`
-//! does. The bugs in the `events` function wait for event sources (ADR 0043's next step); they are listed
-//! in the manifest but not tested here.
+//! does.
 //!
 //! Budgets can be raised with `PBT_CASES` (test cases per run) and `PBT_SEEDS` (runs of the correct
 //! version).
@@ -47,4 +46,24 @@ fn header_case() {
 #[test]
 fn status_inferred() {
     common::assert_caught(&REFERRALS, Mode::Process, "status-inferred", 200);
+}
+
+#[test]
+fn counter_ids() {
+    common::assert_caught(&REFERRALS, Mode::Process, "counter-ids", 2000);
+}
+
+#[test]
+fn item_id_receipt() {
+    common::assert_caught(&REFERRALS, Mode::Process, "item-id-receipt", 500);
+}
+
+#[test]
+fn refusal_deleted() {
+    common::assert_caught(&REFERRALS, Mode::Process, "refusal-deleted", 500);
+}
+
+#[test]
+fn poison_hangs() {
+    common::assert_caught(&REFERRALS, Mode::Process, "poison-hangs", 500);
 }

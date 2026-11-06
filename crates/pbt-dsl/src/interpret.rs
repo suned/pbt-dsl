@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pbt_runner::{Effect, FileChange, IO_TIMEOUT, Received, Sut};
@@ -51,6 +52,9 @@ pub struct Call {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Delivery {
     choices: Vec<u64>,
+    /// The function an event source invokes with the delivery starts a new execution environment first
+    /// (ADR 0043).
+    new_environment: Option<String>,
     /// The choice points at which the imitation departed from the well-behaved choice, in order, for the
     /// report, such as `redelivery`.
     pub departures: Vec<&'static str>,
@@ -199,6 +203,9 @@ fn refusal(r: Refusal) -> EvalError {
     }
 }
 
+/// How a report names the platform's choice of a new execution environment (ADR 0043).
+const NEW_ENVIRONMENT: &str = "new environment";
+
 /// Chooses with the test case's choices, and records them, so that the same choices can be made again
 /// when the step runs (ADR 0038).
 struct Recording<'a> {
@@ -273,6 +280,14 @@ pub struct Ports {
     sessions: Sessions,
     /// The imitated dependencies, when the specification has any (ADR 0038).
     infra: Option<Infra>,
+    /// The Lambda functions invoked through event sources, by service name, with their pollers (ADR 0043).
+    functions: BTreeMap<
+        String,
+        (
+            Arc<pbt_lambda::Function>,
+            Vec<pbt_lambda::event_source::EventSource>,
+        ),
+    >,
 }
 
 /// What a request did: the response's fields, or why there is no response; how long it took; the effects
@@ -451,6 +466,7 @@ impl Spec {
             by_name: BTreeMap::from([(self.program.port.clone(), sut)]),
             sessions: Sessions::default(),
             infra: None,
+            functions: BTreeMap::new(),
         }
     }
 
@@ -485,7 +501,31 @@ impl Spec {
             by_name,
             sessions: Sessions::default(),
             infra,
+            functions: BTreeMap::new(),
         }
+    }
+
+    /// Adds a Lambda function that event sources invoke, with their pollers, each by the dependency it reads
+    /// (ADR 0043). A step on that dependency is over once the function's pollers wait for messages again.
+    pub fn add_function(
+        &self,
+        ports: &mut Ports,
+        service: &str,
+        function: Arc<pbt_lambda::Function>,
+        pollers: Vec<(String, pbt_lambda::event_source::EventSource)>,
+    ) {
+        let infra = ports
+            .infra
+            .as_ref()
+            .expect("an event source reads an imitated dependency");
+        let mut kept = Vec::new();
+        for (dependency, poller) in pollers {
+            infra.add_consumer(self.dependency_index(&dependency), poller.waiting_flag());
+            kept.push(poller);
+        }
+        ports
+            .functions
+            .insert(service.to_string(), (function, kept));
     }
 
     /// Starts the imitated dependencies for a test case, before the service, which finds them at the
@@ -2099,6 +2139,7 @@ impl StateMachine for Spec {
             by_name,
             sessions,
             infra,
+            ..
         } = ports;
         let sut = by_name.get_mut(port).expect("checked: a port");
         let mut start = Instant::now();
@@ -2306,8 +2347,20 @@ impl StateMachine for Spec {
             .as_ref()
             .map(|d| d.more.clone())
             .unwrap_or_default();
+        // What a delivery's actions expect of the things delivered is named after the delivery too: a
+        // consumer may handle what comes together as one, as Lambda's poller does a batch, so shrinking may
+        // change which action sees the failure first (ADR 0043). Invariants keep their names.
+        let delivered = call.delivery.is_some();
+        let named = |sub: &Call, r: Result<(), Violation>| {
+            r.map_err(|mut v| {
+                if delivered && v.check == sub.action {
+                    v.check = step_check.clone();
+                }
+                v
+            })
+        };
         let mut expected = Vec::new();
-        self.check_one(model, &call, response, &mut expected)?;
+        named(&call, self.check_one(model, &call, response, &mut expected))?;
         // Several things delivered in one step are that many actions, in the order delivered, each seeing
         // the model as the one before left it.
         for (k, sub) in more.iter().enumerate() {
@@ -2319,7 +2372,10 @@ impl StateMachine for Spec {
                 infra: None,
                 ..response.clone()
             };
-            self.check_one(model, sub, &sub_response, &mut expected)?;
+            named(
+                sub,
+                self.check_one(model, sub, &sub_response, &mut expected),
+            )?;
         }
         self.check_dependency_calls(&step_check, &expected, &step.observed)
     }
@@ -3228,6 +3284,18 @@ impl Spec {
         }
     }
 
+    /// The function whose event source reads queue `resource` of dependency `dependency`, if one does.
+    fn event_source_function(&self, dependency: &str, resource: &str) -> Option<&str> {
+        self.program.services.iter().find_map(|s| {
+            let lambda = s.lambda.as_ref()?;
+            lambda
+                .event_sources
+                .iter()
+                .any(|e| e.dependency == dependency && e.queue == resource)
+                .then_some(s.name.as_str())
+        })
+    }
+
     fn dependency_index(&self, name: &str) -> usize {
         self.program
             .dependencies
@@ -3337,9 +3405,19 @@ impl Spec {
                 }
             })
             .collect();
+        // A function that an event source invokes with the delivery may get a new execution environment
+        // first, as Lambda may give it one before any invocation (ADR 0043).
+        let mut new_environment = None;
+        if let Some(function) = self.event_source_function(&op.dependency, &op.resource)
+            && c.draw(1) == 1
+        {
+            new_environment = Some(function.to_string());
+            departures.push(NEW_ENVIRONMENT);
+        }
         let mut first = calls.remove(0);
         first.delivery = Some(Delivery {
             choices,
+            new_environment,
             departures,
             more: calls,
         });
@@ -3372,6 +3450,14 @@ impl Spec {
             .unwrap_or(IO_TIMEOUT);
         let d = self.dependency_index(&op.dependency);
         let handle = self.handle_word(d);
+        if let Some(function) = call
+            .delivery
+            .as_ref()
+            .and_then(|d| d.new_environment.as_ref())
+            && let Some((f, _)) = ports.functions.get(function)
+        {
+            f.new_environment();
+        }
         let infra = ports
             .infra
             .as_ref()

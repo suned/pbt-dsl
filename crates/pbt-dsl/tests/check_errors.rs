@@ -1102,9 +1102,39 @@ fn lambda_mistakes() {
             "referrals.pbt:13:9: error: a function has at most one URL, as on Lambda",
         ),
         (
-            "    url public\n",
-            "    url public\n\n    event_source events {\n      queue = sqs.events\n    }\n",
-            "referrals.pbt:14:5: error: an `event_source` is not supported yet; ADR 0043 adds it after function URLs",
+            "queue = sqs.events",
+            "queue = sqs.event",
+            "referrals.pbt:28:19: error: `event` is not a queue of `sqs`; its queues are `events`",
+        ),
+        (
+            "queue = sqs.events",
+            "queue = sqss.events",
+            "referrals.pbt:28:15: error: `sqss` is not a dependency; the dependencies are `sqs`",
+        ),
+        (
+            "queue = sqs.events",
+            "queue = \"events\"",
+            "referrals.pbt:28:15: error: `queue` names a queue of a dependency, such as `sqs.events`",
+        ),
+        (
+            "      queue = sqs.events\n",
+            "",
+            "referrals.pbt:27:18: error: the event source `events` needs a `queue`, such as `queue = sqs.events`",
+        ),
+        (
+            "batch_size = 10",
+            "batch_size = 11",
+            "referrals.pbt:29:20: error: `batch_size` is a number of messages from 1 to 10",
+        ),
+        (
+            "report_batch_item_failures = true",
+            "report_batch_item_failures = \"yes\"",
+            "referrals.pbt:30:36: error: `report_batch_item_failures` is `true` or `false`",
+        ),
+        (
+            "batch_size = 10",
+            "batch_window = 10",
+            "referrals.pbt:29:7: error: `batch_window` is not a setting of an event source; its settings are `queue`, `batch_size` and `report_batch_item_failures`",
         ),
         (
             "  env STORE_URL",
@@ -1114,7 +1144,7 @@ fn lambda_mistakes() {
         (
             "to api.public",
             "to api.publik",
-            "referrals.pbt:66:42: error: `publik` is not a URL of `api`; its URLs are `public`",
+            "referrals.pbt:101:42: error: `publik` is not a URL of `api`; its URLs are `public`",
         ),
     ] {
         assert_eq!(first_line(from, to), want, "{to}");

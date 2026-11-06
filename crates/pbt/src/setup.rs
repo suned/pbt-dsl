@@ -42,11 +42,15 @@ pub fn sut_factory<'a>(
 ) -> Result<(Factory<'a>, Setup), SetupError> {
     let services = spec.services().to_vec();
     for service in &services {
-        if service.entry_point().is_none() {
+        let invoked = service
+            .lambda
+            .as_ref()
+            .is_some_and(|l| l.url.is_some() || !l.event_sources.is_empty());
+        if service.entry_point().is_none() && !invoked {
             return Err(SetupError::Spec(match service.lambda {
                 None => format!("`{}` declares no port", service.name),
                 Some(_) => format!(
-                    "`{}` has no `url`, so nothing invokes it; event sources come next (ADR 0043)",
+                    "`{}` has neither a `url` nor an `event_source`, so nothing invokes it",
                     service.name
                 ),
             }));
@@ -202,6 +206,7 @@ fn processes<'a>(
         // Started one after another, in no order the services may rely on (ADR 0041). Those started
         // before one that fails are stopped as the map is dropped.
         let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
+        let mut functions = Vec::new();
         for ((service, ports), cwd) in services.iter().zip(numbers).zip(&cwds) {
             let names = Names {
                 dependencies: dependencies.clone(),
@@ -233,12 +238,20 @@ fn processes<'a>(
                 let function = std::sync::Arc::new(
                     pbt_lambda::Function::start(launch).unwrap_or_else(|e| failed(e)),
                 );
-                let url = lambda.url.as_ref().expect("checked: a URL");
-                let listener = urls
-                    .remove(&format!("{}.{url}", service.name))
-                    .expect("a listener for every URL");
-                let url = pbt_lambda::url::FunctionUrl::serve(function, listener, lambda.timeout);
-                suts.insert(service.name.clone(), Box::new(url));
+                if let Some(url) = &lambda.url {
+                    let listener = urls
+                        .remove(&format!("{}.{url}", service.name))
+                        .expect("a listener for every URL");
+                    let url = pbt_lambda::url::FunctionUrl::serve(
+                        std::sync::Arc::clone(&function),
+                        listener,
+                        lambda.timeout,
+                    );
+                    suts.insert(service.name.clone(), Box::new(url));
+                }
+                if !lambda.event_sources.is_empty() {
+                    functions.push((service, function));
+                }
                 continue;
             }
             let launch = Launch {
@@ -251,7 +264,33 @@ fn processes<'a>(
             let process = Process::start(&launch).unwrap_or_else(|e| failed(e));
             suts.insert(service.name.clone(), Box::new(process));
         }
-        spec.ports_of(suts, infra)
+        let mut ports = spec.ports_of(suts, infra);
+        // Each event source polls its queue once the function is ready (ADR 0043).
+        for (service, function) in functions {
+            let lambda = service.lambda.as_ref().expect("a function");
+            let pollers = lambda
+                .event_sources
+                .iter()
+                .map(|e| {
+                    let launch = pbt_lambda::event_source::EventSourceLaunch {
+                        sqs: dependencies[&e.dependency]
+                            .parse()
+                            .expect("an imitation listens on an address"),
+                        queue: queue_name(spec, &e.dependency, &e.queue),
+                        batch_size: e.batch_size,
+                        report_batch_item_failures: e.report_batch_item_failures,
+                        region: lambda.region.clone(),
+                    };
+                    let poller = pbt_lambda::event_source::EventSource::start(
+                        std::sync::Arc::clone(&function),
+                        launch,
+                    );
+                    (e.dependency.clone(), poller)
+                })
+                .collect();
+            spec.add_function(&mut ports, &service.name, function, pollers);
+        }
+        ports
     };
     Ok((
         Box::new(factory),
@@ -259,6 +298,22 @@ fn processes<'a>(
             description: description.into(),
         },
     ))
+}
+
+/// The name SQS knows queue `resource` of dependency `dependency` by: its `name` setting, or the resource's
+/// name.
+fn queue_name(spec: &Spec, dependency: &str, resource: &str) -> String {
+    spec.dependencies()
+        .iter()
+        .find(|d| d.name == dependency)
+        .and_then(|d| d.resources.iter().find(|r| r.name == resource))
+        .and_then(|r| {
+            r.settings.iter().find_map(|(n, v)| match v {
+                pbt_imitation::Val::Text(t) if n == "name" => Some(t.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| resource.to_string())
 }
 
 /// The working directory on the host. A `workdir` inside a layer's path is that place in the layer's

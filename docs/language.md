@@ -103,6 +103,19 @@ in:
       url public
     }
   }
+
+  service events {
+    …
+    command = ["./events"]
+
+    platform lambda {
+      event_source events {
+        queue = sqs.events
+        batch_size = 10
+        report_batch_item_failures = true
+      }
+    }
+  }
   ```
 
   | Line | Meaning | Default |
@@ -111,6 +124,7 @@ in:
   | `handler = "<text>"` | `_HANDLER`, which AWS's runtime interface clients read | none |
   | `region = "<text>"` | `AWS_REGION` | `"eu-west-1"` |
   | `url <name>` | a function URL, at most one; requests reach it as `to api.public`, and other services as `"{api.public}"` | none |
+  | `event_source <name> { … }` | an SQS event source: `queue`, a queue of an imitated dependency, as `sqs.events` (required); `batch_size`, the most messages in one invocation, 1 to 10 (`10`); `report_batch_item_failures`, whether the function reports the messages it could not apply (`false`) | none |
 
   A function has one execution environment, which handles one invocation at a time. It is ready once its
   program first asks for an invocation; one that reports an initialisation error or exits first stops the
@@ -119,9 +133,21 @@ in:
   again. A function URL turns each request into an event in payload format 2.0, with header names in lower
   case, and answers with the `statusCode`, `headers`, `cookies` and `body` of the function's response; a
   response that is JSON without a `statusCode` is answered `200` with the JSON as its body, and a function
-  error `502`. For now a function runs only with `pbt run --no-isolation`, as a host process, and needs a
-  `url`; an SQS `event_source`, and the platform's choice of a new environment before an invocation, come
-  next ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)).
+  error `502`.
+
+  An event source's poller receives from its queue as Lambda's does, and invokes the function with each
+  batch, as `{"Records": [...]}`. `do sqs deliver m from sqs.events` delivers through it: what is
+  delivered, and how many messages come together, are SQS's choices, and the action's `deleted` says what
+  the poller deleted. After a function error or a timeout it deletes nothing; otherwise it deletes every
+  message, unless `report_batch_item_failures` is set and the response lists `batchItemFailures`, when it
+  deletes those not listed, and none if one is named by anything but the message id of one of the batch's
+  messages. The step ends once the poller waits for messages again, even with messages still in flight.
+  Before a delivery through an event source, the platform may give the function a new execution
+  environment, as Lambda may before any invocation; it is a choice, 0 being none, and a report shows it as
+  `(new environment)`.
+
+  For now a function runs only with `pbt run --no-isolation`, as a host process, and needs a `url` or an
+  `event_source` ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)).
 
 Strings in `command` and `env` may name a port of the service's own platform, as in `"{api}"`, which stands for its number (inside the
 `service` block a port is named alone; elsewhere it is named with its service, `kv_store.api`), or a
@@ -895,10 +921,13 @@ action placement(m from one of placed_order) {
   an action has that one argument. Several things delivered at once, such as messages in one receive, are
   that many actions in one step, in the order delivered, each seeing the model as the one before left it;
   a report shows them on one line, with the choice points at which the infrastructure departed from what
-  it usually does, such as `(redelivery)`. A thing no action handles, or more than one would, is a mistake
-  in the specification.
+  it usually does, such as `(redelivery)`. What those actions expect is checked under the delivery's name,
+  such as `sqs deliver on orders`, since a consumer may handle what comes together as one, and shrinking
+  may change which of them sees a failure first. A thing no action handles, or more than one would, is a
+  mistake in the specification.
 - **The step ends when the service is done**: every imitation has nothing left to do, such as no message
-  delivered and not yet deleted, and the service has sent nothing new for a moment. The `expect response`
+  delivered and not yet deleted, or every Lambda event source reading it waits for messages again, and the
+  service has sent nothing new for a moment. The `expect response`
   line's `within` bounds how long that may take, 5 s without it; a service that is not done in time fails
   with `timeout`. Every action waits so, whatever its stimulus, since a request can make the service use
   its dependencies too.

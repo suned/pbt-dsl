@@ -758,6 +758,7 @@ dependencies = [
  "clap",
  "pbt-dsl",
  "pbt-image",
+ "pbt-imitation",
  "pbt-lambda",
  "pbt-runner",
  "pbt-runtime",
