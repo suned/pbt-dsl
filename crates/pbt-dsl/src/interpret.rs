@@ -533,7 +533,9 @@ impl Spec {
     }
 
     /// Connects each service's port to its running service, by service name, with the imitated
-    /// dependencies they were started with (ADR 0041). Every service must have one.
+    /// dependencies they were started with (ADR 0041). Every service with an entry point must have one. A
+    /// service without one, such as a function invoked only by an event source, may have one too, whose
+    /// clock is set and whose effects are observed as every service's are (ADR 0044).
     pub fn ports_of(
         &self,
         mut suts: BTreeMap<String, Box<dyn Sut>>,
@@ -543,12 +545,14 @@ impl Spec {
             .program
             .services
             .iter()
-            .filter_map(|s| {
-                let port = s.entry_point()?;
-                let sut = suts
-                    .remove(&s.name)
-                    .expect("a running service for every service");
-                Some((format!("{}.{port}", s.name), sut))
+            .filter_map(|s| match s.entry_point() {
+                Some(port) => {
+                    let sut = suts
+                        .remove(&s.name)
+                        .expect("a running service for every service");
+                    Some((format!("{}.{port}", s.name), sut))
+                }
+                None => suts.remove(&s.name).map(|sut| (s.name.clone(), sut)),
             })
             .collect();
         Ports {

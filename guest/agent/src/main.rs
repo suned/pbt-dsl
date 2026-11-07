@@ -16,8 +16,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use pbt_agent_proto::{
-    CONTROL_PORT, Change, FileEffect, MAX_CONTENTS, Reply, Request, Version, WORK_DIR, forward_port,
+    CONTROL_PORT, Change, FileEffect, MAX_CONTENTS, RUNTIME_API, Reply, Request, Version, WORK_DIR,
+    forward_port,
 };
+use pbt_lambda_runtime::Api;
 
 /// The read-only contents of the work directory, from the initrd.
 const WORK_LOWER: &str = "/work-base";
@@ -40,6 +42,8 @@ const NAME_SERVER: &str = "10.0.2.2";
 /// The TCP ports connections are forwarded to (ADR 0041).
 static FORWARDED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static SUTS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+/// The Lambda function the VM runs, once `StartFunction` has been sent (ADR 0044).
+static FUNCTION: Mutex<Option<Function>> = Mutex::new(None);
 /// The prepared root: the number of image layers and the directory that keeps its changes, or `None`
 /// before `PrepareRoot`.
 static ROOT_LAYERS: Mutex<Option<(usize, String)>> = Mutex::new(None);
@@ -340,7 +344,203 @@ fn handle(request: Request) -> io::Result<Reply> {
         Request::MemoryEvents => Reply::MemoryEvents {
             oom_kills: oom_kills(),
         },
+        Request::StartFunction {
+            argv,
+            cwd,
+            env,
+            ready_timeout_ms,
+            memory_limit,
+            arn,
+        } => {
+            let mut function = FUNCTION.lock().expect("function");
+            if function.is_some() {
+                return Err(io::Error::other("the function is already started"));
+            }
+            sut_cgroup(memory_limit)?;
+            if ROOT_LAYERS.lock().expect("root layers").is_some() {
+                show_cgroup()?;
+            }
+            let listener = std::net::TcpListener::bind(RUNTIME_API)?;
+            let mut started = Function {
+                api: Api::serve(listener, arn),
+                argv,
+                cwd,
+                env,
+                ready_timeout: Duration::from_millis(ready_timeout_ms),
+                program: None,
+            };
+            started.start()?;
+            *function = Some(started);
+            Reply::Ready
+        }
+        Request::Invoke {
+            id,
+            payload,
+            timeout_ms,
+        } => invoke(&id, &payload, timeout_ms)?,
+        Request::NewEnvironment => {
+            let mut function = FUNCTION.lock().expect("function");
+            let function = function
+                .as_mut()
+                .ok_or_else(|| io::Error::other("no function is started"))?;
+            function.stop();
+            function.api.reset();
+            empty_tmp()?;
+            function.start()?;
+            Reply::Done
+        }
     })
+}
+
+/// A Lambda function's execution environment (ADR 0044): the Runtime API it is served on a listener that
+/// outlives environments, and its program.
+struct Function {
+    api: Arc<Api>,
+    argv: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<String>,
+    ready_timeout: Duration,
+    program: Option<Program>,
+}
+
+/// A running program, shared with the invocation in progress, and the tail of its output.
+struct Program {
+    child: Arc<Mutex<Child>>,
+    output: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Function {
+    /// Starts the program and waits until it first asks for an invocation.
+    fn start(&mut self) -> io::Result<()> {
+        let mut child = command(&self.argv, self.cwd.clone(), &self.env, true)?
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        for stream in [
+            Box::new(child.stdout.take().expect("piped stdout")) as Box<dyn Read + Send>,
+            Box::new(child.stderr.take().expect("piped stderr")),
+        ] {
+            let output = Arc::clone(&output);
+            thread::spawn(move || keep_tail(stream, &output));
+        }
+        self.program = Some(Program {
+            child: Arc::new(Mutex::new(child)),
+            output,
+        });
+        let deadline = Instant::now() + self.ready_timeout;
+        loop {
+            let state = self.api.wait(Duration::from_millis(10));
+            if let Some(body) = state.init_error {
+                return Err(self.failure(&format!(
+                    "the function reported an initialisation error, {}",
+                    String::from_utf8_lossy(&body)
+                )));
+            }
+            if state.ready {
+                return Ok(());
+            }
+            if let Some(status) = self.exited() {
+                return Err(self.failure(&format!(
+                    "the function exited ({status}) before it asked for an invocation"
+                )));
+            }
+            if Instant::now() > deadline {
+                return Err(self.failure(&format!(
+                    "the function did not ask for an invocation within {:?}",
+                    self.ready_timeout
+                )));
+            }
+        }
+    }
+
+    fn exited(&self) -> Option<std::process::ExitStatus> {
+        let program = self.program.as_ref()?;
+        program.child.lock().expect("program").try_wait().ok()?
+    }
+
+    fn stop(&mut self) {
+        if let Some(program) = self.program.take() {
+            let mut child = program.child.lock().expect("program");
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// An error that says `why`, with the program's output, once it is stopped.
+    fn failure(&mut self, why: &str) -> io::Error {
+        let output = self.program.as_ref().map(|p| Arc::clone(&p.output));
+        self.stop();
+        // Give the output threads a moment to collect the last of it.
+        thread::sleep(Duration::from_millis(50));
+        let output = output
+            .map(|o| String::from_utf8_lossy(&o.lock().expect("output")).into_owned())
+            .unwrap_or_default();
+        io::Error::other(format!("{why}. Its output:\n{output}"))
+    }
+}
+
+/// Hands an invocation to the function's program and waits for what it posts. Gives up when the program
+/// exits, or when a new environment replaces it, which the framework starts once it has given up at the
+/// function's timeout.
+fn invoke(id: &str, payload: &[u8], timeout_ms: u64) -> io::Result<Reply> {
+    let (api, child, output) = {
+        let function = FUNCTION.lock().expect("function");
+        let function = function
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no function is started"))?;
+        let program = function
+            .program
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the function's program is not running"))?;
+        (
+            Arc::clone(&function.api),
+            Arc::clone(&program.child),
+            Arc::clone(&program.output),
+        )
+    };
+    let generation = api.generation();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    api.submit(id, payload, now_ms + timeout_ms as i64);
+    loop {
+        if let Some(posted) = api.take_result(id, Duration::from_millis(5)) {
+            return Ok(match posted {
+                Ok(body) => Reply::Invoked { body, error: false },
+                Err(body) => Reply::Invoked { body, error: true },
+            });
+        }
+        if api.generation() != generation {
+            return Err(io::Error::other("the environment was replaced"));
+        }
+        let exited = child.lock().expect("program").try_wait()?;
+        if let Some(status) = exited {
+            thread::sleep(Duration::from_millis(50));
+            let output = String::from_utf8_lossy(&output.lock().expect("output")).into_owned();
+            return Err(io::Error::other(format!(
+                "the function exited ({status}) during an invocation. Its output:\n{output}"
+            )));
+        }
+    }
+}
+
+/// Empties the function's `/tmp`, which a new execution environment starts without (ADR 0044).
+fn empty_tmp() -> io::Result<()> {
+    let tmp = if ROOT_LAYERS.lock().expect("root layers").is_some() {
+        format!("{ROOT}/tmp")
+    } else {
+        "/tmp".to_string()
+    };
+    for entry in fs::read_dir(&tmp)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// How much of a SUT's output is kept for error messages.

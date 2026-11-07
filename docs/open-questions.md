@@ -65,7 +65,9 @@ starting points, not recommendations.
   layer. Undecided: how a function is packaged when its build produces archives and runtime layers rather
   than an image ([ADR 0010](adr/0010-package-suts-as-oci-images.md)), and how a layer that holds a
   compiled function for one operating system only is named (a Linux build in a VM, a host build without
-  isolation). Joins the question on local images.
+  isolation). Until it is decided, the acceptance tests run `referrals` in VMs from a copy of the entry
+  built for Linux ([ADR 0044](adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)). Joins
+  the question on local images.
 - **Event buses and delivery to functions.** Between functions, messages often go through a bus that
   routes by rules on the event's fields (EventBridge) into queues, from which a poller the platform runs
   invokes the handler in batches, retries a failed message and moves it to a dead-letter queue after a

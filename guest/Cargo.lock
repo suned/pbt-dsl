@@ -26,6 +26,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "pbt-agent-proto",
+ "pbt-lambda-runtime",
  "serde_json",
 ]
 
@@ -34,6 +35,17 @@ name = "pbt-agent-proto"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "pbt-http"
+version = "0.1.0"
+
+[[package]]
+name = "pbt-lambda-runtime"
+version = "0.1.0"
+dependencies = [
+ "pbt-http",
 ]
 
 [[package]]

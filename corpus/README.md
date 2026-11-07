@@ -100,7 +100,8 @@ first entry whose services are compiled: its self-check builds them with `go bui
 `aws-lambda-go` on its first run, and plays the Lambda platform itself, with a Runtime API server for each
 execution environment. The acceptance tests run `go build` into `bin/` first, as `devbox run test-pbt`
 does, and `pbt run --no-isolation` serves the Lambda platform to the functions. Every one of its bugs is
-caught.
+caught. In VMs (`referrals_vm`), its programs run from a copy of the entry built for Linux, since `bin/`
+holds the host build; the correct variant and `counter-ids`, which needs a new environment, are tested.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

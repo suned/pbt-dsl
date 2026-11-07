@@ -14,6 +14,9 @@ pub const fn forward_port(port: u16) -> u32 {
     0x10000 + port as u32
 }
 
+/// Where the agent serves a Lambda function's program the Runtime API (ADR 0044): `AWS_LAMBDA_RUNTIME_API`.
+pub const RUNTIME_API: &str = "127.0.0.1:9001";
+
 /// The directory a SUT may write to. Its changes are reported by `FileEffects`.
 pub const WORK_DIR: &str = "/work";
 
@@ -79,6 +82,31 @@ pub enum Request {
     Sync,
     /// How many times the kernel has killed the SUT's cgroup for needing more than its memory limit.
     MemoryEvents,
+    /// Starts a Lambda function's program like `Spawn`, serving it the Runtime API at `RUNTIME_API` as the
+    /// function `arn` (ADR 0044), and waits until it first asks for an invocation. Fails if it reports an
+    /// initialisation error or exits first, or `ready_timeout_ms` passes, with its output in the message.
+    StartFunction {
+        argv: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        env: Vec<String>,
+        ready_timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_limit: Option<u64>,
+        arn: String,
+    },
+    /// Hands invocation `id` to the function's program, with a deadline `timeout_ms` from now on the
+    /// guest's clock, and answers with what it posts. Sent on a connection of its own, so that the framework
+    /// can give up on it at the timeout and start a new environment.
+    Invoke {
+        id: String,
+        payload: Vec<u8>,
+        timeout_ms: u64,
+    },
+    /// Stops the function's program, empties `/tmp`, and starts the program again, waiting as
+    /// `StartFunction` does: a new execution environment.
+    NewEnvironment,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +131,11 @@ pub enum Reply {
     /// The `oom_kill` count of the SUT's cgroup's `memory.events`: 0 when it has none.
     MemoryEvents {
         oom_kills: u64,
+    },
+    /// What the function's program posted for an invocation: its response, or, with `error`, its error.
+    Invoked {
+        body: Vec<u8>,
+        error: bool,
     },
     Error {
         message: String,

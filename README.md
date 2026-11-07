@@ -167,7 +167,8 @@ crates/
   pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037)
   pbt-sqs/           Amazon SQS, imitated against that interface only
   pbt-runner/        runs the SUT as a plain process, without isolation
-  pbt-lambda/        the AWS Lambda platform: the Runtime API, execution environments and function URLs (ADR 0043)
+  pbt-lambda/        the AWS Lambda platform: execution environments, function URLs and event sources (ADR 0043)
+  pbt-lambda-runtime/ the Lambda Runtime API, served on the host and by the guest agent in a VM (ADR 0044)
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
   pbt-vmm/           the macOS VM driver (Virtualization.framework); must be signed
@@ -209,8 +210,8 @@ Specifications are `.pbt` files in the DSL ([`docs/language.md`](docs/language.m
 either, on macOS, in a microVM restored from a snapshot for every test case, with the service packaged as
 an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`), one VM for
 each service when there are several ([ADR 0041](docs/adr/0041-run-several-services-together.md)), or as
-ordinary processes (`--no-isolation`, `devbox run test-pbt`). Lambda functions run only as processes for
-now.
+ordinary processes (`--no-isolation`, `devbox run test-pbt`). A Lambda function in a VM is served the
+Runtime API by the guest agent ([ADR 0044](docs/adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)).
 
 ## Development environment
 

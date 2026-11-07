@@ -147,8 +147,14 @@ in:
   report shows it on the step's line as `(new environment)`. An invocation stopped at its timeout during a
   step is told with what was observed, as ``(`events` was stopped at its timeout of 2s)``.
 
-  For now a function runs only with `pbt run --no-isolation`, as a host process, and needs a `url` or an
-  `event_source` ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)).
+  A function needs a `url` or an `event_source`. In a VM, the guest agent serves the program the Runtime
+  API inside the VM, which is saved once the program first asks for an invocation, so that every test case
+  starts from the initialised environment; a new environment is the program started again in its VM,
+  with `/tmp` emptied, which is not an effect. Another service reaches a function URL at the function's
+  name, on port 80 (`"{api.public}"` is `api:80`). A compiled function runs a Linux build in a VM and a
+  host build with `pbt run --no-isolation`, which runs it as a host process
+  ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md),
+  [ADR 0044](adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)).
 
 Strings in `command` and `env` may name a port of the service's own platform, as in `"{api}"`, which stands for its number (inside the
 `service` block a port is named alone; elsewhere it is named with its service, `kv_store.api`), or a

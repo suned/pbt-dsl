@@ -50,12 +50,21 @@ pub struct Start {
     pub ready_timeout: Duration,
     /// A hard limit on the memory of the SUT's processes, in bytes (ADR 0030).
     pub memory_limit: Option<u64>,
+    /// For a Lambda function, its ARN: the agent serves the program the Runtime API, and the program is
+    /// ready once it first asks for an invocation (ADR 0044). A function has no `ports`.
+    pub function: Option<String>,
 }
 
-/// The kernel command line: the console, and the guest's static address on the VM network.
-const CMDLINE: &str = "console=hvc0 quiet ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off";
+/// The kernel command line: the console, and the guest's static address on the VM network, with a host name.
+/// Without one the kernel names the guest by its address, and Go's resolver, finding no `search` line,
+/// takes the domain from that name (`0.2.15`) and looks up `store.0.2.15` before `store`.
+const CMDLINE: &str = "console=hvc0 quiet ip=10.0.2.15::10.0.2.2:255.255.255.0:sut:eth0:off";
 
 static NEXT_VM: AtomicUsize = AtomicUsize::new(0);
+
+/// How many times a restore is tried before it fails, and the longest wait between two tries.
+const RESTORE_ATTEMPTS: usize = 10;
+const RESTORE_BACKOFF: Duration = Duration::from_secs(2);
 
 /// How long traffic between services must have stopped for a step to be over (ADR 0041).
 const QUIET: Duration = Duration::from_millis(10);
@@ -106,14 +115,26 @@ impl Vm {
             let upper = config.writable.as_ref().map(|_| device(config.disks.len()));
             expect_done(vm.agent().request(&Request::PrepareRoot { disks, upper })?)?;
         }
-        match vm.agent().request(&Request::Spawn {
-            argv: start.argv.clone(),
-            cwd: start.cwd.clone(),
-            env: start.env.clone(),
-            ports: start.ports.clone(),
-            ready_timeout_ms: start.ready_timeout.as_millis() as u64,
-            memory_limit: start.memory_limit,
-        })? {
+        let ready_timeout_ms = start.ready_timeout.as_millis() as u64;
+        let request = match &start.function {
+            Some(arn) => Request::StartFunction {
+                argv: start.argv.clone(),
+                cwd: start.cwd.clone(),
+                env: start.env.clone(),
+                ready_timeout_ms,
+                memory_limit: start.memory_limit,
+                arn: arn.clone(),
+            },
+            None => Request::Spawn {
+                argv: start.argv.clone(),
+                cwd: start.cwd.clone(),
+                env: start.env.clone(),
+                ports: start.ports.clone(),
+                ready_timeout_ms,
+                memory_limit: start.memory_limit,
+            },
+        };
+        match vm.agent().request(&request)? {
             Reply::Ready => {}
             Reply::Error { message } => {
                 return Err(io::Error::other(format!("{:?}: {message}", start.argv)));
@@ -143,11 +164,29 @@ impl Vm {
         endpoints: Vec<Endpoint>,
         entry: u16,
     ) -> io::Result<Vm> {
-        let mut vm = Vm::launch(config, mocks, endpoints, true, entry)?;
-        vm.control(&format!("restore {}", state.display()))?;
-        vm.control("resume")?;
-        vm.wait_for_agent(Duration::from_secs(10))?;
-        Ok(vm)
+        // Virtualization.framework refuses to restore a state it restored a moment before ("permission
+        // denied") when the host is short of memory, as when its swap is nearly full; a new driver restores
+        // it once some is free again.
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let mut vm = Vm::launch(config, mocks.clone(), endpoints.clone(), true, entry)?;
+            match vm.control(&format!("restore {}", state.display())) {
+                Ok(()) => {
+                    vm.control("resume")?;
+                    vm.wait_for_agent(Duration::from_secs(10))?;
+                    return Ok(vm);
+                }
+                Err(e) if attempts < RESTORE_ATTEMPTS => {
+                    eprintln!("restore {}: {e}; trying again", state.display());
+                    drop(vm);
+                    std::thread::sleep(
+                        RESTORE_BACKOFF.min(Duration::from_millis(100) * (1 << attempts)),
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Starts the VM driver. With `clone`, the writable disk is a copy-on-write clone of the configured
@@ -177,7 +216,8 @@ impl Vm {
             }
             other => other.clone(),
         };
-        let mut child = Command::new(&config.vmm)
+        let mut command = Command::new(&config.vmm);
+        command
             .arg("--kernel")
             .arg(&config.kernel)
             .arg("--initrd")
@@ -208,8 +248,8 @@ impl Vm {
             .arg("--vsock")
             .arg(dir.join("vsock"))
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+            .stdout(Stdio::piped());
+        let mut child = pbt_runner::spawn(&mut command)?;
         let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         // The driver reports save/restore support, then `ready`.
@@ -573,6 +613,67 @@ fn vsock_connect(vsock: &Path, port: u32) -> io::Result<UnixStream> {
         )));
     }
     Ok(stream)
+}
+
+/// A Lambda function's execution environment in a VM (ADR 0044): the agent serves the program the Runtime
+/// API, and each invocation and each new environment is a request to it on a connection of its own.
+pub struct FunctionEnvironment {
+    vsock: PathBuf,
+}
+
+impl FunctionEnvironment {
+    /// The environment `vm` was restored with.
+    pub fn restored(vm: &Vm) -> FunctionEnvironment {
+        FunctionEnvironment {
+            vsock: vm.vsock_path(),
+        }
+    }
+
+    /// Starts a new environment in the VM whose driver listens at `vsock`, as `restored` gives it, and
+    /// waits until its program asks for an invocation, up to `ready_timeout` and a moment.
+    pub fn start(vsock: &Path, ready_timeout: Duration) -> io::Result<FunctionEnvironment> {
+        let stream = vsock_connect(vsock, CONTROL_PORT)?;
+        stream.set_read_timeout(Some(ready_timeout + Duration::from_secs(5)))?;
+        expect_done(Agent::new(stream).request(&Request::NewEnvironment)?)?;
+        Ok(FunctionEnvironment {
+            vsock: vsock.to_path_buf(),
+        })
+    }
+
+    pub fn vsock(&self) -> &Path {
+        &self.vsock
+    }
+}
+
+impl pbt_lambda::Environment for FunctionEnvironment {
+    fn invoke(&mut self, id: &str, payload: &[u8], timeout: Duration) -> pbt_lambda::Outcome {
+        use pbt_lambda::Outcome;
+        let request = Request::Invoke {
+            id: id.to_string(),
+            payload: payload.to_vec(),
+            timeout_ms: timeout.as_millis() as u64,
+        };
+        let reply = vsock_connect(&self.vsock, CONTROL_PORT).and_then(|stream| {
+            // The timeout is measured here, on the host (ADR 0043).
+            stream.set_read_timeout(Some(timeout))?;
+            Agent::new(stream).request(&request)
+        });
+        match reply {
+            Ok(Reply::Invoked { body, error: false }) => Outcome::Response(body),
+            Ok(Reply::Invoked { body, error: true }) => Outcome::Error(body),
+            Ok(Reply::Error { message }) => Outcome::Failed(message),
+            Ok(other) => Outcome::Failed(format!("invoke: {other:?}")),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Outcome::TimedOut(timeout)
+            }
+            Err(e) => Outcome::Failed(e.to_string()),
+        }
+    }
 }
 
 /// The control channel to the guest agent.

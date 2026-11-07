@@ -1,5 +1,9 @@
-//! The Lambda Runtime API for one execution environment: what its program asks for work, and where it
-//! posts each invocation's result.
+//! The Lambda Runtime API for one execution environment (ADR 0043): what its program asks for work, and
+//! where it posts each invocation's result.
+//!
+//! The framework serves it on the host for a function run without isolation, and the guest agent serves it
+//! inside a function's VM (ADR 0044), so that the program's waiting request is saved with the VM. A new
+//! environment on the same listener is a `reset`.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -10,9 +14,9 @@ use std::time::Duration;
 const PREFIX: &str = "/2018-06-01/runtime";
 
 /// What the program posted for an invocation: its response, or its error.
-type Posted = Result<Vec<u8>, Vec<u8>>;
+pub type Posted = Result<Vec<u8>, Vec<u8>>;
 
-pub(crate) struct Api {
+pub struct Api {
     state: Mutex<State>,
     changed: Condvar,
     addr: SocketAddr,
@@ -21,6 +25,8 @@ pub(crate) struct Api {
 
 #[derive(Default)]
 struct State {
+    /// Which environment the state is of: `reset` starts the next.
+    generation: u64,
     /// The program has asked for an invocation at least once.
     ready: bool,
     init_error: Option<Vec<u8>>,
@@ -40,14 +46,14 @@ struct Pending {
 }
 
 /// What the environment's start waits for.
-pub(crate) struct Readiness {
+pub struct Readiness {
     pub ready: bool,
     pub init_error: Option<Vec<u8>>,
 }
 
 impl Api {
     /// Serves the API on `listener` until `close`.
-    pub(crate) fn serve(listener: TcpListener, arn: String) -> Arc<Api> {
+    pub fn serve(listener: TcpListener, arn: String) -> Arc<Api> {
         let addr = listener.local_addr().expect("a bound listener");
         let api = Arc::new(Api {
             state: Mutex::new(State::default()),
@@ -75,7 +81,7 @@ impl Api {
 
     /// Whether the program has asked for an invocation or reported an initialisation error, waiting up to
     /// `timeout` for either.
-    pub(crate) fn wait(&self, timeout: Duration) -> Readiness {
+    pub fn wait(&self, timeout: Duration) -> Readiness {
         let mut state = self.lock();
         if !state.ready && state.init_error.is_none() {
             state = self
@@ -91,7 +97,7 @@ impl Api {
     }
 
     /// Hands an invocation to the program, now if it is waiting or when it next asks.
-    pub(crate) fn submit(&self, id: &str, payload: &[u8], deadline_ms: i64) {
+    pub fn submit(&self, id: &str, payload: &[u8], deadline_ms: i64) {
         let mut state = self.lock();
         state.pending = Some(Pending {
             id: id.to_string(),
@@ -103,7 +109,7 @@ impl Api {
     }
 
     /// The result of invocation `id`, once the program has posted it, waiting up to `timeout`.
-    pub(crate) fn take_result(&self, id: &str, timeout: Duration) -> Option<Posted> {
+    pub fn take_result(&self, id: &str, timeout: Duration) -> Option<Posted> {
         let mut state = self.lock();
         if state.result.is_none() {
             state = self
@@ -122,10 +128,27 @@ impl Api {
     }
 
     /// Stops serving: requests waiting for an invocation are dropped, and no more are accepted.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.lock().closed = true;
         self.changed.notify_all();
-        crate::wake(self.addr);
+        wake(self.addr);
+    }
+
+    /// Starts a new environment on the same listener: the old program's waiting requests are dropped, and
+    /// what it posts from now on is refused, as is anything submitted to it.
+    pub fn reset(&self) {
+        let mut state = self.lock();
+        let generation = state.generation + 1;
+        *state = State {
+            generation,
+            ..State::default()
+        };
+        self.changed.notify_all();
+    }
+
+    /// Which environment the API serves: it changes with every `reset`.
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
     }
 
     fn handle(&self, mut stream: TcpStream) {
@@ -164,14 +187,15 @@ impl Api {
     /// Waits for an invocation and answers with it, or `None` if the environment is discarded first.
     fn next(&self) -> Option<Vec<u8>> {
         let mut state = self.lock();
+        let generation = state.generation;
         if !state.ready {
             state.ready = true;
             self.changed.notify_all();
         }
-        while state.pending.is_none() && !state.closed {
+        while state.pending.is_none() && !state.closed && state.generation == generation {
             state = self.changed.wait(state).expect("runtime API state");
         }
-        if state.closed {
+        if state.closed || state.generation != generation {
             return None;
         }
         let pending = state.pending.take().expect("an invocation");
@@ -241,4 +265,9 @@ fn json(status: u16, body: &str) -> Vec<u8> {
         &[("Content-Type".into(), "application/json".into())],
         body.as_bytes(),
     )
+}
+
+/// Wakes a thread blocked in `accept` on `addr`, so that it can see it should stop.
+fn wake(addr: SocketAddr) {
+    let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(100));
 }
