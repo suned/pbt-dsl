@@ -11,13 +11,12 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pbt_agent_proto::{
-    CONTROL_PORT, Change, FORWARD_PORT, FileEffect, MAX_CONTENTS, Reply, Request, Version, WORK_DIR,
+    CONTROL_PORT, Change, FileEffect, MAX_CONTENTS, Reply, Request, Version, WORK_DIR, forward_port,
 };
 
 /// The read-only contents of the work directory, from the initrd.
@@ -38,7 +37,8 @@ const LAYERS: &str = "/layers";
 /// The framework's name server: the gateway of the VM network (`pbt-net`).
 const NAME_SERVER: &str = "10.0.2.2";
 
-static FORWARD_TO: AtomicU16 = AtomicU16::new(0);
+/// The TCP ports connections are forwarded to (ADR 0041).
+static FORWARDED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static SUTS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 /// The prepared root: the number of image layers and the directory that keeps its changes, or `None`
 /// before `PrepareRoot`.
@@ -51,7 +51,6 @@ fn main() {
     if let Err(e) = cgroups() {
         println!("agent: cgroups unavailable: {e}");
     }
-    thread::spawn(|| serve(FORWARD_PORT, forward));
     println!("agent: ready on vsock port {CONTROL_PORT}");
     serve(CONTROL_PORT, control);
 }
@@ -158,7 +157,7 @@ fn mount(
 }
 
 /// Accepts vsock connections on `port` forever, handling each on its own thread.
-fn serve(port: u32, handle: fn(OwnedFd)) {
+fn serve(port: u32, handle: impl Fn(OwnedFd) + Copy + Send + 'static) {
     let listener = match vsock_listen(port) {
         Ok(fd) => fd,
         Err(e) => {
@@ -166,6 +165,11 @@ fn serve(port: u32, handle: fn(OwnedFd)) {
             return;
         }
     };
+    accept(listener, handle);
+}
+
+/// Accepts connections on a listening vsock socket forever, handling each on its own thread.
+fn accept(listener: i32, handle: impl Fn(OwnedFd) + Copy + Send + 'static) {
     loop {
         // SAFETY: accept on a listening socket we own; null address pointers are allowed.
         let fd = unsafe { libc::accept(listener, std::ptr::null_mut(), std::ptr::null_mut()) };
@@ -319,7 +323,13 @@ fn handle(request: Request) -> io::Result<Reply> {
             Reply::Files { contents }
         }
         Request::Forward { port } => {
-            FORWARD_TO.store(port, Ordering::SeqCst);
+            let mut forwarded = FORWARDED.lock().expect("forwarded ports");
+            if !forwarded.contains(&port) {
+                // Listening before the reply, so that the host may connect as soon as it has it.
+                let listener = vsock_listen(forward_port(port))?;
+                thread::spawn(move || accept(listener, move |conn| forward(conn, port)));
+                forwarded.push(port);
+            }
             Reply::Done
         }
         Request::Sync => {
@@ -536,8 +546,9 @@ fn collect_effects(
     Ok(())
 }
 
-fn forward(conn: OwnedFd) {
-    let port = FORWARD_TO.load(Ordering::SeqCst);
+/// Passes bytes both ways between a vsock connection and a new connection to `port` on the loopback
+/// interface.
+fn forward(conn: OwnedFd, port: u16) {
     let Ok(tcp) = TcpStream::connect(("127.0.0.1", port)) else {
         return;
     };

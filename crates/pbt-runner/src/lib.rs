@@ -66,6 +66,13 @@ pub trait Sut {
         Ok(None)
     }
 
+    /// Whether the SUT is still at work with other services of the specification: a request to one waits
+    /// for its answer, or traffic between them has not yet been quiet for a moment (ADR 0041). A step ends
+    /// only once no SUT is busy. A SUT whose traffic cannot be seen never is.
+    fn busy(&mut self) -> bool {
+        false
+    }
+
     /// Whether the kernel has killed the SUT for needing more memory than its limit, since it started
     /// (ADR 0030). A SUT without a limit is never killed for it.
     fn out_of_memory(&mut self) -> io::Result<bool> {

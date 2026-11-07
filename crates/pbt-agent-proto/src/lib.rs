@@ -8,8 +8,11 @@ use serde::{Deserialize, Serialize};
 /// The vsock port the agent's control channel listens on.
 pub const CONTROL_PORT: u32 = 1024;
 
-/// The vsock port the agent forwards to the SUT's TCP port, once `Forward` has been sent.
-pub const FORWARD_PORT: u32 = 2000;
+/// The vsock port the agent forwards to TCP port `port` on the guest's loopback interface, once `Forward`
+/// has been sent for it: one vsock port for each TCP port, above every port number.
+pub const fn forward_port(port: u16) -> u32 {
+    0x10000 + port as u32
+}
 
 /// The directory a SUT may write to. Its changes are reported by `FileEffects`.
 pub const WORK_DIR: &str = "/work";
@@ -67,7 +70,8 @@ pub enum Request {
     ReadFiles {
         paths: Vec<String>,
     },
-    /// Forwards connections on `FORWARD_PORT` to `port` on the guest's loopback interface.
+    /// Forwards connections on vsock port `forward_port(port)` to `port` on the guest's loopback interface.
+    /// Sent once for each port a service declares (ADR 0041).
     Forward {
         port: u16,
     },

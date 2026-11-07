@@ -4,15 +4,17 @@
 //! Only the macOS driver (`pbt-vmm`, Virtualization.framework) exists so far.
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use std::collections::BTreeMap;
 
-use pbt_agent_proto::{CONTROL_PORT, Change, FORWARD_PORT, FileEffect, Reply, Request, Version};
+use pbt_agent_proto::{CONTROL_PORT, Change, FileEffect, Reply, Request, Version, forward_port};
 pub use pbt_net::Endpoint;
 use pbt_net::{Mock, Network, Outbound};
 use pbt_runner::{Effect, FileChange};
@@ -42,8 +44,9 @@ pub struct Start {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub env: Vec<String>,
-    /// The port the SUT listens on. It is ready once the port accepts connections (ADR 0013).
-    pub port: u16,
+    /// The ports the SUT listens on. It is ready once every one accepts connections (ADR 0013), and each is
+    /// forwarded, so that the framework and other services reach it (ADR 0041).
+    pub ports: Vec<u16>,
     pub ready_timeout: Duration,
     /// A hard limit on the memory of the SUT's processes, in bytes (ADR 0030).
     pub memory_limit: Option<u64>,
@@ -54,6 +57,9 @@ const CMDLINE: &str = "console=hvc0 quiet ip=10.0.2.15::10.0.2.2:255.255.255.0::
 
 static NEXT_VM: AtomicUsize = AtomicUsize::new(0);
 
+/// How long traffic between services must have stopped for a step to be over (ADR 0041).
+const QUIET: Duration = Duration::from_millis(10);
+
 pub struct Vm {
     child: Child,
     stdin: ChildStdin,
@@ -61,6 +67,8 @@ pub struct Vm {
     dir: PathBuf,
     network: Network,
     agent: Option<Agent>,
+    /// The port `connect` reaches: the service's entry point.
+    entry: u16,
     /// What `effects` last saw: the agent's file list and the number of connections, or `None` before the
     /// first call.
     seen: Option<(Vec<FileEffect>, usize)>,
@@ -69,14 +77,14 @@ pub struct Vm {
 impl Vm {
     /// Boots a fresh VM and waits until its agent answers.
     pub fn boot(config: &VmConfig, mocks: Vec<Mock>) -> io::Result<Vm> {
-        let mut vm = Vm::launch(config, mocks, Vec::new(), false)?;
+        let mut vm = Vm::launch(config, mocks, Vec::new(), false, 0)?;
         vm.control("start")?;
         vm.wait_for_agent(Duration::from_secs(10))?;
         Ok(vm)
     }
 
     /// Boots a VM, prepares the root from the image layers on its disks (if any), starts the SUT, waits
-    /// until its port accepts connections, forwards the port, and saves the VM to `state`. Restoring
+    /// until its ports accept connections, forwards them, and saves the VM to `state`. Restoring
     /// `state` then gives a VM whose SUT is ready. The writable disk, if any, is left as the saved VM
     /// knows it.
     pub fn snapshot(config: &VmConfig, start: &Start, state: &Path) -> io::Result<()> {
@@ -102,7 +110,7 @@ impl Vm {
             argv: start.argv.clone(),
             cwd: start.cwd.clone(),
             env: start.env.clone(),
-            ports: vec![start.port],
+            ports: start.ports.clone(),
             ready_timeout_ms: start.ready_timeout.as_millis() as u64,
             memory_limit: start.memory_limit,
         })? {
@@ -112,7 +120,9 @@ impl Vm {
             }
             other => return Err(io::Error::other(format!("{:?}: {other:?}", start.argv))),
         }
-        expect_done(vm.agent().request(&Request::Forward { port: start.port })?)?;
+        for &port in &start.ports {
+            expect_done(vm.agent().request(&Request::Forward { port })?)?;
+        }
         // The disk and the guest's memory are saved separately, so they must agree: nothing the guest
         // has written may be on its way to the disk.
         expect_done(vm.agent().request(&Request::Sync)?)?;
@@ -125,14 +135,15 @@ impl Vm {
     }
 
     /// Starts a VM from a saved state, resumes it, and waits until its agent answers. Connections to
-    /// `endpoints` are accepted (ADR 0021).
+    /// `endpoints` are accepted (ADR 0021), and `connect` reaches port `entry`.
     pub fn restore(
         config: &VmConfig,
         state: &Path,
         mocks: Vec<Mock>,
         endpoints: Vec<Endpoint>,
+        entry: u16,
     ) -> io::Result<Vm> {
-        let mut vm = Vm::launch(config, mocks, endpoints, true)?;
+        let mut vm = Vm::launch(config, mocks, endpoints, true, entry)?;
         vm.control(&format!("restore {}", state.display()))?;
         vm.control("resume")?;
         vm.wait_for_agent(Duration::from_secs(10))?;
@@ -146,6 +157,7 @@ impl Vm {
         mocks: Vec<Mock>,
         endpoints: Vec<Endpoint>,
         clone: bool,
+        entry: u16,
     ) -> io::Result<Vm> {
         // Unix socket paths are limited to 104 bytes on macOS, so keep the directory short.
         let dir = PathBuf::from(format!(
@@ -217,6 +229,7 @@ impl Vm {
             dir,
             network,
             agent: None,
+            entry,
             seen: None,
         })
     }
@@ -260,24 +273,18 @@ impl Vm {
 
     /// Opens a stream to a vsock port in the guest.
     pub fn connect_vsock(&self, port: u32) -> io::Result<UnixStream> {
-        let stream = UnixStream::connect(self.dir.join("vsock"))?;
-        let mut writer = stream.try_clone()?;
-        writeln!(writer, "connect {port}")?;
-        let mut reader = BufReader::new(stream.try_clone()?);
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        if line.trim() != "ok" {
-            return Err(io::Error::other(format!(
-                "vsock connect {port}: {}",
-                line.trim()
-            )));
-        }
-        Ok(stream)
+        vsock_connect(&self.vsock_path(), port)
     }
 
-    /// Opens a stream to the SUT's port, through the agent's forwarder.
-    pub fn connect_sut(&self) -> io::Result<UnixStream> {
-        self.connect_vsock(FORWARD_PORT)
+    /// Opens a stream to a port the SUT listens on, through the agent's forwarder.
+    pub fn connect_port(&self, port: u16) -> io::Result<UnixStream> {
+        self.connect_vsock(forward_port(port))
+    }
+
+    /// Where `connect_vsock` connects: the driver's vsock socket, which a `Relay` may use while this VM
+    /// runs.
+    pub fn vsock_path(&self) -> PathBuf {
+        self.dir.join("vsock")
     }
 
     pub fn agent(&mut self) -> &mut Agent {
@@ -318,7 +325,7 @@ impl Vm {
 
 impl pbt_runner::Sut for Vm {
     fn connect(&self) -> io::Result<Box<dyn pbt_runner::Stream>> {
-        let stream = self.connect_sut()?;
+        let stream = self.connect_port(self.entry)?;
         stream.set_read_timeout(Some(pbt_runner::IO_TIMEOUT))?;
         stream.set_write_timeout(Some(pbt_runner::IO_TIMEOUT))?;
         Ok(Box::new(stream))
@@ -347,6 +354,13 @@ impl pbt_runner::Sut for Vm {
             return Ok(Some(Vec::new()));
         }
         Ok(Some(self.observe()?.0))
+    }
+
+    /// Whether a request to another service waits for its answer, or bytes passed between services a moment
+    /// ago (ADR 0041).
+    fn busy(&mut self) -> bool {
+        let (awaiting, last) = self.network.service_traffic();
+        awaiting > 0 || last.is_some_and(|t| t.elapsed() < QUIET)
     }
 
     fn out_of_memory(&mut self) -> io::Result<bool> {
@@ -469,6 +483,96 @@ impl Drop for Vm {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// A host port whose connections are passed, byte for byte, to a port of a service in a VM (ADR 0041).
+/// Another VM's network forwards to it. It listens before the VM it reaches is restored, so that every
+/// VM can be given every other's address; until `attach`, its connections are refused by closing them.
+pub struct Relay {
+    addr: SocketAddr,
+    target: Arc<Mutex<Option<(PathBuf, u32)>>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Relay {
+    pub fn bind() -> io::Result<Relay> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let target: Arc<Mutex<Option<(PathBuf, u32)>>> = Arc::new(Mutex::new(None));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (t, s) = (Arc::clone(&target), Arc::clone(&stopped));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if s.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let target = t.lock().expect("relay target").clone();
+                if let Some((vsock, port)) = target {
+                    std::thread::spawn(move || relay(stream, &vsock, port));
+                }
+            }
+        });
+        Ok(Relay {
+            addr,
+            target,
+            stopped,
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// From now on, passes connections to `port` in `vm`.
+    pub fn attach(&self, vm: &Vm, port: u16) {
+        *self.target.lock().expect("relay target") = Some((vm.vsock_path(), forward_port(port)));
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        // Wakes the listener, so that it sees it is stopped.
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+/// Passes bytes both ways between `stream` and vsock port `port` of the VM whose driver listens at
+/// `vsock`, until both sides have closed.
+fn relay(stream: TcpStream, vsock: &Path, port: u32) {
+    let Ok(guest) = vsock_connect(vsock, port) else {
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let (Ok(mut from_host), Ok(mut to_guest)) = (stream.try_clone(), guest.try_clone()) else {
+        return;
+    };
+    let up = std::thread::spawn(move || {
+        let _ = io::copy(&mut from_host, &mut to_guest);
+        let _ = to_guest.shutdown(std::net::Shutdown::Write);
+    });
+    let (mut from_guest, mut to_host) = (guest, stream);
+    let _ = io::copy(&mut from_guest, &mut to_host);
+    let _ = to_host.shutdown(std::net::Shutdown::Write);
+    let _ = up.join();
+}
+
+/// Opens a stream to vsock port `port` through the driver's socket at `vsock`.
+fn vsock_connect(vsock: &Path, port: u32) -> io::Result<UnixStream> {
+    let stream = UnixStream::connect(vsock)?;
+    let mut writer = stream.try_clone()?;
+    writeln!(writer, "connect {port}")?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if line.trim() != "ok" {
+        return Err(io::Error::other(format!(
+            "vsock connect {port}: {}",
+            line.trim()
+        )));
+    }
+    Ok(stream)
 }
 
 /// The control channel to the guest agent.

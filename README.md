@@ -171,7 +171,7 @@ crates/
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
   pbt-vmm/           the macOS VM driver (Virtualization.framework); must be signed
-  pbt-net/           the VM's network: connection log, name resolution and endpoints (smoltcp)
+  pbt-net/           the VM's network: connection log, name resolution, endpoints and other services (smoltcp)
   pbt-agent-proto/   messages between the framework and the guest agent
   pbt-corpus/        the corpus acceptance tests
 guest/               the guest image: its own Cargo workspace, built for aarch64 Linux (musl)
@@ -207,8 +207,10 @@ Specifications are `.pbt` files in the DSL ([`docs/language.md`](docs/language.m
 `corpus/kv-store/kv-store.pbt`, `corpus/accounts/accounts.pbt` and `corpus/sessions/sessions.pbt`. A specification's `service` block says how its service is set up
 ([ADR 0013](docs/adr/0013-run-configuration.md)). `pbt run` and the corpus acceptance tests run the SUT
 either, on macOS, in a microVM restored from a snapshot for every test case, with the service packaged as
-an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`), or as an
-ordinary process (`--no-isolation`, `devbox run test-pbt`).
+an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`), one VM for
+each service when there are several ([ADR 0041](docs/adr/0041-run-several-services-together.md)), or as
+ordinary processes (`--no-isolation`, `devbox run test-pbt`). Lambda functions run only as processes for
+now.
 
 ## Development environment
 
