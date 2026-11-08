@@ -1,0 +1,9 @@
+{
+  "name": "pbt-corpus-notes",
+  "private": true,
+  "description": "A pbt-dsl corpus entry: notes kept for each user in a DynamoDB table, with the AWS SDK for JavaScript v3.",
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3"
+  }
+}

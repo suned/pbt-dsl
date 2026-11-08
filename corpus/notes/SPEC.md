@@ -18,10 +18,10 @@ The service is started with `node server.js --port <n>`, and reads from its envi
 
 | Variable | Meaning |
 |---|---|
-| `AWS_ENDPOINT_URL` | Where DynamoDB is, such as `http://aws.test:4566`. The SDK reads it itself. |
+| `AWS_ENDPOINT_URL` | Where DynamoDB is, such as `http://dynamodb.test:8000`. The SDK reads it itself. |
 | `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Read by the SDK. Any values do. |
 | `NOTES_TABLE` | The table's name. |
-| `PAGE_SIZE` | The most items one `Query` or `Scan` reads, from 1 to 100. |
+| `PAGE_SIZE` | The most items one `Query` or `Scan` reads, from 1 to 100; 100 when unset. |
 
 At start it reads the table's description, and exits with a non-zero status if it cannot. It is ready
 once it listens. The SDK is configured not to retry, so every call is one request, and the retries this
@@ -56,7 +56,7 @@ A user sees only their own notes. Two users may each have a note with the same i
 
 ## What DynamoDB does
 
-The table is DynamoDB itself, run locally, and behaves as it does in AWS. The service must be correct under
+The table is DynamoDB Local, AWS's own, and behaves as DynamoDB does in AWS. The service must be correct under
 all of it:
 
 - **`PutItem` replaces an item with the same key**, unless its `ConditionExpression` says otherwise.
