@@ -30,6 +30,8 @@ starting points, not recommendations.
   [ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)
   proposes treating each piece of infrastructure as choices within its contract: the framework is it,
   imitates it, or runs it and controls it from outside.
+  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) proposes the third
+  way as a `dependency` block run from an image, in a VM of its own, saved with the services.
 - **Local images.** How to test an image that is not in a registry (an OCI layout directory, or a local
   container daemon's images), so that developing a service does not require pushing it.
   [ADR 0010](adr/0010-package-suts-as-oci-images.md) reads images from a registry, and
@@ -84,11 +86,19 @@ starting points, not recommendations.
   and buckets to exist, sometimes under names fixed in its code. Undecided: who creates them and from
   what (the specification, the deployment description such as Terraform, or a step the project
   provides), and whether they are part of the state saved before the first test case.
+  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) proposes, for
+  infrastructure run from an image, a setup program run once from an image of its own before the services
+  start, whose outputs (generated names and ids) the services and the specification read, with everything
+  it created in the saved state.
 - **Identity providers.** Services that verify the caller's token check its signature against keys
   fetched from the identity provider over HTTPS, at an address derived from configuration that a test
   cannot always change. Testing authentication needs tokens signed with a key the framework controls and
   the provider's key endpoint answered by the framework, which depends on the TLS question above;
   bypassing it, where the service has a trusted-header path, tests authorization only.
+  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) argues against running
+  the provider locally (Cognito in floci) for this: it issues only valid tokens, and the bugs are in the
+  tokens a service should refuse, so the framework should issue them, with claims, keys and algorithms
+  drawn as values.
 
 ## PBT runtime
 
@@ -363,6 +373,10 @@ starting points, not recommendations.
   answered), and whether this is one record with [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)'s
   `fault` lines for imitated dependencies. `fulfilment`'s `delete-before-send`, `failed-entries-ignored`
   and `skip-seen-messages` need it.
+  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) proposes that the
+  same record covers infrastructure run from an image: the framework, which carries every connection to
+  it, makes the faults a fault declaration for its protocol allows (DynamoDB's: throttling, an answer
+  lost, unprocessed batch items, a short page). `notes`' `unprocessed-ignored` needs it.
 - **Data owned by other services.** A service often reads, at the start of a test case, data another
   service writes: permissions, accounts, campaigns. The model's `state` starts from a literal, but the
   service's own store can only be filled through its image, a `layer`, or its own requests, which may not
@@ -478,6 +492,27 @@ starting points, not recommendations.
   an entry point is, and starting and stopping environments. Whether it is ADR 0037's interface with calls
   for the service's lifecycle, or a kind of component of its own. Best decided with a third platform,
   between the two built in.
+- **API gateways in front of services.** Services deployed behind Amazon API Gateway (REST APIs, HTTP APIs)
+  get their requests through it, and its bugs are in what it does to them: a REST API's payload format
+  (`multiValueHeaders`, `pathParameters`, the stage) against an HTTP API's, which a function URL uses
+  ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)); a stage prefix and
+  `{proxy+}` parameters in the path; its integration timeout and payload limit; and above all the claims an
+  authorizer puts in `requestContext.authorizer`, which the service trusts without checking a token. A
+  gateway is an entry point, not something the service calls, so neither
+  [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)'s imitated dependencies nor
+  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)'s infrastructure run
+  from an image fits it well: an emulator's gateway would invoke functions itself, bypassing the
+  framework's Lambda platform, and could only issue claims from tokens it validated. The direction
+  discussed is the framework playing it, as it plays a function URL, with the authorizer's claims drawn as
+  values so that a test reaches the service's authorization without signing tokens (checking the tokens
+  is the authorizer's, and the question on identity providers). Undecided: whether one function behind a
+  gateway is an entry point resource of `platform lambda` beside `url`; where an API whose routes lead to
+  several functions and services is declared, which is neither a service, a platform resource nor a
+  dependency (the question on topology), so that an action sends a request to the API and its routes
+  decide which service gets it; whether routes and authorizers are stated in the specification or taken
+  from the deployment description; and whether running an emulator's gateway configured by an ADR 0045
+  setup is kept as a check of fidelity. Best decided with a corpus entry whose bugs need the routing or
+  the authorizer's claims.
 - **Command-line programs as SUTs.** Whether the framework tests non-interactive command-line programs
   (one action per invocation: arguments, input and files in; exit status, output streams and file effects
   out) as well as network services, which would let `pbt` test itself. ADR 0003 allows only network
