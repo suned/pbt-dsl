@@ -164,9 +164,9 @@ impl Vm {
         endpoints: Vec<Endpoint>,
         entry: u16,
     ) -> io::Result<Vm> {
-        // Virtualization.framework refuses to restore a state it restored a moment before ("permission
-        // denied") when the host is short of memory, as when its swap is nearly full; a new driver restores
-        // it once some is free again.
+        // Virtualization.framework refuses to restore ("permission denied") while the screen is locked,
+        // which no retry helps, and now and then when the Mac is short of memory, which a new driver
+        // restores once some is free.
         let mut attempts = 0;
         loop {
             attempts += 1;
@@ -176,6 +176,12 @@ impl Vm {
                     vm.control("resume")?;
                     vm.wait_for_agent(Duration::from_secs(10))?;
                     return Ok(vm);
+                }
+                Err(e) if screen_locked() => {
+                    return Err(io::Error::other(format!(
+                        "{e}: the screen is locked, and macOS does not restore VMs while it is; unlock it \
+                         and run again (a run keeps it from locking)"
+                    )));
                 }
                 Err(e) if attempts < RESTORE_ATTEMPTS => {
                     eprintln!("restore {}: {e}; trying again", state.display());
@@ -523,6 +529,18 @@ impl Drop for Vm {
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Whether the user's screen is locked, as macOS says in its I/O registry.
+fn screen_locked() -> bool {
+    Command::new("/usr/sbin/ioreg")
+        .args(["-n", "Root", "-d1"])
+        .output()
+        .is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.contains("\"IOConsoleLocked\" = Yes"))
+        })
 }
 
 /// A host port whose connections are passed, byte for byte, to a port of a service in a VM (ADR 0041).

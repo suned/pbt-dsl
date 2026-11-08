@@ -365,6 +365,7 @@ fn vms<'a>(
     }
     let setup = |e: String| SetupError::Setup(e);
     let (vmm, guest) = vm_files().map_err(setup)?;
+    stay_awake();
     let cache = cache_dir(options);
     let vms = cache.join("vm");
     std::fs::create_dir_all(&vms).map_err(|e| setup(format!("{}: {e}", vms.display())))?;
@@ -704,6 +705,28 @@ fn vms<'a>(
             },
         },
     ))
+}
+
+/// Keeps the Mac awake, with its display on, for as long as this process runs. Once the display turns off,
+/// and the screen locks, Virtualization.framework refuses to restore a VM ("permission denied"), so a run
+/// left alone would fail minutes later. `caffeinate` holds the power assertions until this process exits.
+/// Started once for each process.
+fn stay_awake() {
+    static AWAKE: std::sync::Once = std::sync::Once::new();
+    AWAKE.call_once(|| {
+        let pid = std::process::id().to_string();
+        let mut caffeinate = std::process::Command::new("/usr/bin/caffeinate");
+        caffeinate
+            .args(["-d", "-i", "-w", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Err(e) = pbt_runner::spawn(&mut caffeinate) {
+            eprintln!(
+                "caffeinate: {e}; the display may turn off during the run, which stops VMs from restoring"
+            );
+        }
+    });
 }
 
 /// The name a service is reached at in a VM: its own, with each `_` written `-` (ADR 0041).
