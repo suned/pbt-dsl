@@ -90,6 +90,32 @@ starting points, not recommendations.
   infrastructure run from an image, a setup program run once from an image of its own before the services
   start, whose outputs (generated names and ids) the services and the specification read, with everything
   it created in the saved state.
+- **The deployment description as the source of truth.** What a test runs against should be what
+  production is provisioned with: table names, keys, indexes and expiry, a queue's FIFO setting and
+  visibility timeout, an event source's batch size and partial-failure reporting, a function's timeout and
+  memory. Today a specification states them by hand, and they drift from the Terraform that deploys them;
+  some bugs live in that drift, such as a queue whose visibility timeout is shorter than its function's
+  timeout. [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) lets a setup
+  program run `terraform apply` against infrastructure run from an image, best on the host, with the
+  team's own script writing the endpoint override and the outputs. Beyond that, in order of effort:
+  - a setup that Terraform is built into: the framework writes the override (endpoints, skipped checks, a
+    local backend), runs `init` and `apply` with the targets and variables the specification names, and
+    maps `terraform output` onto outputs. Moderate, mostly packaging; worth doing once the script has been
+    used in a real project, so that its defaults come from use;
+  - **checking** the specification's settings (a `dependency` block's resources, a `platform` block's) against
+    Terraform's plan (`terraform show -json`), so that `pbt check` reports a setting that differs from
+    what is deployed. Large: a mapping for each kind of resource, values known only after `apply`,
+    modules, `count` and `for_each`;
+  - **taking** the settings from the plan instead of stating them, which removes them from the
+    specification a reviewer reads.
+
+  Applying Terraform to an imitation instead of an emulator is not realistic: its provider calls many more
+  describe, list and tag operations than an imitation implements. Undecided: which of these, and when;
+  whether checking or taking is the goal; and how much of a module a local AWS must accept, since a module
+  that also creates networks, certificates and DNS, or reads data sources from real accounts, must be split
+  or targeted. Terraform has been under the Business Source License since 1.6; OpenTofu reads the same
+  modules, and is the one to ship or download if the framework ever does. Joins the questions on topology
+  and on event buses, which already ask whether configuration comes from the deployment description.
 - **Identity providers.** Services that verify the caller's token check its signature against keys
   fetched from the identity provider over HTTPS, at an address derived from configuration that a test
   cannot always change. Testing authentication needs tokens signed with a key the framework controls and

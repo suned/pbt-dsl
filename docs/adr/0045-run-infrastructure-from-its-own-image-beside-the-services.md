@@ -94,20 +94,22 @@ A specification must be able to say:
    - (c) By actions of the specification, run once before the save. Possible with ADR 0040's request
      lines, but AWS's JSON protocol written out by hand for every table is the specification of a
      deployment, not of the system, and a team that has Terraform writes it twice.
-   - (d) **A `setup` block: a program run once, from an image of its own**, as Kubernetes' init containers
-     and Compose's one-shot services are. It reaches every dependency at its address, and runs to
-     completion before any service starts. A team uses what it has: the AWS CLI, `terraform apply` with
-     the endpoints overridden, a script in the service's own language.
+   - (d) **A `setup` block: a program run once**, as Kubernetes' init containers and Compose's one-shot
+     services are. It reaches every dependency at its address, and runs to completion before any service
+     starts. A team uses what it has: the AWS CLI, `terraform apply` with the endpoints overridden, a
+     script in the service's own language.
 4. **The values creation produced.**
    - (a) Fixed in the setup: give each resource the name it should have. Not possible for generated names
      and ids, which Terraform modules generate and some services (Cognito, API Gateway) always do.
    - (b) The service finds them at start, by listing. Some services can; a service configured from
      Terraform's outputs cannot.
-   - (c) **Outputs**: the setup writes a JSON object of texts to `/pbt/outputs.json`, each key declared in
+   - (c) **Outputs**: the setup writes a JSON object to a file the framework names, each key declared in
      the block with `output <name>`. `{<dependency>.<output>}` in `command` and `env` stands for its value,
      as `{<service>.<port>}` stands for what the framework knows of a port (ADR 0041), and
      `<dependency>.<output>` reads it in an expression, as `<dependency>.<resource>` reads what an
-     imitation holds (ADR 0038). Terraform's outputs map onto it with one `jq`.
+     imitation holds (ADR 0038). Values are any JSON, not only texts, since Terraform's outputs may be
+     lists and maps (several tables, a map of queue names), and `terraform output -json` maps onto the
+     file with one `jq`.
 5. **Requests to it.**
    - (a) None: the specification sees the infrastructure only through the services. Then items that
      another writer puts in a shared table cannot be part of a test.
@@ -119,7 +121,21 @@ A specification must be able to say:
      to it while it starts (a table created if missing), so its saved state would not match theirs.
    - (b) **Started first, then set up, then the services start; all are saved together** once every
      service is ready, and restored together. A service reaches its dependencies while it starts.
-7. **Without isolation.** The image is a Linux one, and the framework runs images only in VMs.
+7. **Where the setup runs.**
+   - (a) In a VM of its own, from an image. Isolated: it has no internet and no credentials, so it cannot
+     touch a real account, and its tools are pinned by the image's digest. But everything it needs must be
+     in the image or a layer. For Terraform that means a mirror of its providers built for Linux, several
+     hundred MB for AWS's, since `terraform init` cannot download them; running `init` on the host does
+     not help, as it fetches the host's build.
+   - (b) On the host, as a service's `command` runs with `--no-isolation`. The team's own Terraform, its
+     plugin cache and wrapper scripts (`tflocal`) work as they do every day, and nothing boots. But the
+     host has the internet and the developer's credentials (`AWS_PROFILE`, `~/.aws`, SSO sessions): a
+     module whose endpoints are not overridden would apply to the real account. Its tools are what is
+     installed. And it reaches the dependency at another address than the services do.
+   - (c) **Both, told apart by `image`**: a setup with an `image` runs in a VM, one without runs on the
+     host, in an environment the framework cleans. One concept, the setup program, as a service is one
+     concept whether it runs in a VM or with `--no-isolation`.
+8. **Without isolation.** The image is a Linux one, and the framework runs images only in VMs.
    - (a) **Refused**, as a `memory_limit` or `now` is: `pbt run --no-isolation` says the specification
      needs VMs.
    - (b) A host program from a `layer`, as a compiled function's host build is (ADR 0043), with the setup
@@ -130,7 +146,7 @@ A specification must be able to say:
 
 ## Decision
 
-Options 1 (c), 2 (a), 3 (d), 4 (c), 5 (b), 6 (b) and 7 (a), if accepted. A `dependency` block whose head is
+Options 1 (c), 2 (a), 3 (d), 4 (c), 5 (b), 6 (b), 7 (c) and 8 (a), if accepted. A `dependency` block whose head is
 `run "<image>" at "<host>:<port>"` runs that image in a VM of its own, as a service runs, with its
 resources created by a `setup` program, and saves it with the services. The framework controls what
 surrounds it, its clock, its network and its reset, and nothing inside it: it makes no choices within its
@@ -232,15 +248,26 @@ before it limits and holds only what the service put in it. The last waits for t
 - **`{<dependency>}`** in `command` and `env` stands for its address, `<host>:<port>`, as for an imitation:
   in a VM, the one after `at`, which the framework's name service answers with the dependency's VM.
 - **`setup { … }`**, at most one in a run dependency, is a program run once after every run dependency is
-  ready, and before any service starts. It has the same entries as the dependency, and `output <name>`
-  lines. It reaches every dependency at its address and nothing else; it runs in a VM of its own, which is
-  discarded once it exits. A setup that exits with a status other than 0, or does not write every declared
+  ready, and before any service starts. It has the same entries as the dependency, all optional, and
+  `output <name>` lines. A setup that exits with a status other than 0, or does not write every declared
   output, stops the run with its output, as a service that never becomes ready does (ADR 0013): exit 3. A
   setup's work is not part of any test case.
-- **Outputs.** The setup writes `/pbt/outputs.json`, a JSON object whose values are texts.
-  `{<dependency>.<output>}` in a service's or another dependency's `command` or `env` stands for one, and
-  `<dependency>.<output>` in an expression is its value, as text. `pbt check` reports an output that is not
-  declared. An output keeps its value for the whole run: it is part of the saved state.
+- **A setup with an `image`** runs in a VM of its own, which is discarded once it exits. It reaches every
+  dependency at its address, as the services do, and nothing else.
+- **A setup without an `image`** runs `command` on the host, with a relative `workdir` relative to the
+  specification's directory, as a service's does with `--no-isolation`. `{<dependency>}` is then
+  `127.0.0.1` and a host port that the framework passes to the dependency's VM. It runs in an environment
+  the framework cleans, so that a mistake cannot reach a real account: the host's `PATH` and `HOME`, the
+  block's `env`, no `AWS_*` variable of the host's, fixed credentials that no account accepts
+  (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), and `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE`
+  set to an empty file. A call that escapes to AWS fails to authenticate rather than creating anything.
+- **Outputs.** The setup writes a JSON object to the file named by `PBT_OUTPUTS`, which the framework sets
+  (`/pbt/outputs.json` in a VM). `{<dependency>.<output>}` in a service's or another dependency's `command`
+  or `env` stands for one, a text as it is and any other value as JSON, and `<dependency>.<output>` in an
+  expression is its value. `pbt check` reports an output that is not declared. An output keeps its value
+  for the whole run: it is part of the saved state. An output that holds an address the setup reached the
+  dependency at, such as a queue URL an emulator builds from the request's `Host`, is the setup's address,
+  not the services'; a specification builds such a value from `{<dependency>}` instead.
 - **Requests to it.** `do <protocol> … to <dependency>` sends a request to its address, as to a service's
   port, and its `expect response` line is checked as any is. It checks the infrastructure, not the
   services, and a failure is reported as any `response` violation, naming the dependency.
@@ -304,17 +331,47 @@ is left needs an imitation (ADR 0037):
 Infrastructure that is none of these, a store the service owns, is run, with faults when they come. An
 imitation, where one is written, replaces the head of the same `dependency` block.
 
+### Terraform
+
+A team whose infrastructure is described in Terraform can create a run dependency's resources from the same
+modules it deploys with, so that table names, keys, indexes, expiry and streams are what production gets.
+Nothing in the framework is particular to Terraform; the setup is a program like any other, best run on the
+host:
+
+```text
+setup {
+  workdir = "../infra/notes"
+  command = ["sh", "../../pbt/terraform-setup.sh", "http://{aws}"]
+
+  output table
+}
+```
+
+where the script, the team's own, writes an `_override.tf` that points the AWS provider's `endpoints` at its
+argument, skips the checks of credentials and account, and replaces the backend with a local one in a
+directory of its own; then runs `terraform init` and `terraform apply -auto-approve`, with `-target` for
+the resources a local AWS can make; and writes `terraform output -json`, through `jq`, to `PBT_OUTPUTS`.
+How far this works depends on the module, not on the framework: one that also creates networks,
+certificates and DNS, or reads data sources from real accounts (remote state, parameters, existing
+networks), must be split or targeted. It costs a run the time of `init` and `apply`, once, since what they
+create is in the saved state.
+
+A setup that Terraform's own form is built into, and the specification's other settings (an imitated
+queue's, a Lambda function's) taken from or checked against Terraform's plan, are left to the open
+question on the deployment description as the source of truth.
+
 ### Out of scope
 
 - **Reading its state in a rule**, such as the items in a table, and its calls as effects. That is what an
   imitation is for (ADR 0037); a run dependency is seen only through its answers to requests.
 - **Faults**, above, which wait for their record.
-- **Running it as a host program**, with `--no-isolation` (option 7 (b)). floci and DynamoDB Local could;
+- **Running it as a host program**, with `--no-isolation` (option 8 (b)). floci and DynamoDB Local could;
   the setup for every test case is the cost. Left to an open question.
 - **Several setups, and an order between them.** One program can set up every dependency, as one
   `terraform apply` does.
 - **A run dependency as the check of an imitation** (ADR 0037's conformance check). It would use the same
   block, later.
+- **Terraform built in**, above.
 - **Identity providers**, above, and **TLS** to a dependency, which the open question on TLS keeps: AWS
   SDKs take an `http://` endpoint.
 
@@ -325,11 +382,12 @@ binary for the host, fetched once into a directory that is not committed, as `go
 entry's modules, and the setup's script against it; it confirms that floci's DynamoDB shows each of the
 behaviours SPEC.md relies on, and the entry moves to DynamoDB Local if it does not. The acceptance tests
 run only in VMs (`notes_vm`), as `sessions`' and `attachments'` do. Its `setup/create.sh` creates the table
-with the AWS CLI, under a name with a generated suffix, and writes the name to `/pbt/outputs.json`.
+with the AWS CLI, under a name with a generated suffix, and writes the name to `PBT_OUTPUTS`; it runs in a
+VM, from the AWS CLI's image, so that the entry also checks that form.
 
 ### Order of work
 
-1. The `dependency … run` block, `setup` and its outputs, `{<dependency>}`, `{<dependency>.<output>}` and
+1. The `dependency … run` block, `setup` in both forms and its outputs, `{<dependency>}`, `{<dependency>.<output>}` and
    `<dependency>.<output>` in `pbt check`, with `docs/language.md`.
 2. Run dependencies and the setup in VMs, the order of starting and saving, and resetting connections
    open at the save. `create-overwrites`, `first-page-only` and `limit-before-filter` are found.
@@ -346,6 +404,9 @@ with the AWS CLI, under a name with a generated suffix, and writes the name to `
   ADR 0025's ways plays it, so moving a dependency from a run image to an imitation, when a bug needs its
   choices, changes the block's head and not its users. What each way allows differs: a rule can read an
   imitation's state, and not a run dependency's.
+- A setup on the host is as safe as the environment the framework cleans for it: a module whose endpoints
+  are not overridden gets credentials no account accepts, but it can still reach the internet. A setup in
+  a VM is safe by construction, and pays for it with images and mirrors.
 - With faults, running covers the bugs of a service's use of a store that come from calls failing or
   partly succeeding, and imitating DynamoDB is left to stale reads, which makes it much less pressing
   than ADR 0025 assumed.
@@ -365,4 +426,5 @@ with the AWS CLI, under a name with a generated suffix, and writes the name to `
   run beside the services, and the open question on data owned by other services gets a way to write such
   data for a run dependency. ADR 0025's second step, DynamoDB Local, is done this way. The open question
   on faults widens to run dependencies, with fault declarations for their protocols. New open question:
-  running a dependency without isolation.
+  running a dependency without isolation. The open question on the deployment description as the source
+  of truth keeps what is particular to Terraform.
