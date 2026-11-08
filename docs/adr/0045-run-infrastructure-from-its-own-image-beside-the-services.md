@@ -1,6 +1,6 @@
 # 0045. Run infrastructure from its own image beside the services
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-08
 - **Deciders:** project owner
 - **Related:** [0003](0003-black-box-testing-over-network-protocols.md), [0010](0010-package-suts-as-oci-images.md),
@@ -20,7 +20,7 @@ Most services need infrastructure that the framework has no reason to imitate. A
 a DynamoDB table. The bugs worth finding are in how it uses the table, and real implementations of DynamoDB
 run locally: DynamoDB Local, AWS's own, or an emulator of many AWS services in one image, such as
 LocalStack or floci. floci runs DynamoDB, S3, SNS, Cognito and others from one image of about 90 MB that
-starts in milliseconds, and ships a native binary for macOS.
+starts in milliseconds, and documents native binaries for macOS, which its releases do not carry yet.
 
 [ADR 0025](0025-control-the-service-s-infrastructure-within-its-contract.md) (proposed) names three ways to
 control a piece of infrastructure, and this is its third: **the framework runs the real infrastructure and
@@ -54,7 +54,7 @@ service is built, as calls between services are (ADR 0041), not effects. A team 
 Compose wants the same here, with the framework's clock, reset between test cases and shrinking around it.
 
 [`corpus/notes`](../../corpus/notes/SPEC.md) is the worked example: a service in Node with the AWS SDK v3
-that keeps each user's notes in a DynamoDB table, run against floci. Each of its bugs passes a unit test
+that keeps each user's notes in a DynamoDB table, run against DynamoDB Local. Each of its bugs passes a unit test
 that stands in for the table with a dictionary, and shows only against what DynamoDB does.
 
 A specification must be able to say:
@@ -139,14 +139,14 @@ A specification must be able to say:
    - (a) **Refused**, as a `memory_limit` or `now` is: `pbt run --no-isolation` says the specification
      needs VMs.
    - (b) A host program from a `layer`, as a compiled function's host build is (ADR 0043), with the setup
-     run again for every test case, since a process cannot be saved. floci has a native macOS binary, but
+     run again for every test case, since a process cannot be saved. DynamoDB Local runs on any JVM, but
      most images have no such thing, and a setup taking seconds for every test case makes shrinking slow.
    - (c) A container runtime on the host (Docker), the framework controlling it. A second way of running
      images, with none of the VM's control.
 
 ## Decision
 
-Options 1 (c), 2 (a), 3 (d), 4 (c), 5 (b), 6 (b), 7 (c) and 8 (a), if accepted. A `dependency` block whose head is
+Options 1 (c), 2 (a), 3 (d), 4 (c), 5 (b), 6 (b), 7 (c) and 8 (a). A `dependency` block whose head is
 `run "<image>" at "<host>:<port>"` runs that image in a VM of its own, as a service runs, with its
 resources created by a `setup` program, and saves it with the services. The framework controls what
 surrounds it, its clock, its network and its reset, and nothing inside it: it makes no choices within its
@@ -162,11 +162,11 @@ service notes {
   layer "." at "/sut"
   workdir = "/sut"
   command = ["node", "server.js", "--port", "{api}"]
-  env AWS_ENDPOINT_URL = "http://{aws}"
+  env AWS_ENDPOINT_URL = "http://{dynamodb}"
   env AWS_REGION = "eu-west-1"
   env AWS_ACCESS_KEY_ID = "test"
   env AWS_SECRET_ACCESS_KEY = "test"
-  env NOTES_TABLE = "{aws.table}"
+  env NOTES_TABLE = "{dynamodb.table}"
   env PAGE_SIZE = "2"
 
   platform server {
@@ -174,16 +174,18 @@ service notes {
   }
 }
 
-// DynamoDB, run from floci's image: its own behaviour, nothing the framework chooses.
-dependency aws {
-  run "floci/floci@sha256:…" at "aws.test:4566"
-  ready_timeout = 10s
+// DynamoDB, run from DynamoDB Local's image: its own behaviour, nothing the framework chooses. It reports
+// to AWS when it starts unless told not to, and a VM has no way out.
+dependency dynamodb {
+  run "amazon/dynamodb-local@sha256:7c1ce43fddc5d38ce68bbdab7e0ea9df6844a85a3df9b5c905da918c1c276625" at "dynamodb.test:8000"
+  command = ["java", "-jar", "DynamoDBLocal.jar", "-inMemory", "-disableTelemetry", "-port", "8000"]
+  ready_timeout = 20s
 
   // Creates the table, with a generated name, with the AWS CLI.
   setup {
-    image = "amazon/aws-cli@sha256:…"
+    image = "amazon/aws-cli@sha256:f0dcd994da5c36ab09becf4259bba4c45ed4ecfd03d51c701912f4d8425b2d49"
     layer "setup" at "/setup"
-    command = ["sh", "/setup/create.sh", "http://{aws}"]
+    command = ["sh", "/setup/create.sh", "http://{dynamodb}"]
 
     output table
   }
@@ -205,12 +207,17 @@ action create(user from users, id from ids, text from texts) {
   }
 }
 
-// Another service writes a note into the shared table, as it is: the user, the id and the text.
+// Another service writes a note into the shared table, as it is: the user, the id and the text. DynamoDB
+// Local wants a signature, and checks none.
 action write_elsewhere(user from users, id from ids, text from texts) {
-  do http POST "/" to aws with
-    headers {"X-Amz-Target": "DynamoDB_20120810.PutItem", "Content-Type": "application/x-amz-json-1.0"},
+  do http POST "/" to dynamodb with
+    headers {
+      "X-Amz-Target": "DynamoDB_20120810.PutItem",
+      "Content-Type": "application/x-amz-json-1.0",
+      "Authorization": "AWS4-HMAC-SHA256 Credential=test/20300101/eu-west-1/dynamodb/aws4_request, SignedHeaders=host, Signature=0",
+    },
     body {
-      "TableName": aws.table,
+      "TableName": dynamodb.table,
       "Item": {"user": {"S": user}, "id": {"S": id}, "text": {"S": text}},
     }
   expect response with status 200
@@ -223,8 +230,8 @@ action list(user from users) {
 }
 ```
 
-What is new is the head `run … at …`, the `setup` block with its `output` line, `{aws.table}`, `aws.table`
-and `to aws`. The rest is as it is: `notes` is a service on `platform server`, and its rules are ADR 0040's.
+What is new is the head `run … at …`, the `setup` block with its `output` line, `{dynamodb.table}`,
+`dynamodb.table` and `to dynamodb`. The rest is as it is: `notes` is a service on `platform server`, and its rules are ADR 0040's.
 The bugs, and what the framework must do to find each:
 
 | Bug | What the framework draws | What fails | Needs |
@@ -377,10 +384,11 @@ question on the deployment description as the source of truth.
 
 ### The corpus
 
-`corpus/notes` is the first entry with infrastructure run from an image. Its self-check runs floci's native
-binary for the host, fetched once into a directory that is not committed, as `go build` fetches a Go
-entry's modules, and the setup's script against it; it confirms that floci's DynamoDB shows each of the
-behaviours SPEC.md relies on, and the entry moves to DynamoDB Local if it does not. The acceptance tests
+`corpus/notes` is the first entry with infrastructure run from an image. It runs against DynamoDB Local,
+AWS's own, rather than floci, whose releases do not yet carry the native binaries its documentation
+describes. Its self-check runs DynamoDB Local's host build, which devbox installs, and the setup's script
+against it with the AWS CLI, and confirms that DynamoDB Local shows each of the behaviours SPEC.md relies
+on; a proxy between the service and the table stands in for the faults the framework will make. The acceptance tests
 run only in VMs (`notes_vm`), as `sessions`' and `attachments'` do. Its `setup/create.sh` creates the table
 with the AWS CLI, under a name with a generated suffix, and writes the name to `PBT_OUTPUTS`; it runs in a
 VM, from the AWS CLI's image, so that the entry also checks that form.
@@ -420,7 +428,7 @@ VM, from the AWS CLI's image, so that the entry also checks that form.
 - ADR 0041's rule that services cannot reach anything while they start is narrowed: they reach the run
   dependencies, which are started and set up before them. Starting services in order among themselves
   stays open.
-- If accepted, the open question on creating the infrastructure's resources is settled for run
+- The open question on creating the infrastructure's resources is settled for run
   dependencies (by the setup, and in the saved state), the open question on stateful dependencies is
   settled for infrastructure run beside the services, the open question on topology loses infrastructure
   run beside the services, and the open question on data owned by other services gets a way to write such

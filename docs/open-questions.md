@@ -22,20 +22,19 @@ starting points, not recommendations.
   speed.
 - **Host platforms.** Linux-only isolation with a VM on macOS, or native support on several platforms. ADR 0007
   proposes native support: Firecracker on Linux, Virtualization.framework on macOS.
-- **Stateful dependencies.** How to run databases and similar services the SUT needs. Are they part of the
-  SUT's sandbox, mocked, or both? [ADR 0010](adr/0010-package-suts-as-oci-images.md) packages the SUT itself
-  as an OCI image; how its dependencies are packaged is still open.
-  [ADR 0017](adr/0017-test-services-that-depend-on-other-services.md) proposes running them together or
-  imitating them from their own specification.
-  [ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)
-  proposes treating each piece of infrastructure as choices within its contract: the framework is it,
-  imitates it, or runs it and controls it from outside.
-  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) proposes the third
-  way as a `dependency` block run from an image, in a VM of its own, saved with the services.
 - **Local images.** How to test an image that is not in a registry (an OCI layout directory, or a local
   container daemon's images), so that developing a service does not require pushing it.
   [ADR 0010](adr/0010-package-suts-as-oci-images.md) reads images from a registry, and
   [ADR 0013](adr/0013-run-configuration.md)'s `layer` is the workaround for now.
+- **Infrastructure run from an image, without isolation.**
+  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) runs a dependency
+  from its image in a VM, and `pbt run --no-isolation` refuses a specification that has one. Some have a
+  host build (DynamoDB Local's jar, which devbox installs), which could run as a host process from a
+  `layer`, as a compiled function's host build does
+  ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)). A process cannot be
+  saved, so every test case would start it again and run the setup again, which costs seconds for a
+  Terraform setup. Undecided: whether to allow it, and whether a dependency that can reset itself cheaply
+  (a fresh process of floci, with the setup's work replayed) makes it worthwhile.
 - **TLS to the service's dependencies.** [ADR 0021](adr/0021-effects-in-the-dsl.md) matches a connection to
   port 443 by its destination only. Reading the request inside it needs the service to trust a
   certificate authority the framework controls: added to the image's trust store, passed by environment
@@ -81,15 +80,6 @@ starting points, not recommendations.
   queues question above from a broker's protocol to the routing around it.
   [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md) decides the poller between an SQS
   queue and a function; asynchronous invocation (a bus's rules, SNS, schedules) and its retries stay open.
-- **Creating the infrastructure's resources.** A database or queue run beside the service starts empty,
-  but the service expects its tables (with their names, secondary indexes, streams and expiry), queues
-  and buckets to exist, sometimes under names fixed in its code. Undecided: who creates them and from
-  what (the specification, the deployment description such as Terraform, or a step the project
-  provides), and whether they are part of the state saved before the first test case.
-  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) proposes, for
-  infrastructure run from an image, a setup program run once from an image of its own before the services
-  start, whose outputs (generated names and ids) the services and the specification read, with everything
-  it created in the saved state.
 - **The deployment description as the source of truth.** What a test runs against should be what
   production is provisioned with: table names, keys, indexes and expiry, a queue's FIFO setting and
   visibility timeout, an event source's batch size and partial-failure reporting, a function's timeout and
@@ -362,7 +352,8 @@ starting points, not recommendations.
   queues, topics and tables could be taken from it.
   [ADR 0041](adr/0041-run-several-services-together.md) decides several `service` blocks in one
   specification for services run together, each reaching the others at an address the framework names
-  after the block. Still open: replicas, infrastructure run beside the services, importing a project's own
+  after the block, and [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)
+  infrastructure run beside them in `dependency` blocks. Still open: replicas, importing a project's own
   files, and a service with another's address baked in under a name that is not that service's block's.
 - **Services that must start in order.** [ADR 0041](adr/0041-run-several-services-together.md) starts
   services run together at once, in no order, and saves them when every port of every one accepts
@@ -399,7 +390,7 @@ starting points, not recommendations.
   answered), and whether this is one record with [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)'s
   `fault` lines for imitated dependencies. `fulfilment`'s `delete-before-send`, `failed-entries-ignored`
   and `skip-seen-messages` need it.
-  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) proposes that the
+  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) decides that the
   same record covers infrastructure run from an image: the framework, which carries every connection to
   it, makes the faults a fault declaration for its protocol allows (DynamoDB's: throttling, an answer
   lost, unprocessed batch items, a short page). `notes`' `unprocessed-ignored` needs it.
@@ -408,6 +399,9 @@ starting points, not recommendations.
   service's own store can only be filled through its image, a `layer`, or its own requests, which may not
   exist for data it does not own. Undecided: whether a specification states initial records for an
   infrastructure store, and whether they are fixed or drawn.
+  [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) lets an action write
+  them into infrastructure run from an image, with a request to it, as another service would; a setup
+  program can write fixed ones before the first test case.
 - **Rules over the whole run.** Some rules are about the run as a whole, not about one action: a closed
   subscription hears nothing more; a subscription hears only of its own room; a placement delivered after
   its order's cancellation changes nothing; every reserved line of an order is shipped, even when the
