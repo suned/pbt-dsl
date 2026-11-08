@@ -84,8 +84,8 @@ refunded twice), or lives in a part of a service that only another service calls
 oversells, a charge that equals the balance declined). Every service accepts every variant of the entry,
 and a bug is a branch in the service it belongs to. One bug, `retry-new-key`, needs the network between
 checkout and payments to lose an answer after payments applied the charge, which waits for the record on
-faults; the acceptance tests leave it out. For now several services run only as host processes, so its
-bugs are caught with plain processes, and it has no VM test yet. Its self-check runs the three services as
+faults; the acceptance tests leave it out. Its bugs are caught with plain processes, and with each service
+in a VM of its own (`shop_vm`, one bug in each service). Its self-check runs the three services as
 processes, with a proxy between checkout and payments that loses that answer when a step says so.
 
 `referrals` is specified in `referrals.pbt`. It is the target for running services packaged as AWS
@@ -100,7 +100,8 @@ first entry whose services are compiled: its self-check builds them with `go bui
 `aws-lambda-go` on its first run, and plays the Lambda platform itself, with a Runtime API server for each
 execution environment. The acceptance tests run `go build` into `bin/` first, as `devbox run test-pbt`
 does, and `pbt run --no-isolation` serves the Lambda platform to the functions. Every one of its bugs is
-caught.
+caught. In VMs (`referrals_vm`), its programs run from a copy of the entry built for Linux, since `bin/`
+holds the host build; the correct variant and `counter-ids`, which needs a new environment, are tested.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

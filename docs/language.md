@@ -147,8 +147,14 @@ in:
   report shows it on the step's line as `(new environment)`. An invocation stopped at its timeout during a
   step is told with what was observed, as ``(`events` was stopped at its timeout of 2s)``.
 
-  For now a function runs only with `pbt run --no-isolation`, as a host process, and needs a `url` or an
-  `event_source` ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)).
+  A function needs a `url` or an `event_source`. In a VM, the guest agent serves the program the Runtime
+  API inside the VM, which is saved once the program first asks for an invocation, so that every test case
+  starts from the initialised environment; a new environment is the program started again in its VM,
+  with `/tmp` emptied, which is not an effect. Another service reaches a function URL at the function's
+  name, on port 80 (`"{api.public}"` is `api:80`). A compiled function runs a Linux build in a VM and a
+  host build with `pbt run --no-isolation`, which runs it as a host process
+  ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md),
+  [ADR 0044](adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)).
 
 Strings in `command` and `env` may name a port of the service's own platform, as in `"{api}"`, which stands for its number (inside the
 `service` block a port is named alone; elsewhere it is named with its service, `kv_store.api`), or a
@@ -197,7 +203,8 @@ action get_stock(sku from skus) {
 - **Names.** Every service has a name of its own, and no dependency has the same name. A port's name
   belongs to its service: two services may each have an `api`.
 - **`{<service>.<port>}`** in `command` and `env` stands for the address at which that port of that service
-  is reached, `<host>:<port>`, as `{<dependency>}` does for a dependency. Without isolation it is
+  is reached, `<host>:<port>`, as `{<dependency>}` does for a dependency. In a VM it is the service's
+  name, with each `_` written `-`, and the declared number (`inventory:8080`); without isolation it is
   `127.0.0.1` and the port the service listens on. `{api}` alone, in a service's own block, is still the
   number it listens on.
 - **Every action** acts on any service: its `do` line names the service and port, as every request line
@@ -205,11 +212,16 @@ action get_stock(sku from skus) {
 - **Traffic between the services is not an effect.** The specification describes the system from outside:
   no line states the calls one service makes to another, and none is needed. A rule that a call from
   `checkout` to `inventory` makes still has no effect line for it.
-- **Running them.** For now, several services run only without isolation: `pbt run --no-isolation
-  --free-ports` starts each as a host process on a port of its own, one after another and in no order
-  they may rely on, and a test case's services are all ready before it starts. Without `--free-ports`,
-  two services that listen on the same number are refused. In a VM, each service will run in its own,
-  with the framework as the network between them (ADR 0041); `pbt run` without `--no-isolation` says so.
+- **Running them.** Each service runs in a VM of its own, from its own image. They are started together,
+  in no order they may rely on, and each is saved once its ports accept connections; every test case
+  restores them all. The framework is the network between them: a connection from one service to
+  another's address leaves the first VM and is passed by the host into the second. While they start,
+  services cannot reach one another or the dependencies, which a test case's restore connects. Every
+  service has the one clock. A step ends once no request between services waits for its answer and
+  their traffic has been quiet for a moment.
+- **Without isolation**, `pbt run --no-isolation --free-ports` starts each service as a host process on
+  a port of its own, one after another, and a test case's services are all ready before it starts.
+  Without `--free-ports`, two services that listen on the same number are refused.
 
 ## State
 

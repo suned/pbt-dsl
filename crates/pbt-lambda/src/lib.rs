@@ -1,8 +1,9 @@
-//! The AWS Lambda platform (ADR 0043), run on the host.
+//! The AWS Lambda platform (ADR 0043).
 //!
 //! A function's program is not a server: it asks the Lambda Runtime API for work. The framework serves that
 //! API for each execution environment, at `AWS_LAMBDA_RUNTIME_API`, and starts the program with the other
-//! variables Lambda sets. An invocation is handed to the program's waiting `GET …/invocation/next`, and is
+//! variables Lambda sets: on the host, without isolation, or through the guest agent inside the function's
+//! VM (ADR 0044), whose environments the caller provides as an `Environment`. An invocation is handed to the program's waiting `GET …/invocation/next`, and is
 //! over when the program posts its response or its error. One environment handles one invocation at a time.
 //!
 //! The environment is discarded when an invocation outlives the function's timeout, measured on the host,
@@ -12,7 +13,6 @@
 //! `url` serves a function URL in front of the function: an HTTP listener that turns each request into an
 //! event in payload format 2.0 and the function's response back into HTTP.
 
-mod api;
 mod base64;
 pub mod event_source;
 pub mod url;
@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use api::Api;
+use pbt_lambda_runtime::Api;
 
 /// How much of a program's output is kept for error messages.
 const OUTPUT_TAIL: usize = 64 * 1024;
@@ -87,10 +87,21 @@ impl Outcome {
     }
 }
 
+/// An execution environment, wherever its program runs.
+pub trait Environment: Send {
+    /// Hands invocation `id` with `payload` to the program and waits for its outcome, at most `timeout`.
+    /// The deadline the program is given is `timeout` from now on the environment's own clock.
+    fn invoke(&mut self, id: &str, payload: &[u8], timeout: Duration) -> Outcome;
+}
+
+/// Starts a new environment and waits until its program asks for an invocation.
+pub type Start = Box<dyn Fn(&FunctionLaunch) -> io::Result<Box<dyn Environment>> + Send + Sync>;
+
 /// A function, with at most one execution environment at a time.
 pub struct Function {
     launch: FunctionLaunch,
-    environment: Mutex<Option<Environment>>,
+    start: Start,
+    environment: Mutex<Option<Box<dyn Environment>>>,
     invocations: AtomicU64,
     /// Environments started, the first included.
     started: AtomicU64,
@@ -103,20 +114,48 @@ impl Function {
     /// the program exits or reports an initialisation error first, or if `ready_timeout` passes; the error
     /// then carries the program's output.
     pub fn start(launch: FunctionLaunch) -> io::Result<Function> {
-        let function = Function {
+        let function = Function::with_start(
             launch,
-            environment: Mutex::new(None),
-            invocations: AtomicU64::new(0),
-            started: AtomicU64::new(0),
-            timeouts: Mutex::new(Vec::new()),
-        };
+            Box::new(
+                |launch| Ok(Box::new(HostEnvironment::start(launch)?) as Box<dyn Environment>),
+            ),
+        );
         let environment = function.new_environment_now()?;
         *function.environment.lock().expect("environment") = Some(environment);
         Ok(function)
     }
 
+    /// A function whose environments `start` starts, and whose first environment, `first`, is already
+    /// running, such as one restored with its VM (ADR 0044).
+    pub fn with_environment(
+        launch: FunctionLaunch,
+        first: Box<dyn Environment>,
+        start: Start,
+    ) -> Function {
+        let function = Function::with_start(launch, start);
+        function.started.store(1, Ordering::SeqCst);
+        *function.environment.lock().expect("environment") = Some(first);
+        function
+    }
+
+    fn with_start(launch: FunctionLaunch, start: Start) -> Function {
+        Function {
+            launch,
+            start,
+            environment: Mutex::new(None),
+            invocations: AtomicU64::new(0),
+            started: AtomicU64::new(0),
+            timeouts: Mutex::new(Vec::new()),
+        }
+    }
+
     pub fn name(&self) -> &str {
         &self.launch.name
+    }
+
+    /// How long an invocation may take.
+    pub fn timeout(&self) -> Duration {
+        self.launch.timeout
     }
 
     /// How many environments have been started, the first included.
@@ -142,8 +181,7 @@ impl Function {
         let environment = slot.as_mut().expect("an environment");
         let n = self.invocations.fetch_add(1, Ordering::SeqCst);
         let id = format!("00000000-0000-4000-8000-{n:012x}");
-        let deadline_ms = unix_ms() + self.launch.timeout.as_millis() as i64;
-        let outcome = environment.invoke(&id, payload, deadline_ms, self.launch.timeout);
+        let outcome = environment.invoke(&id, payload, self.launch.timeout);
         if let Outcome::TimedOut(t) = outcome {
             self.timeouts.lock().expect("timeouts").push(t);
         }
@@ -163,46 +201,34 @@ impl Function {
         self.new_environment();
     }
 
-    fn new_environment_now(&self) -> io::Result<Environment> {
+    fn new_environment_now(&self) -> io::Result<Box<dyn Environment>> {
         self.started.fetch_add(1, Ordering::SeqCst);
-        Environment::start(&self.launch)
+        (self.start)(&self.launch)
     }
+}
 
+impl FunctionLaunch {
     /// The function's ARN, as Lambda gives it to the program.
-    fn arn(launch: &FunctionLaunch) -> String {
+    pub fn arn(&self) -> String {
         format!(
             "arn:aws:lambda:{}:000000000000:function:{}",
-            launch.region, launch.name
+            self.region, self.name
         )
     }
-}
 
-/// An execution environment: the Runtime API it is served, and the program's process.
-struct Environment {
-    api: Arc<Api>,
-    child: Child,
-    output: Arc<Mutex<Vec<u8>>>,
-}
-
-impl Environment {
-    fn start(launch: &FunctionLaunch) -> io::Result<Environment> {
-        let (program, args) = launch
-            .argv
-            .split_first()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let addr = listener.local_addr()?;
-        let api = Api::serve(listener, Function::arn(launch));
+    /// The variables the program is started with: Lambda's, with the Runtime API at `runtime_api`, then the
+    /// specification's.
+    pub fn variables(&self, runtime_api: &str) -> Vec<(String, String)> {
         let mut env: Vec<(String, String)> = vec![
-            ("AWS_LAMBDA_RUNTIME_API".into(), addr.to_string()),
-            ("AWS_LAMBDA_FUNCTION_NAME".into(), launch.name.clone()),
+            ("AWS_LAMBDA_RUNTIME_API".into(), runtime_api.to_string()),
+            ("AWS_LAMBDA_FUNCTION_NAME".into(), self.name.clone()),
             ("AWS_LAMBDA_FUNCTION_VERSION".into(), "$LATEST".into()),
             (
                 "AWS_LAMBDA_FUNCTION_MEMORY_SIZE".into(),
-                launch.memory_mib.to_string(),
+                self.memory_mib.to_string(),
             ),
-            ("AWS_REGION".into(), launch.region.clone()),
-            ("AWS_DEFAULT_REGION".into(), launch.region.clone()),
+            ("AWS_REGION".into(), self.region.clone()),
+            ("AWS_DEFAULT_REGION".into(), self.region.clone()),
             // Stand-ins for an execution role's credentials.
             ("AWS_ACCESS_KEY_ID".into(), "AKIAIOSFODNN7EXAMPLE".into()),
             (
@@ -213,18 +239,40 @@ impl Environment {
             ("LAMBDA_TASK_ROOT".into(), "/var/task".into()),
             ("TZ".into(), ":UTC".into()),
         ];
-        if let Some(handler) = &launch.handler {
+        if let Some(handler) = &self.handler {
             env.push(("_HANDLER".into(), handler.clone()));
         }
-        env.extend(launch.env.iter().cloned());
-        let spawned = Command::new(program)
-            .args(args)
-            .current_dir(&launch.cwd)
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+        env.extend(self.env.iter().cloned());
+        env
+    }
+}
+
+/// An execution environment on the host: the Runtime API it is served, and the program's process.
+struct HostEnvironment {
+    api: Arc<Api>,
+    child: Child,
+    output: Arc<Mutex<Vec<u8>>>,
+}
+
+impl HostEnvironment {
+    fn start(launch: &FunctionLaunch) -> io::Result<HostEnvironment> {
+        let (program, args) = launch
+            .argv
+            .split_first()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let addr = listener.local_addr()?;
+        let api = Api::serve(listener, launch.arn());
+        let env = launch.variables(&addr.to_string());
+        let spawned = pbt_runner::spawn(
+            Command::new(program)
+                .args(args)
+                .current_dir(&launch.cwd)
+                .envs(env)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
@@ -239,7 +287,7 @@ impl Environment {
             let output = Arc::clone(&output);
             thread::spawn(move || keep_tail(stream, &output));
         }
-        let mut environment = Environment { api, child, output };
+        let mut environment = HostEnvironment { api, child, output };
         let deadline = Instant::now() + launch.ready_timeout;
         loop {
             let state = environment.api.wait(Duration::from_millis(10));
@@ -266,8 +314,21 @@ impl Environment {
         }
     }
 
-    fn invoke(&mut self, id: &str, payload: &[u8], deadline_ms: i64, timeout: Duration) -> Outcome {
-        self.api.submit(id, payload, deadline_ms);
+    /// An error that says `why`, with the program's output so far.
+    fn failure(&mut self, why: &str) -> io::Error {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Give the output threads a moment to collect the last of it.
+        thread::sleep(Duration::from_millis(50));
+        let output = String::from_utf8_lossy(&self.output.lock().expect("output")).into_owned();
+        io::Error::other(format!("{why}. Its output:\n{output}"))
+    }
+}
+
+impl Environment for HostEnvironment {
+    fn invoke(&mut self, id: &str, payload: &[u8], timeout: Duration) -> Outcome {
+        self.api
+            .submit(id, payload, unix_ms() + timeout.as_millis() as i64);
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(result) = self.api.take_result(id, Duration::from_millis(5)) {
@@ -293,19 +354,9 @@ impl Environment {
             }
         }
     }
-
-    /// An error that says `why`, with the program's output so far.
-    fn failure(&mut self, why: &str) -> io::Error {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        // Give the output threads a moment to collect the last of it.
-        thread::sleep(Duration::from_millis(50));
-        let output = String::from_utf8_lossy(&self.output.lock().expect("output")).into_owned();
-        io::Error::other(format!("{why}. Its output:\n{output}"))
-    }
 }
 
-impl Drop for Environment {
+impl Drop for HostEnvironment {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

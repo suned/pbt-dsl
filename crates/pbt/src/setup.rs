@@ -1,5 +1,5 @@
-//! Setting up the services a specification describes (ADR 0013, 0041): in a VM from its image, or as host
-//! processes without isolation.
+//! Setting up the services a specification describes (ADR 0013, 0041): each in a VM of its own from its
+//! image, or as host processes without isolation.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -80,24 +80,10 @@ pub fn sut_factory<'a>(
             "`{name}` expects effects, which need a VM to observe; run it without --no-isolation"
         )));
     }
-    if !options.no_isolation
-        && let Some(service) = services.iter().find(|s| s.lambda.is_some())
-    {
-        return Err(SetupError::Setup(format!(
-            "`{}` is a Lambda function, which runs only without isolation for now (ADR 0043); run it with --no-isolation",
-            service.name
-        )));
-    }
     if options.no_isolation {
         processes(spec, services, dir, options)
-    } else if services.len() > 1 {
-        Err(SetupError::Setup(format!(
-            "`{name}` runs several services together, which is not yet possible in VMs (ADR 0041); run it with --no-isolation --free-ports"
-        )))
     } else {
-        let service = services.into_iter().next().expect("checked: a service");
-        let port = service.ports[0].1;
-        vm(spec, service, port, dir, options)
+        vms(spec, services, dir, options)
     }
 }
 
@@ -266,27 +252,7 @@ fn processes<'a>(
         // Each function is kept for the platform's choices and reports, and each event source polls its
         // queue once the function is ready (ADR 0043).
         for (service, function) in functions {
-            let lambda = service.lambda.as_ref().expect("a function");
-            let pollers = lambda
-                .event_sources
-                .iter()
-                .map(|e| {
-                    let launch = pbt_lambda::event_source::EventSourceLaunch {
-                        sqs: dependencies[&e.dependency]
-                            .parse()
-                            .expect("an imitation listens on an address"),
-                        queue: queue_name(spec, &e.dependency, &e.queue),
-                        batch_size: e.batch_size,
-                        report_batch_item_failures: e.report_batch_item_failures,
-                        region: lambda.region.clone(),
-                    };
-                    let poller = pbt_lambda::event_source::EventSource::start(
-                        std::sync::Arc::clone(&function),
-                        launch,
-                    );
-                    (e.dependency.clone(), poller)
-                })
-                .collect();
+            let pollers = event_sources(spec, service, &function, &dependencies);
             spec.add_function(&mut ports, &service.name, function, pollers);
         }
         ports
@@ -297,6 +263,37 @@ fn processes<'a>(
             description: description.into(),
         },
     ))
+}
+
+/// A poller for each of a function's event sources, reading its queue at the imitation's address on the
+/// host, in `dependencies` (ADR 0043).
+fn event_sources(
+    spec: &Spec,
+    service: &ServiceConfig,
+    function: &std::sync::Arc<pbt_lambda::Function>,
+    dependencies: &BTreeMap<String, String>,
+) -> Vec<(String, pbt_lambda::event_source::EventSource)> {
+    let lambda = service.lambda.as_ref().expect("a function");
+    lambda
+        .event_sources
+        .iter()
+        .map(|e| {
+            let launch = pbt_lambda::event_source::EventSourceLaunch {
+                sqs: dependencies[&e.dependency]
+                    .parse()
+                    .expect("an imitation listens on an address"),
+                queue: queue_name(spec, &e.dependency, &e.queue),
+                batch_size: e.batch_size,
+                report_batch_item_failures: e.report_batch_item_failures,
+                region: lambda.region.clone(),
+            };
+            let poller = pbt_lambda::event_source::EventSource::start(
+                std::sync::Arc::clone(function),
+                launch,
+            );
+            (e.dependency.clone(), poller)
+        })
+        .collect()
 }
 
 /// The name SQS knows queue `resource` of dependency `dependency` by: its `name` setting, or the resource's
@@ -337,10 +334,27 @@ fn host_workdir(service: &ServiceConfig, dir: &Path) -> Result<PathBuf, SetupErr
     )))
 }
 
-fn vm<'a>(
+/// One service's saved VM, and how to restore it.
+struct SavedVm {
+    name: String,
+    /// For a Lambda function, how it is run (ADR 0044).
+    function: Option<pbt_lambda::FunctionLaunch>,
+    /// Whether the function has a URL, whose gateway runs on the host.
+    url: bool,
+    config: pbt_vm::VmConfig,
+    state: PathBuf,
+    /// The port a request reaches: the service's entry point.
+    entry: u16,
+    /// Every port it listens on.
+    ports: Vec<u16>,
+    _files: Saved,
+}
+
+/// Every service in a VM of its own (ADR 0007, 0041): each is started and saved once, in parallel, and
+/// every test case restores them all, with the host passing connections between them.
+fn vms<'a>(
     spec: &'a Spec,
-    service: ServiceConfig,
-    port: u16,
+    services: Vec<ServiceConfig>,
     dir: &Path,
     options: &RunOptions,
 ) -> Result<(Factory<'a>, Setup), SetupError> {
@@ -351,95 +365,178 @@ fn vm<'a>(
     }
     let setup = |e: String| SetupError::Setup(e);
     let (vmm, guest) = vm_files().map_err(setup)?;
+    stay_awake();
     let cache = cache_dir(options);
-
-    eprintln!("{}: resolving {}", service.name, service.image);
-    let pinned = pbt_image::resolve(&service.image)
-        .map_err(|e| setup(format!("image {}: {e}", service.image)))?;
-    let layers: Vec<pbt_image::Layer> = service
-        .layers
-        .iter()
-        .map(|(d, at)| pbt_image::Layer {
-            dir: dir.join(d),
-            prefix: at.trim_start_matches('/').to_string(),
-        })
-        .collect();
-    eprintln!("{}: preparing {pinned}", service.name);
-    let image = pbt_image::prepare(&pinned, "linux/arm64", &layers, &cache.join("images"))
-        .map_err(|e| setup(format!("image {pinned}: {e}")))?;
-
-    // In a VM, the service reaches a dependency where the specification says, which the VM's network
-    // forwards to its imitation on the host (ADR 0038).
-    let names = Names {
-        ports: service.port_numbers(),
-        // The service reaches itself by its name (ADR 0041).
-        addresses: service
-            .ports
-            .iter()
-            .map(|(port, n)| {
-                let host = service.name.replace('_', "-");
-                (format!("{}.{port}", service.name), format!("{host}:{n}"))
-            })
-            .collect(),
-        dependencies: spec
-            .dependencies()
-            .iter()
-            .map(|d| (d.name.clone(), format!("{}:{}", d.host, d.port)))
-            .collect(),
-    };
-    let mut argv = service.command(&names).unwrap_or_else(|| image.cmd.clone());
-    argv.extend(options.extra_args.iter().cloned());
-    if argv.is_empty() {
-        return Err(SetupError::Spec(format!(
-            "the image {pinned} has no start command, so `{}` needs a `command`",
-            service.name
-        )));
-    }
-    let mut env: Vec<String> = image.env.clone();
-    for (name, value) in service.env(&names) {
-        env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != name);
-        env.push(format!("{name}={value}"));
-    }
-    let cwd = service.workdir.clone().unwrap_or(image.working_dir.clone());
-
     let vms = cache.join("vm");
     std::fs::create_dir_all(&vms).map_err(|e| setup(format!("{}: {e}", vms.display())))?;
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT_SNAPSHOT.fetch_add(1, Ordering::SeqCst)
-    );
-    let config = pbt_vm::VmConfig {
-        vmm,
-        kernel: guest.join("Image"),
-        initrd: guest.join("initrd.cpio.gz"),
-        cpus: 1,
-        memory_mib: vm_memory_mib(service.memory_limit),
-        machine_id: vms.join(format!("{id}.machine-id")),
-        disks: image.layers.clone(),
-        writable: Some(vms.join(format!("{id}.disk"))),
+    let several = services.len() > 1;
+    let whose = |service: &ServiceConfig, e: String| {
+        if several {
+            format!("`{}`: {e}", service.name)
+        } else {
+            e
+        }
     };
-    // A fresh disk for the files the service writes, from the empty one built with the guest (ADR 0030).
-    let disk = config.writable.as_ref().expect("a writable disk");
-    std::fs::copy(guest.join("upper.ext4"), disk)
-        .map_err(|e| setup(format!("{}: {e}", disk.display())))?;
-    let start = pbt_vm::Start {
-        argv,
-        cwd: Some(cwd),
-        env,
-        port,
-        ready_timeout: service.ready_timeout,
-        memory_limit: service.memory_limit,
-    };
-    let state = vms.join(format!("{id}.vzstate"));
-    eprintln!("{}: starting the service and saving the VM", service.name);
-    pbt_vm::Vm::snapshot(&config, &start, &state)
-        .map_err(|e| setup(format!("the service did not start: {e}")))?;
 
-    let saved = Saved {
-        files: vec![state, config.machine_id.clone(), disk.clone()],
-    };
-    let endpoints: Vec<pbt_vm::Endpoint> = spec
+    // In a VM, a service reaches every service, itself included, at its name (ADR 0041), and a dependency
+    // where the specification says, which the VM's network forwards to its imitation on the host (ADR
+    // 0038).
+    let mut addresses: BTreeMap<String, String> = services
+        .iter()
+        .flat_map(|service| {
+            service.ports.iter().map(|(port, n)| {
+                (
+                    format!("{}.{port}", service.name),
+                    format!("{}:{n}", host_name(&service.name)),
+                )
+            })
+        })
+        .collect();
+    // A function URL is reached at the function's name too, on port 80, and the host passes the
+    // connection to its gateway (ADR 0044).
+    for service in &services {
+        if let Some(url) = service.lambda.as_ref().and_then(|l| l.url.as_ref()) {
+            addresses.insert(
+                format!("{}.{url}", service.name),
+                format!("{}:{URL_PORT}", host_name(&service.name)),
+            );
+        }
+    }
+    let dependencies: BTreeMap<String, String> = spec
+        .dependencies()
+        .iter()
+        .map(|d| (d.name.clone(), format!("{}:{}", d.host, d.port)))
+        .collect();
+
+    let mut prepared = Vec::new();
+    let mut images = Vec::new();
+    for service in &services {
+        eprintln!("{}: resolving {}", service.name, service.image);
+        let pinned = pbt_image::resolve(&service.image)
+            .map_err(|e| setup(whose(service, format!("image {}: {e}", service.image))))?;
+        let layers: Vec<pbt_image::Layer> = service
+            .layers
+            .iter()
+            .map(|(d, at)| pbt_image::Layer {
+                dir: dir.join(d),
+                prefix: at.trim_start_matches('/').to_string(),
+            })
+            .collect();
+        eprintln!("{}: preparing {pinned}", service.name);
+        let image = pbt_image::prepare(&pinned, "linux/arm64", &layers, &cache.join("images"))
+            .map_err(|e| setup(whose(service, format!("image {pinned}: {e}"))))?;
+
+        let names = Names {
+            ports: service.port_numbers(),
+            addresses: addresses.clone(),
+            dependencies: dependencies.clone(),
+        };
+        let mut argv = service.command(&names).unwrap_or_else(|| image.cmd.clone());
+        argv.extend(options.extra_args.iter().cloned());
+        if argv.is_empty() {
+            return Err(SetupError::Spec(format!(
+                "the image {pinned} has no start command, so `{}` needs a `command`",
+                service.name
+            )));
+        }
+        let mut env: Vec<String> = image.env.clone();
+        for (name, value) in service.env(&names) {
+            env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != name);
+            env.push(format!("{name}={value}"));
+        }
+        let cwd = service.workdir.clone().unwrap_or(image.working_dir.clone());
+        // A function is started with Lambda's variables, and served the Runtime API by the guest agent
+        // (ADR 0044).
+        let function = service.lambda.as_ref().map(|lambda| {
+            let launch = pbt_lambda::FunctionLaunch {
+                name: service.name.clone(),
+                argv: argv.clone(),
+                cwd: PathBuf::from(&cwd),
+                env: service.env(&names),
+                timeout: lambda.timeout,
+                handler: lambda.handler.clone(),
+                region: lambda.region.clone(),
+                memory_mib: service.memory_limit.map_or(128, |b| b.div_ceil(1 << 20)),
+                ready_timeout: service.ready_timeout,
+            };
+            for (name, value) in launch.variables(pbt_agent_proto::RUNTIME_API) {
+                env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != name);
+                env.push(format!("{name}={value}"));
+            }
+            launch
+        });
+
+        let id = format!(
+            "{}-{}",
+            std::process::id(),
+            NEXT_SNAPSHOT.fetch_add(1, Ordering::SeqCst)
+        );
+        let config = pbt_vm::VmConfig {
+            vmm: vmm.clone(),
+            kernel: guest.join("Image"),
+            initrd: guest.join("initrd.cpio.gz"),
+            cpus: 1,
+            memory_mib: vm_memory_mib(service.memory_limit),
+            machine_id: vms.join(format!("{id}.machine-id")),
+            disks: image.layers.clone(),
+            writable: Some(vms.join(format!("{id}.disk"))),
+        };
+        // A fresh disk for the files the service writes, from the empty one built with the guest (ADR
+        // 0030).
+        let disk = config.writable.clone().expect("a writable disk");
+        std::fs::copy(guest.join("upper.ext4"), &disk)
+            .map_err(|e| setup(format!("{}: {e}", disk.display())))?;
+        let ports: Vec<u16> = service.ports.iter().map(|(_, n)| *n).collect();
+        let start = pbt_vm::Start {
+            argv,
+            cwd: Some(cwd),
+            env,
+            ports: ports.clone(),
+            ready_timeout: service.ready_timeout,
+            memory_limit: service.memory_limit,
+            function: function.as_ref().map(|f| f.arn()),
+        };
+        let state = vms.join(format!("{id}.vzstate"));
+        images.push(pinned);
+        prepared.push((
+            start,
+            SavedVm {
+                name: service.name.clone(),
+                entry: ports.first().copied().unwrap_or(0),
+                url: service.lambda.as_ref().is_some_and(|l| l.url.is_some()),
+                function,
+                ports,
+                _files: Saved {
+                    files: vec![state.clone(), config.machine_id.clone(), disk],
+                },
+                config,
+                state,
+            },
+        ));
+    }
+
+    // Started together, each saved once its own ports accept connections (ADR 0041).
+    for service in &services {
+        eprintln!("{}: starting the service and saving the VM", service.name);
+    }
+    let started: Vec<std::io::Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .iter()
+            .map(|(start, saved)| {
+                scope.spawn(move || pbt_vm::Vm::snapshot(&saved.config, start, &saved.state))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("the snapshot thread"))
+            .collect()
+    });
+    for (service, result) in services.iter().zip(started) {
+        result.map_err(|e| setup(whose(service, format!("the service did not start: {e}"))))?;
+    }
+    let saved: Vec<SavedVm> = prepared.into_iter().map(|(_, saved)| saved).collect();
+
+    let destinations: Vec<pbt_vm::Endpoint> = spec
         .destinations()
         .iter()
         .map(|d| pbt_vm::Endpoint {
@@ -449,12 +546,18 @@ fn vm<'a>(
                 .http
                 .then(|| pbt_dsl::server("http").expect("http is built in")),
             forward: None,
+            service: false,
         })
         .collect();
+    let services_of = services.clone();
     let factory = move || {
-        let state = &saved.files[0];
-        let fail = |e: std::io::Error| -> ! {
-            std::panic::panic_any(SetupFailure(format!("restore {}: {e}", state.display())))
+        let fail = |name: &str, e: std::io::Error| -> ! {
+            let e = format!("restore: {e}");
+            std::panic::panic_any(SetupFailure(if saved.len() > 1 {
+                format!("`{name}`: {e}")
+            } else {
+                e
+            }))
         };
         // Each test case's imitated dependencies listen on ports of their own, which the VM's network
         // forwards to. The service, saved while it started, finds them when it next connects.
@@ -463,7 +566,7 @@ fn vm<'a>(
                 "the imitated dependencies could not be started: {e}"
             )))
         });
-        let mut endpoints = endpoints.clone();
+        let mut endpoints = destinations.clone();
         if let Some(infra) = &infra {
             for (i, d) in spec.dependencies().iter().enumerate() {
                 endpoints.push(pbt_vm::Endpoint {
@@ -471,21 +574,237 @@ fn vm<'a>(
                     port: d.port,
                     server: None,
                     forward: Some(infra.addr(i)),
+                    service: false,
                 });
             }
         }
-        let mut vm =
-            pbt_vm::Vm::restore(&config, state, Vec::new(), endpoints).unwrap_or_else(|e| fail(e));
-        // What the service did while it started is not an effect of the first request (ADR 0021).
-        pbt_runner::Sut::effects(&mut vm).unwrap_or_else(|e| fail(e));
-        spec.ports_with(Box::new(vm), infra)
+        // A relay into each port of each service, listening before any VM is restored, so that every
+        // service is given every other's address (ADR 0041).
+        let relays: Vec<Vec<pbt_vm::Relay>> = saved
+            .iter()
+            .map(|vm| {
+                vm.ports
+                    .iter()
+                    .map(|_| pbt_vm::Relay::bind().unwrap_or_else(|e| fail(&vm.name, e)))
+                    .collect()
+            })
+            .collect();
+        for (vm, relays) in saved.iter().zip(&relays) {
+            for (port, relay) in vm.ports.iter().zip(relays) {
+                endpoints.push(pbt_vm::Endpoint {
+                    host: host_name(&vm.name),
+                    port: *port,
+                    server: None,
+                    forward: Some(relay.addr()),
+                    service: true,
+                });
+            }
+        }
+        // Each function URL's gateway listens on the host from the start, so that the other services are
+        // given its address (ADR 0044).
+        let mut gateways: BTreeMap<String, std::net::TcpListener> = BTreeMap::new();
+        for vm in &saved {
+            if vm.url {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap_or_else(|e| fail(&vm.name, e));
+                endpoints.push(pbt_vm::Endpoint {
+                    host: host_name(&vm.name),
+                    port: URL_PORT,
+                    server: None,
+                    forward: Some(listener.local_addr().expect("a bound listener")),
+                    service: true,
+                });
+                gateways.insert(vm.name.clone(), listener);
+            }
+        }
+        let restored: Vec<std::io::Result<pbt_vm::Vm>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = saved
+                .iter()
+                .map(|vm| {
+                    let endpoints = endpoints.clone();
+                    scope.spawn(move || {
+                        pbt_vm::Vm::restore(&vm.config, &vm.state, Vec::new(), endpoints, vm.entry)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("the restore thread"))
+                .collect()
+        });
+        let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
+        let mut functions = Vec::new();
+        for ((saved, restored), relays) in saved.iter().zip(restored).zip(relays) {
+            let mut vm = restored.unwrap_or_else(|e| fail(&saved.name, e));
+            for (port, relay) in saved.ports.iter().zip(&relays) {
+                relay.attach(&vm, *port);
+            }
+            // What the service did while it started is not an effect of the first request (ADR 0021).
+            pbt_runner::Sut::effects(&mut vm).unwrap_or_else(|e| fail(&saved.name, e));
+            // A function is restored initialised, its program waiting for an invocation; a new environment
+            // is the agent starting it again (ADR 0044).
+            let function = saved.function.as_ref().map(|launch| {
+                let first = pbt_vm::FunctionEnvironment::restored(&vm);
+                let vsock = first.vsock().to_path_buf();
+                let start: pbt_lambda::Start = Box::new(move |launch| {
+                    let environment =
+                        pbt_vm::FunctionEnvironment::start(&vsock, launch.ready_timeout)?;
+                    Ok(Box::new(environment) as Box<dyn pbt_lambda::Environment>)
+                });
+                std::sync::Arc::new(pbt_lambda::Function::with_environment(
+                    launch.clone(),
+                    Box::new(first),
+                    start,
+                ))
+            });
+            let url = function.as_ref().and_then(|f| {
+                let listener = gateways.remove(&saved.name)?;
+                Some(pbt_lambda::url::FunctionUrl::serve(
+                    std::sync::Arc::clone(f),
+                    listener,
+                    f.timeout(),
+                ))
+            });
+            if let Some(f) = &function {
+                functions.push((saved.name.clone(), std::sync::Arc::clone(f)));
+            }
+            suts.insert(
+                saved.name.clone(),
+                Box::new(ServiceVm {
+                    seen_environments: 1,
+                    vm,
+                    url,
+                    function,
+                    _relays: relays,
+                }),
+            );
+        }
+        // The pollers run on the host, and read the imitations where they listen.
+        let dependencies = infra
+            .as_ref()
+            .map(|i| spec.dependency_addresses(i))
+            .unwrap_or_default();
+        let mut ports = spec.ports_of(suts, infra);
+        for (name, function) in functions {
+            let service = services_of
+                .iter()
+                .find(|s| s.name == name)
+                .expect("a service for every function");
+            let pollers = event_sources(spec, service, &function, &dependencies);
+            spec.add_function(&mut ports, &name, function, pollers);
+        }
+        ports
     };
     Ok((
         Box::new(factory),
         Setup {
-            description: format!("image {pinned}"),
+            description: if several {
+                format!("one VM for each service: {}", images.join(", "))
+            } else {
+                format!("image {}", images[0])
+            },
         },
     ))
+}
+
+/// Keeps the Mac awake, with its display on, for as long as this process runs. Once the display turns off,
+/// and the screen locks, Virtualization.framework refuses to restore a VM ("permission denied"), so a run
+/// left alone would fail minutes later. `caffeinate` holds the power assertions until this process exits.
+/// Started once for each process.
+fn stay_awake() {
+    static AWAKE: std::sync::Once = std::sync::Once::new();
+    AWAKE.call_once(|| {
+        let pid = std::process::id().to_string();
+        let mut caffeinate = std::process::Command::new("/usr/bin/caffeinate");
+        caffeinate
+            .args(["-d", "-i", "-w", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Err(e) = pbt_runner::spawn(&mut caffeinate) {
+            eprintln!(
+                "caffeinate: {e}; the display may turn off during the run, which stops VMs from restoring"
+            );
+        }
+    });
+}
+
+/// The name a service is reached at in a VM: its own, with each `_` written `-` (ADR 0041).
+fn host_name(service: &str) -> String {
+    service.replace('_', "-")
+}
+
+/// The port a function URL is reached at in a VM, at the function's name (ADR 0044).
+const URL_PORT: u16 = 80;
+
+/// A service's VM, with the relays that pass other services' connections into it, and, for a Lambda
+/// function, the function and its URL's gateway (ADR 0044).
+struct ServiceVm {
+    vm: pbt_vm::Vm,
+    url: Option<pbt_lambda::url::FunctionUrl>,
+    function: Option<std::sync::Arc<pbt_lambda::Function>>,
+    /// The function's environments started when its effects were last taken.
+    seen_environments: u64,
+    _relays: Vec<pbt_vm::Relay>,
+}
+
+impl ServiceVm {
+    /// `effects` without what a new environment did to `/tmp`, which it empties (ADR 0044): when one has
+    /// started since `seen_environments`, files deleted from `/tmp` are not effects.
+    fn without_emptied_tmp(
+        &self,
+        effects: Option<Vec<pbt_runner::Effect>>,
+    ) -> Option<Vec<pbt_runner::Effect>> {
+        let Some(function) = &self.function else {
+            return effects;
+        };
+        if function.environments_started() == self.seen_environments {
+            return effects;
+        }
+        effects.map(|effects| {
+            effects
+                .into_iter()
+                .filter(|e| {
+                    !matches!(e, pbt_runner::Effect::File { path, change: pbt_runner::FileChange::Deleted, .. } if path.starts_with("/tmp/"))
+                })
+                .collect()
+        })
+    }
+}
+
+impl pbt_runner::Sut for ServiceVm {
+    fn connect(&self) -> std::io::Result<Box<dyn pbt_runner::Stream>> {
+        match &self.url {
+            Some(url) => url.connect(),
+            None => self.vm.connect(),
+        }
+    }
+
+    fn set_clock(&mut self, unix_ms: i64) -> std::io::Result<()> {
+        self.vm.set_clock(unix_ms)
+    }
+
+    fn effects(&mut self) -> std::io::Result<Option<Vec<pbt_runner::Effect>>> {
+        let effects = self.vm.effects()?;
+        let effects = self.without_emptied_tmp(effects);
+        if let Some(function) = &self.function {
+            self.seen_environments = function.environments_started();
+        }
+        Ok(effects)
+    }
+
+    fn peek_effects(&mut self) -> std::io::Result<Option<Vec<pbt_runner::Effect>>> {
+        let effects = self.vm.peek_effects()?;
+        Ok(self.without_emptied_tmp(effects))
+    }
+
+    fn busy(&mut self) -> bool {
+        self.vm.busy()
+    }
+
+    fn out_of_memory(&mut self) -> std::io::Result<bool> {
+        self.vm.out_of_memory()
+    }
 }
 
 /// The memory a VM is given: 256 MiB, or the service's limit and 128 MiB for the guest besides, so that the

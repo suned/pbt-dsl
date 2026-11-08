@@ -10,7 +10,8 @@
 //!   and answers it, both through the protocol's adapter (ADR 0026), and for any other it reads until the
 //!   guest closes its side;
 //! - it forwards connections to an endpoint with a host address to that address, byte for byte: an imitated
-//!   dependency listening on the host (ADR 0038). They are not effects, so they are not logged;
+//!   dependency listening on the host (ADR 0038), or another service, reached through the host (ADR 0041).
+//!   They are not effects, so they are not logged;
 //! - it answers connections to mocks, by address, with a fixed reply (the virtualization tests' mocks).
 //!
 //! Connections anywhere else are refused.
@@ -75,9 +76,11 @@ pub struct Endpoint {
     /// How the guest's requests to it are read and answered, when it speaks a protocol the framework
     /// reads: one request, and its answer. Without one, what the guest sends is read until it closes.
     pub server: Option<Arc<dyn Server>>,
-    /// Where on the host its connections are forwarded to, for an imitated dependency (ADR 0038), in place
-    /// of `server`.
+    /// Where on the host its connections are forwarded to, for an imitated dependency (ADR 0038) or another
+    /// service (ADR 0041), in place of `server`.
     pub forward: Option<SocketAddr>,
+    /// Whether it is another service, whose answers a step waits for (ADR 0041).
+    pub service: bool,
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -87,6 +90,7 @@ impl std::fmt::Debug for Endpoint {
             .field("port", &self.port)
             .field("server", &self.server.is_some())
             .field("forward", &self.forward)
+            .field("service", &self.service)
             .finish()
     }
 }
@@ -115,6 +119,10 @@ pub struct Network {
 struct Log {
     outbound: Vec<Outbound>,
     connections: Vec<Connection>,
+    /// The connections to other services whose last bytes were the guest's: requests not yet answered.
+    awaiting: usize,
+    /// When bytes last passed on a connection to another service.
+    service_traffic: Option<StdInstant>,
 }
 
 impl Network {
@@ -146,6 +154,13 @@ impl Network {
     /// The outbound TCP connections so far, in order, with what has been read on each.
     pub fn connections(&self) -> Vec<Connection> {
         self.log.lock().expect("network log").connections.clone()
+    }
+
+    /// The traffic to other services (ADR 0041): how many connections wait for an answer, and when bytes
+    /// last passed on any of them.
+    pub fn service_traffic(&self) -> (usize, Option<StdInstant>) {
+        let log = self.log.lock().expect("network log");
+        (log.awaiting, log.service_traffic)
     }
 }
 
@@ -225,14 +240,25 @@ struct Forwarded {
     to_guest: Vec<u8>,
     host_closed: bool,
     guest_closed: bool,
+    /// Whether it goes to another service (ADR 0041).
+    service: bool,
+    /// Whether the last bytes read were the guest's, so that it waits for an answer.
+    awaiting: bool,
+    /// Whether bytes were read from either side in the last `pump`.
+    moved: bool,
 }
 
 impl Forwarded {
     /// Passes on what each side has sent; whether both sides are done.
     fn pump(&mut self, socket: &mut tcp::Socket) -> bool {
+        self.moved = false;
         while socket.can_recv() {
             let _ = socket.recv(|data| {
                 self.to_host.extend_from_slice(data);
+                if !data.is_empty() {
+                    self.awaiting = true;
+                    self.moved = true;
+                }
                 (data.len(), ())
             });
         }
@@ -254,7 +280,11 @@ impl Forwarded {
         while !self.host_closed && self.to_guest.len() < 65536 {
             match self.stream.read(&mut buf) {
                 Ok(0) => self.host_closed = true,
-                Ok(n) => self.to_guest.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    self.to_guest.extend_from_slice(&buf[..n]);
+                    self.awaiting = false;
+                    self.moved = true;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(_) => self.host_closed = true,
             }
@@ -386,7 +416,7 @@ fn run(
                             .iter()
                             .find(|e| e.host == host && e.port == dest.port())
                             .and_then(|e| match (&e.forward, &e.server) {
-                                (Some(to), _) => forward(*to).map(Serve::Forward),
+                                (Some(to), _) => forward(*to, e.service).map(Serve::Forward),
                                 (None, Some(server)) => Some(Serve::Request(server.clone())),
                                 (None, None) => Some(Serve::Bytes),
                             })
@@ -449,6 +479,8 @@ fn run(
         }
 
         let mut finished = Vec::new();
+        let mut awaiting = 0;
+        let mut service_moved = false;
         for (&handle, conn) in accepted.iter_mut() {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
             if socket.state() != tcp::State::Listen
@@ -459,7 +491,10 @@ fn run(
             if let Serve::Forward(f) = &mut conn.serve {
                 if socket.state() != tcp::State::Listen && f.pump(socket) {
                     finished.push(handle);
+                } else if f.service && f.awaiting && !f.host_closed {
+                    awaiting += 1;
                 }
+                service_moved |= f.service && f.moved;
                 continue;
             }
             while socket.can_recv() {
@@ -504,13 +539,20 @@ fn run(
             accepted.remove(&handle);
             sockets.remove(handle);
         }
+        {
+            let mut log = log.lock().expect("network log");
+            log.awaiting = awaiting;
+            if service_moved {
+                log.service_traffic = Some(StdInstant::now());
+            }
+        }
         iface.poll(now(), &mut device, &mut sockets);
     }
 }
 
 /// A connection to `to` on the host, to forward a guest's connection to; `None` when nothing listens there,
 /// so that the guest's is refused.
-fn forward(to: SocketAddr) -> Option<Forwarded> {
+fn forward(to: SocketAddr, service: bool) -> Option<Forwarded> {
     let stream = TcpStream::connect_timeout(&to, Duration::from_secs(1)).ok()?;
     stream.set_nonblocking(true).ok()?;
     let _ = stream.set_nodelay(true);
@@ -520,6 +562,9 @@ fn forward(to: SocketAddr) -> Option<Forwarded> {
         to_guest: Vec::new(),
         host_closed: false,
         guest_closed: false,
+        service,
+        awaiting: false,
+        moved: false,
     })
 }
 

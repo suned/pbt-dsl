@@ -9,6 +9,7 @@ publish.workspace = true
 pbt-dsl = { path = "../pbt-dsl" }
 pbt-image = { path = "../pbt-image" }
 pbt-runner.workspace = true
+pbt-agent-proto = { path = "../pbt-agent-proto" }
 pbt-lambda = { path = "../pbt-lambda" }
 pbt-imitation = { path = "../pbt-imitation" }
 pbt-runtime.workspace = true

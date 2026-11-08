@@ -311,8 +311,8 @@ pub struct Response {
     /// for each line of the rule that applied, then for each of the action's, `None` for a line without a
     /// bound or that nothing matched (ADR 0030).
     pub matched: Vec<Option<Duration>>,
-    /// Whether the kernel killed the service for needing more memory than its limit.
-    pub out_of_memory: bool,
+    /// The service the kernel killed for needing more memory than its limit, by name, if one was.
+    pub out_of_memory: Option<String>,
     /// When the action started, and the events and ends read on the sessions until `taken`, which are
     /// judged in windows (ADR 0036).
     pub start: Instant,
@@ -342,6 +342,48 @@ pub struct InfraStep {
     pub results: Vec<Vec<(String, Value)>>,
 }
 
+/// Sets every service's clock (ADR 0020, 0041).
+fn set_clocks(suts: &mut BTreeMap<String, Box<dyn Sut>>, unix_ms: i64) -> std::io::Result<()> {
+    suts.values_mut().try_for_each(|s| s.set_clock(unix_ms))
+}
+
+/// The effects of every service since the previous call, or, with `peek`, without taking them (ADR 0021,
+/// 0041). `None` when no service's effects can be observed.
+fn all_effects(
+    suts: &mut BTreeMap<String, Box<dyn Sut>>,
+    peek: bool,
+) -> std::io::Result<Option<Vec<pbt_runner::Effect>>> {
+    let mut all: Option<Vec<pbt_runner::Effect>> = None;
+    for sut in suts.values_mut() {
+        let effects = if peek {
+            sut.peek_effects()?
+        } else {
+            sut.effects()?
+        };
+        if let Some(effects) = effects {
+            all.get_or_insert_with(Vec::new).extend(effects);
+        }
+    }
+    Ok(all)
+}
+
+/// The service the kernel killed for its memory limit, by name, if one was (ADR 0030).
+fn killed(suts: &mut BTreeMap<String, Box<dyn Sut>>) -> Option<String> {
+    suts.iter_mut().find_map(|(port, s)| {
+        let service = port.split_once('.').map_or(port.as_str(), |(s, _)| s);
+        s.out_of_memory()
+            .unwrap_or(false)
+            .then(|| service.to_string())
+    })
+}
+
+/// Waits, until `deadline` at the latest, for the services to be done with each other (ADR 0041).
+fn wait_until_quiet(suts: &mut BTreeMap<String, Box<dyn Sut>>, deadline: Instant) {
+    while suts.values_mut().any(|s| s.busy()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Why a request has no response.
 #[derive(Debug, Clone)]
 pub enum NoResponse {
@@ -358,7 +400,7 @@ impl Response {
             elapsed: Duration::ZERO,
             effects: None,
             matched: Vec::new(),
-            out_of_memory: false,
+            out_of_memory: None,
             start: now,
             events,
             taken: now,
@@ -491,7 +533,9 @@ impl Spec {
     }
 
     /// Connects each service's port to its running service, by service name, with the imitated
-    /// dependencies they were started with (ADR 0041). Every service must have one.
+    /// dependencies they were started with (ADR 0041). Every service with an entry point must have one. A
+    /// service without one, such as a function invoked only by an event source, may have one too, whose
+    /// clock is set and whose effects are observed as every service's are (ADR 0044).
     pub fn ports_of(
         &self,
         mut suts: BTreeMap<String, Box<dyn Sut>>,
@@ -501,12 +545,14 @@ impl Spec {
             .program
             .services
             .iter()
-            .filter_map(|s| {
-                let port = s.entry_point()?;
-                let sut = suts
-                    .remove(&s.name)
-                    .expect("a running service for every service");
-                Some((format!("{}.{port}", s.name), sut))
+            .filter_map(|s| match s.entry_point() {
+                Some(port) => {
+                    let sut = suts
+                        .remove(&s.name)
+                        .expect("a running service for every service");
+                    Some((format!("{}.{port}", s.name), sut))
+                }
+                None => suts.remove(&s.name).map(|sut| (s.name.clone(), sut)),
             })
             .collect();
         Ports {
@@ -2760,18 +2806,8 @@ impl Spec {
             expected,
             observed,
         };
-        let out_of_memory = || {
-            // The service the action's request went to, or the first.
-            let port = action
-                .request
-                .as_ref()
-                .map_or(&self.program.port, |r| &r.port);
-            let service = self
-                .program
-                .services
-                .iter()
-                .find(|s| port.split_once('.').is_some_and(|(name, _)| name == s.name))
-                .or(self.program.services.first());
+        let out_of_memory = |killed: &str| {
+            let service = self.program.services.iter().find(|s| s.name == killed);
             let limit = service
                 .and_then(|s| s.memory_limit)
                 .map_or_else(String::new, |b| format!(" of {}", size(b)));
@@ -2800,7 +2836,9 @@ impl Spec {
 
         let fields = match &response.fields {
             Ok(fields) => fields,
-            Err(_) if response.out_of_memory => return Err(out_of_memory()),
+            Err(_) if let Some(killed) = &response.out_of_memory => {
+                return Err(out_of_memory(killed));
+            }
             Err(NoResponse::TimedOut(waited)) => {
                 return Err(violation(
                     Kind::Timeout,
@@ -2840,8 +2878,8 @@ impl Spec {
         if !agrees {
             return Err(violation(Kind::Response, expected, observed));
         }
-        if response.out_of_memory {
-            return Err(out_of_memory());
+        if let Some(killed) = &response.out_of_memory {
+            return Err(out_of_memory(killed));
         }
 
         // An opening's bound is how long the framework waited for it, not how long it took (ADR 0034).
@@ -3296,15 +3334,12 @@ impl Spec {
         let Ports {
             by_name, sessions, ..
         } = ports;
-        let sut = by_name
-            .get_mut(&self.program.port)
-            .expect("checked: a port");
-        let effects = sut
-            .effects()
+        wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);
+        let effects = all_effects(by_name, false)
             .map(|e| e.map(observed))
             .map_err(|e| e.to_string())
             .transpose();
-        let out_of_memory = sut.out_of_memory().unwrap_or(false);
+        let out_of_memory = killed(by_name);
         Response {
             fields,
             elapsed: start.elapsed(),
@@ -3738,7 +3773,6 @@ impl Spec {
             infra,
             ..
         } = ports;
-        let sut = by_name.get_mut(port).expect("checked: a port");
         let mut start = Instant::now();
         let fields = match (&action.request, &action.close) {
             (_, Some(h)) => {
@@ -3749,11 +3783,12 @@ impl Spec {
             (Some(req), None) => {
                 let args =
                     request_args(req, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
-                match sut.set_clock(call.now) {
+                // Every service has the one clock (ADR 0041).
+                match set_clocks(by_name, call.now) {
                     Err(e) => Err(NoResponse::Failed(format!(
                         "the service's clock could not be set: {e}"
                     ))),
-                    Ok(()) => match sut.connect() {
+                    Ok(()) => match by_name.get_mut(port).expect("checked: a port").connect() {
                         Err(e) => Err(NoResponse::Failed(e.to_string())),
                         Ok(stream) if req.opens => {
                             start = Instant::now();
@@ -3782,6 +3817,8 @@ impl Spec {
             (None, None) => unreachable!("an action with a request or a `close`"),
         };
         let elapsed = start.elapsed();
+        // The services may still be at work between themselves (ADR 0041).
+        wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);
 
         // Event lines are judged in windows, while later actions run, so the action does not wait for them
         // (ADR 0036).
@@ -3845,7 +3882,7 @@ impl Spec {
             if waits {
                 loop {
                     let checked = Instant::now();
-                    let Some(effects) = sut.peek_effects()? else {
+                    let Some(effects) = all_effects(by_name, true)? else {
                         break;
                     };
                     let seen = observed(effects);
@@ -3862,7 +3899,7 @@ impl Spec {
                 }
             }
             let checked = Instant::now();
-            let Some(effects) = sut.effects()? else {
+            let Some(effects) = all_effects(by_name, false)? else {
                 return Ok(None);
             };
             let seen = observed(effects);
@@ -3873,7 +3910,7 @@ impl Spec {
         })()
         .map_err(|e| e.to_string())
         .transpose();
-        let out_of_memory = sut.out_of_memory().unwrap_or(false);
+        let out_of_memory = killed(by_name);
         let events = sessions.take();
         // The service may use its dependencies in answering (ADR 0038).
         let infra = infra.as_ref().map(|infra| {

@@ -2,7 +2,7 @@
 //! and its service is set up by the same code as `pbt run` (`pbt::sut_factory`), in a VM or as host
 //! processes. The variant is selected by appending `--variant <name>` to the specification's command.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pbt::RunOptions;
@@ -311,13 +311,73 @@ pub fn env_or(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn spec(entry: &Entry) -> Spec {
-    Spec::load(&entry_dir(entry.name).join(format!("{}.pbt", entry.name)))
-        .unwrap_or_else(|e| panic!("{e}"))
+fn spec(dir: &Path, entry: &Entry) -> Spec {
+    Spec::load(&dir.join(format!("{}.pbt", entry.name))).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The entry's directory as the services run from it. An entry with Go programs is built for the host into
+/// its `bin/`; in a VM, they run from a copy of the entry built for Linux, since one directory cannot hold
+/// both builds (ADR 0044).
+fn dir(entry: &Entry, mode: Mode) -> PathBuf {
+    let dir = entry_dir(entry.name);
+    if mode == Mode::Vm && dir.join("go.mod").exists() {
+        linux_build(&dir, entry.name)
+    } else {
+        dir
+    }
+}
+
+/// A copy of the entry in `dir`, without its host build, with its Go programs built for the guest into
+/// `bin/`. Built once for each test process.
+fn linux_build(dir: &Path, name: &str) -> PathBuf {
+    static BUILT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let copy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/pbt-linux")
+        .join(name);
+    let mut built = BUILT.lock().expect("built entries");
+    if built.iter().any(|b| b == name) {
+        return copy;
+    }
+    let _ = std::fs::remove_dir_all(&copy);
+    copy_dir(dir, &copy).unwrap_or_else(|e| panic!("copy {}: {e}", dir.display()));
+    let status = std::process::Command::new("go")
+        .args(["build", "-o", "bin/", "./..."])
+        .current_dir(&copy)
+        .env("GOOS", "linux")
+        .env("GOARCH", "arm64")
+        .env("CGO_ENABLED", "0")
+        .status()
+        .unwrap_or_else(|e| panic!("go build for Linux: {e}"));
+    assert!(
+        status.success(),
+        "go build for Linux failed in {}",
+        copy.display()
+    );
+    built.push(name.to_string());
+    copy
+}
+
+/// Copies a directory's files, leaving out its `bin/`.
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_name() == "bin" {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn run(entry: &Entry, mode: Mode, variant: &str, seed: u64, max_cases: usize) -> Report<Call> {
-    let spec = spec(entry);
+    let dir = dir(entry, mode);
+    let spec = spec(&dir, entry);
     let options = RunOptions {
         no_isolation: mode == Mode::Process,
         free_ports: mode == Mode::Process,
@@ -325,7 +385,7 @@ fn run(entry: &Entry, mode: Mode, variant: &str, seed: u64, max_cases: usize) ->
         cache: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pbt-cache")),
         ..RunOptions::default()
     };
-    let (factory, _) = pbt::sut_factory(&spec, &entry_dir(entry.name), &options)
+    let (factory, _) = pbt::sut_factory(&spec, &dir, &options)
         .unwrap_or_else(|e| panic!("[{variant}] set up: {e:?}"));
     let config = Config {
         seed,

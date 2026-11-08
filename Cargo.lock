@@ -756,6 +756,7 @@ name = "pbt"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "pbt-agent-proto",
  "pbt-dsl",
  "pbt-image",
  "pbt-imitation",
@@ -825,8 +826,16 @@ name = "pbt-lambda"
 version = "0.1.0"
 dependencies = [
  "pbt-http",
+ "pbt-lambda-runtime",
  "pbt-runner",
  "serde_json",
+]
+
+[[package]]
+name = "pbt-lambda-runtime"
+version = "0.1.0"
+dependencies = [
+ "pbt-http",
 ]
 
 [[package]]
@@ -862,6 +871,7 @@ name = "pbt-vm"
 version = "0.1.0"
 dependencies = [
  "pbt-agent-proto",
+ "pbt-lambda",
  "pbt-net",
  "pbt-runner",
  "serde_json",

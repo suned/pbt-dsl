@@ -21,8 +21,10 @@ observed effect against the specification, and shrinks any failure to a minimal 
 > protocol adapters the framework declares as data
 > ([ADR 0032](docs/adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md),
 > [ADR 0033](docs/adr/0033-graphql-in-the-dsl.md), [ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)).
-> A specification can describe several services that run together, for now as host processes
-> ([ADR 0041](docs/adr/0041-run-several-services-together.md)).
+> A specification can describe several services that run together, each in a VM of its own
+> ([ADR 0041](docs/adr/0041-run-several-services-together.md)), and services deployed as AWS Lambda
+> functions ([ADR 0043](docs/adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md),
+> [ADR 0044](docs/adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)).
 > Read [`AGENTS.md`](AGENTS.md)
 > before contributing, and check [`docs/adr/`](docs/adr/) for what has been decided.
 
@@ -167,11 +169,12 @@ crates/
   pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037)
   pbt-sqs/           Amazon SQS, imitated against that interface only
   pbt-runner/        runs the SUT as a plain process, without isolation
-  pbt-lambda/        the AWS Lambda platform: the Runtime API, execution environments and function URLs (ADR 0043)
+  pbt-lambda/        the AWS Lambda platform: execution environments, function URLs and event sources (ADR 0043)
+  pbt-lambda-runtime/ the Lambda Runtime API, served on the host and by the guest agent in a VM (ADR 0044)
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
   pbt-vmm/           the macOS VM driver (Virtualization.framework); must be signed
-  pbt-net/           the VM's network: connection log, name resolution and endpoints (smoltcp)
+  pbt-net/           the VM's network: connection log, name resolution, endpoints and other services (smoltcp)
   pbt-agent-proto/   messages between the framework and the guest agent
   pbt-corpus/        the corpus acceptance tests
 guest/               the guest image: its own Cargo workspace, built for aarch64 Linux (musl)
@@ -207,8 +210,10 @@ Specifications are `.pbt` files in the DSL ([`docs/language.md`](docs/language.m
 `corpus/kv-store/kv-store.pbt`, `corpus/accounts/accounts.pbt` and `corpus/sessions/sessions.pbt`. A specification's `service` block says how its service is set up
 ([ADR 0013](docs/adr/0013-run-configuration.md)). `pbt run` and the corpus acceptance tests run the SUT
 either, on macOS, in a microVM restored from a snapshot for every test case, with the service packaged as
-an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`), or as an
-ordinary process (`--no-isolation`, `devbox run test-pbt`).
+an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox run test-vm`), one VM for
+each service when there are several ([ADR 0041](docs/adr/0041-run-several-services-together.md)), or as
+ordinary processes (`--no-isolation`, `devbox run test-pbt`). A Lambda function in a VM is served the
+Runtime API by the guest agent ([ADR 0044](docs/adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)).
 
 ## Development environment
 
@@ -229,7 +234,8 @@ devbox run test-virt     # the virtualization layer's probe tests in real VMs: c
 
 The `pbt` command ([ADR 0014](docs/adr/0014-command-line-interface.md)) checks, formats and runs
 specifications. `pbt run` in a VM needs the guest and the signed VM driver (`devbox run build-guest` and
-`devbox run build-vmm`):
+`devbox run build-vmm`). While it runs VMs it keeps the Mac awake with its display on (`caffeinate -d -i`):
+once the screen locks, macOS refuses to restore a VM.
 
 ```sh
 devbox run -- cargo run -q -p pbt -- check corpus/kv-store/kv-store.pbt

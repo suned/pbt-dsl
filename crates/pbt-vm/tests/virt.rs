@@ -170,7 +170,7 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
 }
 
 fn echo(vm: &Vm) -> String {
-    let mut s = vm.connect_sut().expect("connect to the SUT");
+    let mut s = vm.connect_port(8080).expect("connect to the SUT");
     s.write_all(b"ping").unwrap();
     s.shutdown(std::net::Shutdown::Write).unwrap();
     let mut reply = String::new();
@@ -237,7 +237,7 @@ fn boot_and_restore_times() {
     let mut clock_after_restore = 0.0;
     for i in 0..runs {
         let t = Instant::now();
-        let mut vm = Vm::restore(&config, &state, vec![], vec![])
+        let mut vm = Vm::restore(&config, &state, vec![], vec![], 8080)
             .unwrap_or_else(|e| panic!("restore {i}: {e}"));
         assert_eq!(echo(&vm), "ping", "restore {i}: the SUT does not answer");
         restores.push(t.elapsed());

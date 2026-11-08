@@ -66,6 +66,13 @@ pub trait Sut {
         Ok(None)
     }
 
+    /// Whether the SUT is still at work with other services of the specification: a request to one waits
+    /// for its answer, or traffic between them has not yet been quiet for a moment (ADR 0041). A step ends
+    /// only once no SUT is busy. A SUT whose traffic cannot be seen never is.
+    fn busy(&mut self) -> bool {
+        false
+    }
+
     /// Whether the kernel has killed the SUT for needing more memory than its limit, since it started
     /// (ADR 0030). A SUT without a limit is never killed for it.
     fn out_of_memory(&mut self) -> io::Result<bool> {
@@ -174,18 +181,15 @@ impl Process {
                 format!("port {} is already in use on this host", launch.port),
             ));
         }
-        // Spawning holds the lock that `free_port` binds under; see there.
-        let spawned = {
-            let _reserved = RESERVED.lock().expect("reserved ports");
+        let spawned = spawn(
             Command::new(program)
                 .args(args)
                 .current_dir(&launch.cwd)
                 .envs(launch.env.iter().map(|(k, v)| (k, v)))
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-        };
+                .stderr(Stdio::piped()),
+        );
         let mut child =
             spawned.map_err(|e| io::Error::new(e.kind(), format!("start {program}: {e}")))?;
 
@@ -242,6 +246,16 @@ fn accepts(addr: SocketAddr) -> bool {
 /// Ports handed out by `free_port` whose `Process` is still running, so that two SUTs of this process
 /// (tests running in parallel) never get the same port before either has bound it.
 static RESERVED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// Spawns a program that may outlive the moment, as every SUT, function and VM driver does. Every such
+/// spawn in the process holds one lock, the one `free_port` binds under. On macOS a pipe or socket is made
+/// close-on-exec by a second call after it is created, so a program spawned by another thread in between
+/// inherits it: the pipe on which `spawn` learns that its child has started, which it then reads until the
+/// other program exits, or a port `free_port` let go of, which then stays bound.
+pub fn spawn(command: &mut Command) -> io::Result<std::process::Child> {
+    let _reserved = RESERVED.lock().expect("reserved ports");
+    command.spawn()
+}
 
 /// Where `free_port` looks: below the ephemeral ranges of macOS (49152–65535) and Linux (32768–60999),
 /// so that the operating system does not hand the port to an outgoing connection meanwhile.

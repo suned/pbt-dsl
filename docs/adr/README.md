@@ -79,4 +79,5 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted; amended by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) |
 | [0041](0041-run-several-services-together.md) | Run several services together | Accepted |
 | [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) | Write a condition on a matched value beside its `any` | Accepted |
-| [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) | Run every service on a platform, and add AWS Lambda | Accepted |
+| [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) | Run every service on a platform, and add AWS Lambda | Accepted; amended by [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md) |
+| [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md) | Serve the Lambda Runtime API inside the function's VM | Accepted |
