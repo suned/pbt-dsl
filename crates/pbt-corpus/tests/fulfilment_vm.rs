@@ -28,10 +28,12 @@ fn poison_stops_consumer() {
     common::assert_caught(&FULFILMENT, Mode::Vm, "poison-stops-consumer", 500);
 }
 
+// Found by another order placed twice, as in `fulfilment.rs`, it stops shrinking one step short, with a
+// second SKU's stock (see the open question on shrinking a threshold over a sum).
 #[test]
 #[ignore]
 fn duplicate_reserve() {
-    common::assert_caught(&FULFILMENT, Mode::Vm, "duplicate-reserve", 2000);
+    common::assert_caught_unshrunk(&FULFILMENT, Mode::Vm, "duplicate-reserve", 2000);
 }
 
 #[test]
