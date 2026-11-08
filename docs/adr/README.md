@@ -81,3 +81,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) | Write a condition on a matched value beside its `any` | Accepted |
 | [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) | Run every service on a platform, and add AWS Lambda | Accepted; amended by [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md) |
 | [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md) | Serve the Lambda Runtime API inside the function's VM | Accepted |
+| [0046](0046-draw-the-system-a-specification-describes-as-an-interactive-page.md) | Draw the system a specification describes as an interactive page | Proposed |
