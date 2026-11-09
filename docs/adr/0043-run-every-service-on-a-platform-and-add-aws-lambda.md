@@ -1,6 +1,6 @@
 # 0043. Run every service on a platform, and add AWS Lambda
 
-- **Status:** Accepted; amended by [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)
+- **Status:** Accepted; amended by [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md) and [0047](0047-imitate-eventbridge-and-route-between-imitations.md) (asynchronous invocation, a function as a rule's target)
 - **Date:** 2026-11-05
 - **Deciders:** project owner
 - **Related:** [0010](0010-package-suts-as-oci-images.md), [0012](0012-syntax-of-the-dsl-version-1.md), [0013](0013-run-configuration.md),

@@ -69,17 +69,6 @@ starting points, not recommendations.
   isolation). Until it is decided, the acceptance tests run `referrals` in VMs from a copy of the entry
   built for Linux ([ADR 0044](adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)). Joins
   the question on local images.
-- **Event buses and delivery to functions.** Between functions, messages often go through a bus that
-  routes by rules on the event's fields (EventBridge) into queues, from which a poller the platform runs
-  invokes the handler in batches, retries a failed message and moves it to a dead-letter queue after a
-  number of attempts. Database change streams reach handlers the same way. Undecided: which of these
-  the framework imitates (the bus's rules, the poller, FIFO groups, delays, dead-letter queues), whether
-  their configuration is taken from the deployment description or stated in the specification, and how
-  delivery order, duplication and delay become choices within their contract
-  ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)). Extends the message
-  queues question above from a broker's protocol to the routing around it.
-  [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md) decides the poller between an SQS
-  queue and a function; asynchronous invocation (a bus's rules, SNS, schedules) and its retries stay open.
 - **The deployment description as the source of truth.** What a test runs against should be what
   production is provisioned with: table names, keys, indexes and expiry, a queue's FIFO setting and
   visibility timeout, an event source's batch size and partial-failure reporting, a function's timeout and
@@ -104,8 +93,14 @@ starting points, not recommendations.
   whether checking or taking is the goal; and how much of a module a local AWS must accept, since a module
   that also creates networks, certificates and DNS, or reads data sources from real accounts, must be split
   or targeted. Terraform has been under the Business Source License since 1.6; OpenTofu reads the same
-  modules, and is the one to ship or download if the framework ever does. Joins the questions on topology
-  and on event buses, which already ask whether configuration comes from the deployment description.
+  modules, and is the one to ship or download if the framework ever does. Joins the question on topology,
+  which already asks whether configuration comes from the deployment description.
+- **Events the infrastructure makes on the clock.** [ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)
+  imitates EventBridge's rules and Lambda's asynchronous invocation for events that a service or the
+  specification puts. Scheduled rules (`rate(…)`, `cron(…)`) and EventBridge Scheduler make events by
+  themselves as the clock passes, which no action creates and so no `new` binds. Undecided: how a
+  specification names and delivers them, and how a schedule meets the framework's control of time
+  ([ADR 0020](adr/0020-time-in-the-dsl.md)). Database change streams reaching handlers are open with it.
 - **Identity providers.** Services that verify the caller's token check its signature against keys
   fetched from the identity provider over HTTPS, at an address derived from configuration that a test
   cannot always change. Testing authentication needs tokens signed with a key the framework controls and
@@ -394,6 +389,9 @@ starting points, not recommendations.
   same record covers infrastructure run from an image: the framework, which carries every connection to
   it, makes the faults a fault declaration for its protocol allows (DynamoDB's: throttling, an answer
   lost, unprocessed batch items, a short page). `notes`' `unprocessed-ignored` needs it.
+  An EventBridge target's own retry policy and dead-letter queue
+  ([ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)) take effect only when delivery
+  to a target fails, and wait for it too.
 - **Data owned by other services.** A service often reads, at the start of a test case, data another
   service writes: permissions, accounts, campaigns. The model's `state` starts from a literal, but the
   service's own store can only be filled through its image, a `layer`, or its own requests, which may not
