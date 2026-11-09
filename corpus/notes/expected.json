@@ -1,0 +1,249 @@
+{
+  "service": "notes",
+  "spec": "SPEC.md",
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "create-overwrites": {
+      "description": "Creates a note with a PutItem that has no condition, so creating a note with an id the user already has replaces it instead of being refused. A dictionary that stands in for the table in a unit test refuses nothing either, so the test agrees.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create",
+          "user": "ada",
+          "id": "a",
+          "text": ""
+        },
+        {
+          "op": "create",
+          "user": "ada",
+          "id": "a",
+          "text": ""
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "status": 409,
+          "body": {
+            "error": "exists"
+          }
+        },
+        "observed": {
+          "status": 201,
+          "body": {
+            "id": "a",
+            "text": ""
+          }
+        }
+      }
+    },
+    "first-page-only": {
+      "description": "Lists a user's notes with one Query and ignores LastEvaluatedKey, so a user with more notes than PAGE_SIZE sees only the first page.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create",
+          "user": "ada",
+          "id": "a",
+          "text": ""
+        },
+        {
+          "op": "create",
+          "user": "ada",
+          "id": "b",
+          "text": ""
+        },
+        {
+          "op": "create",
+          "user": "ada",
+          "id": "c",
+          "text": ""
+        },
+        {
+          "op": "list",
+          "user": "ada"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "status": 200,
+          "body": {
+            "notes": [
+              {
+                "id": "a",
+                "text": ""
+              },
+              {
+                "id": "b",
+                "text": ""
+              },
+              {
+                "id": "c",
+                "text": ""
+              }
+            ]
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "notes": [
+              {
+                "id": "a",
+                "text": ""
+              },
+              {
+                "id": "b",
+                "text": ""
+              }
+            ]
+          }
+        }
+      }
+    },
+    "limit-before-filter": {
+      "description": "Lists a user's notes with a Scan of the whole table filtered by user, and takes a page with fewer items than its Limit as the last one. DynamoDB applies the Limit before the filter, so a page of another user's notes comes back empty, with LastEvaluatedKey, and the user's own notes are never read. The scan reads ada's partition before bob's.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "create",
+          "user": "ada",
+          "id": "a",
+          "text": ""
+        },
+        {
+          "op": "create",
+          "user": "ada",
+          "id": "b",
+          "text": ""
+        },
+        {
+          "op": "create",
+          "user": "bob",
+          "id": "a",
+          "text": ""
+        },
+        {
+          "op": "list",
+          "user": "bob"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "status": 200,
+          "body": {
+            "notes": [
+              {
+                "id": "a",
+                "text": ""
+              }
+            ]
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "notes": []
+          }
+        }
+      }
+    },
+    "foreign-item-fails": {
+      "description": "Reads every item with a strict mapper that requires created_at, which only the service writes. An item another service put in the shared table has only user, id and text, and a list that reads it fails.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "write_elsewhere",
+          "user": "ada",
+          "id": "a",
+          "text": ""
+        },
+        {
+          "op": "list",
+          "user": "ada"
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "status": 200,
+          "body": {
+            "notes": [
+              {
+                "id": "a",
+                "text": ""
+              }
+            ]
+          }
+        },
+        "observed": {
+          "status": 500,
+          "body": {
+            "error": "internal"
+          }
+        }
+      }
+    },
+    "unprocessed-ignored": {
+      "description": "Imports notes with one BatchWriteItem and ignores UnprocessedItems, so a note DynamoDB left unprocessed is answered as imported but never written. Needs DynamoDB to leave an item unprocessed, a fault the framework will make (ADR 0045); a local DynamoDB never does.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "import",
+          "user": "ada",
+          "notes": [
+            {
+              "id": "a",
+              "text": ""
+            },
+            {
+              "id": "b",
+              "text": ""
+            }
+          ],
+          "dynamodb": [
+            "unprocessed"
+          ]
+        },
+        {
+          "op": "list",
+          "user": "ada"
+        }
+      ],
+      "failure": {
+        "step": 1,
+        "expected": {
+          "status": 200,
+          "body": {
+            "notes": [
+              {
+                "id": "a",
+                "text": ""
+              },
+              {
+                "id": "b",
+                "text": ""
+              }
+            ]
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "notes": [
+              {
+                "id": "a",
+                "text": ""
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

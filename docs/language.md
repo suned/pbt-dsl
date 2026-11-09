@@ -13,13 +13,16 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 (subscriptions), [0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md) and
 [0038](adr/0038-imitated-infrastructure-in-the-dsl.md) (imitated infrastructure) and
 [0039](adr/0039-mark-an-action-s-stimulus-with-do.md) (`do`),
-[0040](adr/0040-make-the-dsl-s-syntax-consistent.md) (consistent syntax) and
-[0041](adr/0041-run-several-services-together.md) (several services). The examples come from the corpus:
+[0040](adr/0040-make-the-dsl-s-syntax-consistent.md) (consistent syntax),
+[0041](adr/0041-run-several-services-together.md) (several services) and
+[0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) (infrastructure run from an
+image). The examples come from the corpus:
 [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt),
 [`sessions.pbt`](../corpus/sessions/sessions.pbt), [`attachments.pbt`](../corpus/attachments/attachments.pbt),
 [`orders.pbt`](../corpus/orders/orders.pbt), [`canvases.pbt`](../corpus/canvases/canvases.pbt),
 [`projects.pbt`](../corpus/projects/projects.pbt), [`rooms.pbt`](../corpus/rooms/rooms.pbt),
-[`fulfilment.pbt`](../corpus/fulfilment/fulfilment.pbt) and [`shop.pbt`](../corpus/shop/shop.pbt).
+[`fulfilment.pbt`](../corpus/fulfilment/fulfilment.pbt), [`shop.pbt`](../corpus/shop/shop.pbt) and
+[`notes.pbt`](../corpus/notes/notes.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
 statement about the service; `=` always means "is equal to", and nothing is assigned.
@@ -29,7 +32,8 @@ statement about the service; `=` always means "is equal to", and nothing is assi
 A file has one or more `service` blocks (see [Several services](#several-services)), at most one
 `protocol` block for each protocol (see
 [Protocols](#protocols)), any number of `dependency` blocks (see
-[Imitated infrastructure](#imitated-infrastructure)), and any number of `state`, `random`, `action` and
+[Imitated infrastructure](#imitated-infrastructure) and
+[Infrastructure run from an image](#infrastructure-run-from-an-image)), and any number of `state`, `random`, `action` and
 `invariant` declarations, in any order. An `expect` line stands only in an action. Comments start with
 `//` and stand on a line of their own.
 
@@ -216,7 +220,9 @@ action get_stock(sku from skus) {
   in no order they may rely on, and each is saved once its ports accept connections; every test case
   restores them all. The framework is the network between them: a connection from one service to
   another's address leaves the first VM and is passed by the host into the second. While they start,
-  services cannot reach one another or the dependencies, which a test case's restore connects. Every
+  services cannot reach one another or the imitated dependencies, which a test case's restore connects;
+  they can reach the dependencies run from an image, which start first (see
+  [Infrastructure run from an image](#infrastructure-run-from-an-image)). Every
   service has the one clock. A step ends once no request between services waits for its answer and
   their traffic has been quiet for a moment.
 - **Without isolation**, `pbt run --no-isolation --free-ports` starts each service as a host process on
@@ -312,7 +318,8 @@ action withdraw(id from ids, amount from amounts) {
   written in place, as in `order from orders or invalid orders`.
 - **`do`**: every action has exactly one `do` line, its first. A request to the service is
   `do <protocol> <head> to <service>.<port> [with <field> <value>, …]`: the port is always named with the
-  `service` block's name. The head is the protocol's own; what follows `with` are the request's fields,
+  `service` block's name. A request to a dependency run from its image is `to <dependency>`, without a port
+  (see [Infrastructure run from an image](#infrastructure-run-from-an-image)). The head is the protocol's own; what follows `with` are the request's fields,
   written as an `expect` line's are. For HTTP:
   `do http <METHOD> "<path>" to <service>.<port> [with headers {…}, body <value>]`. `{…}` in the path
   inserts a value, URL-encoded. A body is text, or JSON (below), which is sent as `application/json`.
@@ -984,13 +991,81 @@ more come with it, up to ten; those beyond what a receive asks for come with the
 drops a message whose deduplication id it has seen within five minutes. Faults, message attributes,
 dead-letter queues and SNS are not imitated yet.
 
+## Infrastructure run from an image
+
+A dependency that the framework does not imitate, such as a database, runs from its own image, in a VM of
+its own, beside the services ([ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)).
+The framework controls what surrounds it, its clock, its network and its reset between test cases, and
+nothing inside it: what it does is its own, and nothing in it is a choice of the test case. The examples are
+from [`notes.pbt`](../corpus/notes/notes.pbt), whose service keeps its notes in DynamoDB.
+
+```text
+service notes {
+  …
+  env AWS_ENDPOINT_URL = "http://{dynamodb}"
+  env NOTES_TABLE = "{dynamodb.table}"
+  …
+}
+
+dependency dynamodb {
+  run "amazon/dynamodb-local@sha256:7c1c…" at "dynamodb.test:8000"
+  command = ["java", "-jar", "DynamoDBLocal.jar", "-inMemory", "-disableTelemetry", "-port", "8000"]
+  ready_timeout = 30s
+
+  // Creates the table, with a generated name, with the AWS CLI.
+  setup {
+    image = "amazon/aws-cli@sha256:f0dc…"
+    layer "setup" at "/setup"
+    command = ["sh", "/setup/create.sh", "http://{dynamodb}"]
+
+    output table
+  }
+}
+
+action write_elsewhere(user from users, id from ids, content from texts) {
+  do http POST "/" to dynamodb with
+    headers {"X-Amz-Target": "DynamoDB_20120810.PutItem", …},
+    body {"TableName": dynamodb.table, "Item": {"user": {"S": user}, "id": {"S": id}, "text": {"S": content}}}
+  expect response with status 200
+  afterwards notes[{"user": user, "id": id}] becomes content
+}
+```
+
+- **`dependency <name> { run "<image>" at "<host>:<port>" … }`** declares a dependency run from an OCI image.
+  Its other lines are those of a `service` block that say what runs, with the same meanings and defaults:
+  `layer`, `workdir`, `command`, `env`, `ready_timeout` and `memory_limit`. It has no `platform`: it is
+  reached at the address after `at`, and is ready once that port accepts a connection.
+- **`{<dependency>}`** in `command` and `env` stands for its address, as for an imitated dependency. A run
+  dependency's own `command` and `env` may name dependencies, but no service, since the dependencies start
+  first.
+- **`setup { … }`**, at most one, is a program run once, after every run dependency is ready and before
+  any service starts, to create what the services expect to find, such as tables. It has the same lines as
+  the dependency, each optional, and `output <name>` lines. With an `image`, it runs in a VM of its own; without
+  one, `command` runs on the host, from the specification's directory unless `workdir` says otherwise, in
+  an environment cleaned of the host's AWS credentials. Its `ready_timeout` is how long it may take. A setup
+  that fails, or does not write every output it declares, stops the run with its output.
+- **Outputs.** The setup writes a JSON object to the file `PBT_OUTPUTS` names, with a value for each
+  `output`: values it generated, such as a table's name. `{<dependency>.<output>}` in a service's
+  `command` or `env` stands for one, a text as it is and any other value as JSON, and
+  `<dependency>.<output>` in an expression is its value, anywhere a value can be used. An output keeps its
+  value for the whole run.
+- **`do <protocol> … to <dependency>`** sends it a request, as another part of the system would, such as
+  another service writing to a table they share. Its `expect response` line checks the dependency's answer.
+- **Connections to it are not effects**, as traffic between services is not, and its files are its own.
+- **Running it.** The run dependencies start first, each in a VM of its own; then the setups run; then the
+  services start, and can reach the dependencies while they do. Once every service is ready, every VM is
+  saved: the services first, after every connection they hold to a dependency is closed, as a server closes
+  an idle one, then the dependencies. Every test case restores them all, so each starts with the table as
+  the setup left it and the services found it. Every VM has the test case's clock.
+- `pbt run --no-isolation` refuses a specification with one, which needs a VM.
+
 ## Expressions
 
 | Kind | Forms |
 |---|---|
 | Values | text `"…"` with `{…}` interpolation; text `"""…"""` without escapes or interpolation, which may span lines and loses the indentation its lines have in common (a first and a last line that are blank are dropped); integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
 | Names | arguments, bound values, states, and `now` |
-| Infrastructure | `sqs.shipments`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)) |
+| Infrastructure | `sqs.shipments`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)); `dynamodb.table`: an output of a run dependency's setup (see [Infrastructure run from an image](#infrastructure-run-from-an-image)) |
 | Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Conversion | `seconds(d)`, `unix_seconds(t)` (see [Time](#time)) |
@@ -1025,7 +1100,8 @@ integer. Looking up a map entry that does not exist is a mistake in the specific
 `pbt fmt` writes two-space indentation, one rule per line or block with the `->` of a run of rules
 aligned, a blank line between declarations (consecutive `state` and `random` lines stay together unless
 separated by a blank line), and the `service` entries in a fixed order, with the `platform` block last and
-set apart by a blank line. In a `dependency` or `platform` block, a resource with settings is set apart from
+set apart by a blank line. A run dependency's entries follow `run` in the same order, with its `setup`
+block last and set apart by a blank line; in a `setup`, its `output` lines come last. In a `dependency` or `platform` block, a resource with settings is set apart from
 the line before it by a blank line. A line breaks as formatters break a
 call: a list, such as the fields after `with`, an object's fields or a list's elements, is on one line or
 has one item on each line.

@@ -18,6 +18,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`fulfilment`](fulfilment/SPEC.md) | infrastructure the framework imitates: an SQS queue that delivers at least once, in any order and in batches, a FIFO queue that deduplicates, calls and batch entries that fail, visibility timeouts, bodies that are not JSON | Node, AWS SDK v3 |
 | [`shop`](shop/SPEC.md) | several of the team's own services run together, each from its own image: checkout calling inventory and payments over HTTP, compensation of a refused order, a price read from another service, idempotency relied on across services, a retry whose first answer was lost between two services | Node and Python (standard libraries) |
 | [`referrals`](referrals/SPEC.md) | services packaged as AWS Lambda functions: a function URL, an SQS event source with batches and partial failures, a new execution environment for an invocation, an invocation stopped at its timeout | Go, aws-lambda-go |
+| [`notes`](notes/SPEC.md) | infrastructure run from its own image (DynamoDB Local): a table created by a setup program under a generated name, conditional writes, `Limit` and `LastEvaluatedKey`, a `Limit` counted before a filter, items another service wrote, unprocessed batch items | Node, AWS SDK v3 |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -102,6 +103,21 @@ execution environment. The acceptance tests run `go build` into `bin/` first, as
 does, and `pbt run --no-isolation` serves the Lambda platform to the functions. Every one of its bugs is
 caught. In VMs (`referrals_vm`), its programs run from a copy of the entry built for Linux, since `bin/`
 holds the host build; the correct variant and `counter-ids`, which needs a new environment, are tested.
+
+`notes` is specified in `notes.pbt`. It is the target for running infrastructure from its own image
+([ADR 0045](../docs/adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)): its service
+keeps each user's notes in a DynamoDB table, run from DynamoDB Local's image, which a setup program,
+the AWS CLI in an image of its own, creates under a generated name before the service starts, and which
+another service writes to as well. Every one of its bugs passes a unit test that stands in for the table
+with a dictionary; each shows only against what DynamoDB does: a `PutItem` that replaces an item, a `Limit`
+that ends a page before the last item, a `Limit` counted before a filter, or an item without the
+attributes the service writes. One, `unprocessed-ignored`, needs DynamoDB to leave an item of a batch
+unprocessed, which a local DynamoDB never does and the framework will make as a fault; it waits for the
+record on faults, and the acceptance tests leave it out. A dependency run from an image needs a VM, so its
+bugs are caught only in VMs (`notes_vm`). Its self-check runs DynamoDB Local's host build, which devbox
+installs, starts it once, and gives each case a table of its own through the entry's `setup/create.sh`, run
+with the AWS CLI; a proxy between the service and the table makes the faults. DynamoDB Local binds every
+interface, so the check needs a machine that allows it. Its packages are installed as `projects`' are.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

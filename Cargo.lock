@@ -764,6 +764,7 @@ dependencies = [
  "pbt-runner",
  "pbt-runtime",
  "pbt-vm",
+ "serde_json",
 ]
 
 [[package]]

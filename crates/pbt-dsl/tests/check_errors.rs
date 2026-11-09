@@ -10,6 +10,7 @@ const ORDERS: &str = include_str!("../../../corpus/orders/orders.pbt");
 const CANVASES: &str = include_str!("../../../corpus/canvases/canvases.pbt");
 const SHOP: &str = include_str!("../../../corpus/shop/shop.pbt");
 const REFERRALS: &str = include_str!("../../../corpus/referrals/referrals.pbt");
+const NOTES: &str = include_str!("../../../corpus/notes/notes.pbt");
 
 /// The rendered errors after replacing `from` with `to` in the specification `src`, named `name`.
 fn errors_in(name: &str, src: &str, from: &str, to: &str) -> String {
@@ -35,6 +36,7 @@ fn corpus_specifications_are_correct() {
     Spec::parse("canvases.pbt", CANVASES).unwrap();
     Spec::parse("shop.pbt", SHOP).unwrap();
     Spec::parse("referrals.pbt", REFERRALS).unwrap();
+    Spec::parse("notes.pbt", NOTES).unwrap();
 }
 
 /// The first line of the error after replacing `from` with `to` in shop.pbt, which has three services
@@ -1149,4 +1151,84 @@ fn lambda_mistakes() {
     ] {
         assert_eq!(first_line(from, to), want, "{to}");
     }
+}
+
+/// Mistakes in a dependency run from its own image, its setup and its outputs (ADR 0045).
+#[test]
+fn run_dependency_mistakes() {
+    let mut wrong = Vec::new();
+    for (from, to, first_line) in [
+        (
+            "\"{dynamodb.table}\"",
+            "\"{dynamodb.tables}\"",
+            "notes.pbt:12:32: error: `tables` is not an output of `dynamodb`'s setup; its outputs are `table`",
+        ),
+        (
+            "    output table\n",
+            "",
+            "notes.pbt:12:32: error: `dynamodb`'s setup declares no outputs; one it writes is declared with `output table`",
+        ),
+        (
+            "\"TableName\": dynamodb.table",
+            "\"TableName\": dynamodb.tabel",
+            "notes.pbt:110:29: error: `tabel` is not an output of `dynamodb`'s setup; its outputs are `table`",
+        ),
+        (
+            "\"http://{dynamodb}\"]\n\n    output",
+            "\"http://{dynamodb}\", \"{dynamodb.table}\"]\n\n    output",
+            "notes.pbt:32:65: error: a dependency and a setup start before any output is written; only a service's `command` and `env` can use one",
+        ),
+        (
+            "\"-port\", \"8000\"]",
+            "\"-port\", \"{notes.api}\"]",
+            "notes.pbt:25:96: error: the dependencies start before the services, and cannot be given a service's address",
+        ),
+        (
+            "do http POST \"/\" to dynamodb with",
+            "do http POST \"/\" to dynamodb.api with",
+            "notes.pbt:103:32: error: `dynamodb` is run from its image and reached at its one address: `to dynamodb`, without a port",
+        ),
+        (
+            "do http POST \"/\" to dynamodb with",
+            "do dynamodb put to dynamodb.notes with",
+            "notes.pbt:103:6: error: `dynamodb` is run from its image, not imitated; send it a request with a protocol, as in `do http POST \"/\" to dynamodb` (ADR 0045)",
+        ),
+        (
+            "    image = \"amazon/aws-cli",
+            "    platform server {}\n    image = \"amazon/aws-cli",
+            "notes.pbt:30:5: error: a setup is a program run once, and has no platform (ADR 0045)",
+        ),
+        (
+            "  ready_timeout = 30s\n",
+            "  ready_timeout = 30s\n  platform server {}\n",
+            "notes.pbt:27:3: error: a dependency run from an image has no platform: it is reached at the address after `at` (ADR 0045)",
+        ),
+        (
+            "    image = \"amazon/aws-cli@sha256:f0dcd994da5c36ab09becf4259bba4c45ed4ecfd03d51c701912f4d8425b2d49\"\n    layer \"setup\" at \"/setup\"\n    command = [\"sh\", \"/setup/create.sh\", \"http://{dynamodb}\"]\n",
+            "",
+            "notes.pbt:29:3: error: a setup without an `image` runs `command` on the host, and needs one, such as `command = [\"./setup.sh\", \"http://{dynamodb}\"]`",
+        ),
+        (
+            "    output table\n",
+            "    output table\n    output table\n",
+            "notes.pbt:35:12: error: there is already an output `table`",
+        ),
+        (
+            "at \"dynamodb.test:8000\"",
+            "at \"dynamodb.test\"",
+            "notes.pbt:24:106: error: the service reaches a dependency at `\"<host>:<port>\"`, such as `\"dynamodb.test:8000\"`",
+        ),
+        (
+            "  command = [\"java\"",
+            "  command = [\"java\"]\n  command = [\"java\"",
+            "notes.pbt:26:3: error: there is already a `command` in this dependency",
+        ),
+    ] {
+        let got = errors_in("notes.pbt", NOTES, from, to);
+        let got = got.lines().next().expect("an error").to_string();
+        if got != first_line {
+            wrong.push(format!("{to:?}:\n  {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

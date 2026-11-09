@@ -42,9 +42,10 @@ pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 /// The port the gateway answers name lookups on.
 const DNS_PORT: u16 = 53;
 
-/// The first address handed out for a name: the benchmarking range 198.18.0.0/15 (RFC 2544), which no
-/// real host has.
-const FIRST_NAME_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+/// The addresses handed out for names: the benchmarking range 198.18.0.0/15 (RFC 2544), which no real host
+/// has.
+const NAME_ADDRESSES: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 0);
+const NAME_ADDRESS_COUNT: u32 = 1 << 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Protocol {
@@ -112,6 +113,8 @@ pub struct Connection {
 pub struct Network {
     log: Arc<Mutex<Log>>,
     stop: Arc<AtomicBool>,
+    /// Set to close every forwarded connection, and every one forwarded after.
+    close: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -123,6 +126,8 @@ struct Log {
     awaiting: usize,
     /// When bytes last passed on a connection to another service.
     service_traffic: Option<StdInstant>,
+    /// How many forwarded connections are open.
+    forwarded: usize,
 }
 
 impl Network {
@@ -135,15 +140,35 @@ impl Network {
         let peer = PathBuf::from(format!("{}.vmm", path.display()));
         let log = Arc::new(Mutex::new(Log::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let close = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (log, stop) = (log.clone(), stop.clone());
-            thread::spawn(move || run(socket, peer, mocks, endpoints, log, stop))
+            let (log, stop, close) = (log.clone(), stop.clone(), close.clone());
+            thread::spawn(move || run(socket, peer, mocks, endpoints, log, stop, close))
         };
         Ok(Network {
             log,
             stop,
+            close,
             thread: Some(thread),
         })
+    }
+
+    /// Closes every forwarded connection from the host's side, as a server or a load balancer closes an
+    /// idle one, and every one forwarded from now on; waits until the guest has closed them too, or
+    /// `timeout` has passed. Whether none is left open. Before a VM is saved, so that no connection is open
+    /// in the saved state whose other end belongs to this run (ADR 0045).
+    pub fn close_forwarded(&self, timeout: Duration) -> bool {
+        self.close.store(true, Ordering::SeqCst);
+        let start = StdInstant::now();
+        loop {
+            if self.log.lock().expect("network log").forwarded == 0 {
+                return true;
+            }
+            if start.elapsed() > timeout {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The outbound connection attempts so far, in order, each recorded once.
@@ -313,19 +338,35 @@ struct Accepted {
 }
 
 /// The names the guest has looked up, and the address each was given.
+#[derive(Default)]
 struct Names {
     by_address: HashMap<Ipv4Addr, String>,
     by_name: HashMap<String, Ipv4Addr>,
-    next: u32,
 }
 
 impl Names {
+    /// The name's address, the same in every network whatever else is looked up, unless two names meet:
+    /// a guest saved after it looked up a name, and restored into a new network, may still connect to the
+    /// address it was given (ADR 0045).
     fn address(&mut self, name: &str) -> Ipv4Addr {
         if let Some(&a) = self.by_name.get(name) {
             return a;
         }
-        let a = Ipv4Addr::from(self.next);
-        self.next += 1;
+        // FNV-1a, which is stable across runs and platforms; the network and broadcast addresses of the
+        // range are skipped.
+        let hash = name.bytes().fold(0x811c_9dc5u32, |h, b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+        let mut offset = hash % NAME_ADDRESS_COUNT;
+        let a = loop {
+            if offset != 0 && offset != NAME_ADDRESS_COUNT - 1 {
+                let a = Ipv4Addr::from(u32::from(NAME_ADDRESSES) + offset);
+                if !self.by_address.contains_key(&a) {
+                    break a;
+                }
+            }
+            offset = (offset + 1) % NAME_ADDRESS_COUNT;
+        };
         self.by_name.insert(name.to_string(), a);
         self.by_address.insert(a, name.to_string());
         a
@@ -347,6 +388,7 @@ fn run(
     endpoints: Vec<Endpoint>,
     log: Arc<Mutex<Log>>,
     stop: Arc<AtomicBool>,
+    close: Arc<AtomicBool>,
 ) {
     let mut device = Frames {
         socket,
@@ -376,11 +418,7 @@ fn run(
 
     let mocks: HashMap<SocketAddrV4, Vec<u8>> =
         mocks.into_iter().map(|m| (m.endpoint, m.reply)).collect();
-    let mut names = Names {
-        by_address: HashMap::new(),
-        by_name: HashMap::new(),
-        next: u32::from(FIRST_NAME_ADDRESS),
-    };
+    let mut names = Names::default();
     let mut sockets = SocketSet::new(Vec::new());
     let dns = sockets.add(udp::Socket::new(
         udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 16], vec![0; 8192]),
@@ -481,6 +519,7 @@ fn run(
         let mut finished = Vec::new();
         let mut awaiting = 0;
         let mut service_moved = false;
+        let closing = close.load(Ordering::SeqCst);
         for (&handle, conn) in accepted.iter_mut() {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
             if socket.state() != tcp::State::Listen
@@ -489,6 +528,10 @@ fn run(
                 listening.remove(&conn.destination);
             }
             if let Serve::Forward(f) = &mut conn.serve {
+                if closing && !f.host_closed {
+                    let _ = f.stream.shutdown(std::net::Shutdown::Both);
+                    f.host_closed = true;
+                }
                 if socket.state() != tcp::State::Listen && f.pump(socket) {
                     finished.push(handle);
                 } else if f.service && f.awaiting && !f.host_closed {
@@ -542,6 +585,10 @@ fn run(
         {
             let mut log = log.lock().expect("network log");
             log.awaiting = awaiting;
+            log.forwarded = accepted
+                .values()
+                .filter(|c| matches!(c.serve, Serve::Forward(_)))
+                .count();
             if service_moved {
                 log.service_traffic = Some(StdInstant::now());
             }
@@ -651,11 +698,7 @@ mod tests {
 
     #[test]
     fn answers_a_lookup_with_an_address_per_name() {
-        let mut names = Names {
-            by_address: HashMap::new(),
-            by_name: HashMap::new(),
-            next: u32::from(FIRST_NAME_ADDRESS),
-        };
+        let mut names = Names::default();
         let query = |name: &str, qtype: u8| {
             let mut q = vec![0x12, 0x34, 0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0];
             for label in name.split('.') {
@@ -665,15 +708,41 @@ mod tests {
             q.extend_from_slice(&[0, 0, qtype, 0, 1]);
             q
         };
+        let address = |answer: &[u8]| {
+            let a: [u8; 4] = answer[answer.len() - 4..].try_into().unwrap();
+            Ipv4Addr::from(a)
+        };
         let a = answer_lookup(&query("hooks.test", 1), &mut names).unwrap();
         assert_eq!(&a[..2], &[0x12, 0x34]);
-        assert_eq!(&a[a.len() - 4..], &[198, 18, 0, 1]);
+        let hooks = address(&a);
+        assert_eq!(hooks.octets()[..2], [198, 18]);
         let b = answer_lookup(&query("Other.TEST", 1), &mut names).unwrap();
-        assert_eq!(&b[b.len() - 4..], &[198, 18, 0, 2]);
-        assert_eq!(names.host(Ipv4Addr::new(198, 18, 0, 2)), "other.test");
+        let other = address(&b);
+        assert_ne!(other, hooks);
+        assert_eq!(names.host(other), "other.test");
         let again = answer_lookup(&query("hooks.test", 1), &mut names).unwrap();
-        assert_eq!(&again[again.len() - 4..], &[198, 18, 0, 1]);
+        assert_eq!(address(&again), hooks);
         let aaaa = answer_lookup(&query("hooks.test", 28), &mut names).unwrap();
         assert_eq!(&aaaa[6..8], &[0, 0], "no answer records");
+    }
+
+    #[test]
+    fn a_name_has_the_same_address_whatever_was_looked_up_before() {
+        let mut first = Names::default();
+        let mut second = Names::default();
+        let early = first.address("dynamodb.test");
+        for n in 0..100 {
+            second.address(&format!("other-{n}.test"));
+        }
+        assert_eq!(second.address("dynamodb.test"), early);
+    }
+
+    #[test]
+    fn two_names_that_meet_get_different_addresses() {
+        let mut names = Names::default();
+        let mut seen = std::collections::HashSet::new();
+        for n in 0..5000 {
+            assert!(seen.insert(names.address(&format!("host-{n}.test"))));
+        }
     }
 }

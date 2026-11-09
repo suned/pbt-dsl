@@ -36,6 +36,36 @@ pub struct Program {
     pub settings: BTreeMap<String, Settings>,
     /// The imitated dependencies (ADR 0038).
     pub dependencies: Vec<DependencyDef>,
+    /// The dependencies run from their own images (ADR 0045).
+    pub runs: Vec<RunDef>,
+}
+
+/// A dependency run from its own image, in a VM of its own (ADR 0045).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunDef {
+    /// What runs, as a service's block says it; it has no ports and no platform.
+    pub config: ServiceConfig,
+    /// Where the services reach it in a VM: the host name and the port after `run … at`.
+    pub host: String,
+    pub port: u16,
+    pub setup: Option<SetupDef>,
+}
+
+/// A dependency's `setup` block: a program run once, before any service starts (ADR 0045).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetupDef {
+    /// What runs, as a service's block says it. Its `image` is empty for a setup that runs on the host.
+    /// Its `ready_timeout` is how long it may take to finish.
+    pub config: ServiceConfig,
+    /// The names of the outputs it must write.
+    pub outputs: Vec<String>,
+}
+
+impl SetupDef {
+    /// Whether it runs on the host rather than in a VM of its own.
+    pub fn on_host(&self) -> bool {
+        self.config.image.is_empty()
+    }
 }
 
 /// An imitated dependency, with its settings and resources checked against its imitation's declaration
@@ -150,6 +180,8 @@ pub enum TemplatePart {
     /// `{<service>.<port>}`: the address at which a port of a service is reached, `<host>:<port>`
     /// (ADR 0041).
     Address(String, String),
+    /// `{<dependency>.<output>}`: an output of a dependency's setup (ADR 0045).
+    Output(String, String),
 }
 
 /// What the names in `command` and `env` stand for: each of the service's ports' numbers, each
@@ -160,6 +192,9 @@ pub struct Names {
     pub ports: BTreeMap<String, u16>,
     pub dependencies: BTreeMap<String, String>,
     pub addresses: BTreeMap<String, String>,
+    /// Each output of a setup, by `<dependency>.<output>`, as it is written into a string: a text as it is,
+    /// any other value as JSON (ADR 0045).
+    pub outputs: BTreeMap<String, String>,
 }
 
 impl Template {
@@ -174,6 +209,9 @@ impl Template {
                 TemplatePart::Address(service, port) => {
                     names.addresses[&format!("{service}.{port}")].clone()
                 }
+                TemplatePart::Output(dependency, output) => {
+                    names.outputs[&format!("{dependency}.{output}")].clone()
+                }
             })
             .collect()
     }
@@ -184,6 +222,22 @@ impl Template {
 }
 
 impl ServiceConfig {
+    /// Nothing set but the name, and the defaults.
+    pub fn new(name: &str) -> Self {
+        ServiceConfig {
+            name: name.to_string(),
+            image: String::new(),
+            layers: Vec::new(),
+            workdir: None,
+            command: None,
+            env: Vec::new(),
+            ports: Vec::new(),
+            ready_timeout: DEFAULT_READY_TIMEOUT,
+            memory_limit: None,
+            lambda: None,
+        }
+    }
+
     /// The name of the entry point requests reach the service at: its port, or its function URL
     /// (ADR 0043). One for now.
     pub fn entry_point(&self) -> Option<&str> {
@@ -481,6 +535,15 @@ struct Checker {
     dependencies: Vec<DependencyDef>,
     /// The names of every `dependency` block, checked or not.
     dependency_names: Vec<String>,
+    /// The dependencies run from their own images, checked (ADR 0045).
+    runs: Vec<RunDef>,
+    /// The outputs each run dependency's setup declares, by dependency, checked or not.
+    outputs: BTreeMap<String, Vec<String>>,
+    /// The names of the dependencies run from their own images, checked or not.
+    run_names: Vec<String>,
+    /// The type of each output read in an expression, by `<dependency>.<output>`: whatever JSON value the
+    /// setup writes, one type for every use.
+    output_types: BTreeMap<String, Ty>,
     /// Values ranged over or tested with `in` before their kind of collection was known, with the type of
     /// their keys or elements.
     collections: Vec<(Ty, Ty)>,
@@ -879,13 +942,40 @@ impl Checker {
                 }
             }
         }
-        // Dependencies first: `command` and `env` name them (ADR 0038).
+        // Dependencies first: `command` and `env` name them and their outputs (ADR 0038, 0045).
         for item in &file.items {
             if let ItemKind::Dependency(d) = &item.kind {
                 declare(self, &d.name, "a dependency");
                 self.dependency_names.push(d.name.name.clone());
-                if let Some(def) = self.dependency_block(d) {
-                    self.dependencies.push(def);
+                if matches!(d.plays, Plays::Run { .. }) {
+                    self.run_names.push(d.name.name.clone());
+                }
+                if let Plays::Run {
+                    setup: Some(setup), ..
+                } = &d.plays
+                {
+                    let outputs = setup.outputs.iter().map(|o| o.name.name.clone()).collect();
+                    self.outputs.insert(d.name.name.clone(), outputs);
+                }
+            }
+        }
+        for item in &file.items {
+            if let ItemKind::Dependency(d) = &item.kind {
+                match &d.plays {
+                    Plays::Imitate { imitation, entries } => {
+                        if let Some(def) = self.dependency_block(d, imitation, entries) {
+                            self.dependencies.push(def);
+                        }
+                    }
+                    Plays::Run {
+                        image,
+                        entries,
+                        setup,
+                    } => {
+                        if let Some(def) = self.run_block(d, image, entries, setup.as_ref()) {
+                            self.runs.push(def);
+                        }
+                    }
                 }
             }
         }
@@ -1135,6 +1225,7 @@ impl Checker {
             destinations,
             settings,
             dependencies: std::mem::take(&mut self.dependencies),
+            runs: std::mem::take(&mut self.runs),
         }
     }
 
@@ -1387,18 +1478,7 @@ impl Checker {
     /// Checks the `index`th `service` block.
     fn service(&mut self, index: usize, name: &Ident, entries: &[ServiceEntry]) -> ServiceConfig {
         self.current_service = Some(index);
-        let mut config = ServiceConfig {
-            name: name.name.clone(),
-            image: String::new(),
-            layers: Vec::new(),
-            workdir: None,
-            command: None,
-            env: Vec::new(),
-            ports: Vec::new(),
-            ready_timeout: DEFAULT_READY_TIMEOUT,
-            lambda: None,
-            memory_limit: None,
-        };
+        let mut config = ServiceConfig::new(&name.name);
         // Ports first, so that `command` and `env` can refer to them wherever they are written.
         for r in port_resources(entries) {
             let port = &r.name;
@@ -1439,7 +1519,54 @@ impl Checker {
             }
             config.ports.push((port.name.clone(), n));
         }
-        let mut seen: Vec<&str> = Vec::new();
+        let seen = self.runs_entries(entries, &mut config, "service");
+        if config.lambda.is_some() {
+            for e in entries {
+                if let EntryKind::Env { name: var, .. } = &e.kind
+                    && pbt_lambda::RESERVED_VARIABLES.contains(&var.name.as_str())
+                {
+                    self.error(
+                        var.span.clone(),
+                        format!(
+                            "Lambda sets `{}` for a function, and does not let it be set",
+                            var.name
+                        ),
+                    );
+                }
+            }
+        }
+        if !seen.contains(&"platform") {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "`{}` needs a `platform`, such as `platform server {{ port api = 8080 }}` for a service that listens on a port (ADR 0043)",
+                    name.name
+                ),
+            );
+        }
+        if config.image.is_empty() && !seen.contains(&"image") {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "`{}` needs an `image`, such as `image = \"python:3.12-alpine\"`",
+                    name.name
+                ),
+            );
+        }
+        self.current_service = None;
+        config
+    }
+
+    /// The entries of a `service` block that say what runs, which a run dependency and a setup have too
+    /// (ADR 0045), into `config`; `whose` names the block in messages. The words written, once each but
+    /// `layer` and `env`.
+    fn runs_entries(
+        &mut self,
+        entries: &[ServiceEntry],
+        config: &mut ServiceConfig,
+        whose: &str,
+    ) -> Vec<&'static str> {
+        let mut seen: Vec<&'static str> = Vec::new();
         let mut env_names: Vec<&str> = Vec::new();
         for e in entries {
             let word = e.kind.word();
@@ -1447,7 +1574,7 @@ impl Checker {
                 if seen.contains(&word) {
                     self.error(
                         e.span.clone(),
-                        format!("there is already a `{word}` in this service"),
+                        format!("there is already a `{word}` in this {whose}"),
                     );
                     continue;
                 }
@@ -1522,41 +1649,7 @@ impl Checker {
                 },
             }
         }
-        if config.lambda.is_some() {
-            for e in entries {
-                if let EntryKind::Env { name: var, .. } = &e.kind
-                    && pbt_lambda::RESERVED_VARIABLES.contains(&var.name.as_str())
-                {
-                    self.error(
-                        var.span.clone(),
-                        format!(
-                            "Lambda sets `{}` for a function, and does not let it be set",
-                            var.name
-                        ),
-                    );
-                }
-            }
-        }
-        if !seen.contains(&"platform") {
-            self.error(
-                name.span.clone(),
-                format!(
-                    "`{}` needs a `platform`, such as `platform server {{ port api = 8080 }}` for a service that listens on a port (ADR 0043)",
-                    name.name
-                ),
-            );
-        }
-        if config.image.is_empty() && !seen.contains(&"image") {
-            self.error(
-                name.span.clone(),
-                format!(
-                    "`{}` needs an `image`, such as `image = \"python:3.12-alpine\"`",
-                    name.name
-                ),
-            );
-        }
-        self.current_service = None;
-        config
+        seen
     }
 
     /// Checks a `platform` block's settings and resources against its platform's declaration (ADR 0043), and
@@ -1852,7 +1945,9 @@ impl Checker {
     }
 
     /// A string in `command` or `env`, whose `{…}` parts may only name the service's own ports, a
-    /// dependency, or a port of a service, `{<service>.<port>}` (ADR 0041).
+    /// dependency, a port of a service, `{<service>.<port>}` (ADR 0041), or an output of a dependency's
+    /// setup, `{<dependency>.<output>}` (ADR 0045). A run dependency and a setup start before any service,
+    /// and before any output is written, so their strings may name dependencies only.
     fn template(&mut self, e: &Expr) -> Option<Template> {
         let ExprKind::Str(parts) = &e.kind else {
             self.error(e.span.clone(), "expected a string");
@@ -1903,6 +1998,30 @@ impl Checker {
                         self.error(inner.span.clone(), message);
                         ok = false;
                     }
+                    ExprKind::Read(dependency, output)
+                        if self.dependency_names.contains(&dependency.name) =>
+                    {
+                        match self.output(dependency, output) {
+                            Some(()) if self.current_service.is_some() => out.push(
+                                TemplatePart::Output(dependency.name.clone(), output.name.clone()),
+                            ),
+                            Some(()) => {
+                                self.error(
+                                    inner.span.clone(),
+                                    "a dependency and a setup start before any output is written; only a service's `command` and `env` can use one",
+                                );
+                                ok = false;
+                            }
+                            None => ok = false,
+                        }
+                    }
+                    ExprKind::Read(service, _) if self.current_service.is_none() => {
+                        self.error(
+                            service.span.clone(),
+                            "the dependencies start before the services, and cannot be given a service's address",
+                        );
+                        ok = false;
+                    }
                     ExprKind::Read(service, port) => match self.ports_of(&service.name) {
                         Some(ports) if ports.contains(&port.name) => out.push(
                             TemplatePart::Address(service.name.clone(), port.name.clone()),
@@ -1947,6 +2066,54 @@ impl Checker {
             }
         }
         ok.then_some(Template(out))
+    }
+
+    /// Checks that `<dependency>.<output>` names an output its setup declares (ADR 0045).
+    fn output(&mut self, dependency: &Ident, output: &Ident) -> Option<()> {
+        if !self.run_names.contains(&dependency.name) {
+            self.error(
+                dependency.span.clone(),
+                format!(
+                    "`{}` is imitated, and has no outputs; only a dependency run from its image has, from its `setup`",
+                    dependency.name
+                ),
+            );
+            return None;
+        }
+        match self.outputs.get(&dependency.name) {
+            Some(outputs) if outputs.contains(&output.name) => Some(()),
+            Some(outputs) if outputs.is_empty() => {
+                self.error(
+                    output.span.clone(),
+                    format!(
+                        "`{}`'s setup declares no outputs; one it writes is declared with `output {}`",
+                        dependency.name, output.name
+                    ),
+                );
+                None
+            }
+            Some(outputs) => {
+                let known = protocol::names(outputs.iter().map(String::as_str));
+                self.error(
+                    output.span.clone(),
+                    format!(
+                        "`{}` is not an output of `{}`'s setup; its outputs are {known}",
+                        output.name, dependency.name
+                    ),
+                );
+                None
+            }
+            None => {
+                self.error(
+                    output.span.clone(),
+                    format!(
+                        "`{}` has no `setup`, and so no outputs; a setup declares them with `output {}`",
+                        dependency.name, output.name
+                    ),
+                );
+                None
+            }
+        }
     }
 
     fn random(&mut self, name: &Ident, sources: &[Source]) -> RandomDef {
@@ -3309,51 +3476,30 @@ impl Checker {
 
     /// Checks a `dependency` block (ADR 0038) against its imitation's declaration: the address, the
     /// settings and the resources, each setting a literal of its type.
-    fn dependency_block(&mut self, d: &Dependency) -> Option<DependencyDef> {
+    fn dependency_block(
+        &mut self,
+        d: &Dependency,
+        imitation_name: &Ident,
+        entries: &[BlockEntry],
+    ) -> Option<DependencyDef> {
         let name = &d.name;
-        if protocol::adapter(&name.name).is_some()
-            || ["close", "clock"].contains(&name.name.as_str())
-        {
+        self.dependency_name(name);
+        let Some(imitation) = crate::imitation::imitation(&imitation_name.name) else {
             self.error(
-                name.span.clone(),
-                format!(
-                    "`{}` follows `do` with a meaning of its own; choose another name for the dependency",
-                    name.name
-                ),
-            );
-        }
-        let Some(imitation) = crate::imitation::imitation(&d.imitation.name) else {
-            self.error(
-                d.imitation.span.clone(),
+                imitation_name.span.clone(),
                 format!(
                     "unknown imitation `{}`; the imitations are {}",
-                    d.imitation.name,
+                    imitation_name.name,
                     crate::imitation::known()
                 ),
             );
             return None;
         };
         let decl = imitation.declaration();
-        let at = match &d.at.kind {
-            ExprKind::Str(parts) => match parts.as_slice() {
-                [StrPart::Lit(s)] => s.rsplit_once(':').and_then(|(h, p)| {
-                    let port = p.parse::<u16>().ok().filter(|p| *p > 0)?;
-                    (!h.is_empty()).then(|| (h.to_string(), port))
-                }),
-                _ => None,
-            },
-            _ => None,
-        };
-        let Some((host, port)) = at else {
-            self.error(
-                d.at.span.clone(),
-                "the service reaches a dependency at `\"<host>:<port>\"`, such as `\"sqs.test:80\"`",
-            );
-            return None;
-        };
+        let (host, port) = self.dependency_at(&d.at, "\"sqs.test:80\"")?;
         let mut lines = Vec::new();
         let mut resources = Vec::new();
-        for entry in &d.entries {
+        for entry in entries {
             match entry {
                 BlockEntry::Setting(line) => lines.push(line),
                 BlockEntry::Resource(r) => {
@@ -3417,6 +3563,100 @@ impl Checker {
             port,
             settings,
             resources,
+        })
+    }
+
+    /// Reports a dependency's name that `do` gives a meaning of its own.
+    fn dependency_name(&mut self, name: &Ident) {
+        if protocol::adapter(&name.name).is_some()
+            || ["close", "clock"].contains(&name.name.as_str())
+        {
+            self.error(
+                name.span.clone(),
+                format!(
+                    "`{}` follows `do` with a meaning of its own; choose another name for the dependency",
+                    name.name
+                ),
+            );
+        }
+    }
+
+    /// The host and port after a dependency's `at`, a literal `"<host>:<port>"`.
+    fn dependency_at(&mut self, at: &Expr, example: &str) -> Option<(String, u16)> {
+        let parsed = match &at.kind {
+            ExprKind::Str(parts) => match parts.as_slice() {
+                [StrPart::Lit(s)] => s.rsplit_once(':').and_then(|(h, p)| {
+                    let port = p.parse::<u16>().ok().filter(|p| *p > 0)?;
+                    (!h.is_empty()).then(|| (h.to_string(), port))
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        if parsed.is_none() {
+            self.error(
+                at.span.clone(),
+                format!(
+                    "the service reaches a dependency at `\"<host>:<port>\"`, such as `{example}`"
+                ),
+            );
+        }
+        parsed
+    }
+
+    /// Checks a dependency run from its own image (ADR 0045): the image, the address, the entries that say
+    /// what runs, and its `setup`.
+    fn run_block(
+        &mut self,
+        d: &Dependency,
+        image: &Expr,
+        entries: &[ServiceEntry],
+        setup: Option<&Setup>,
+    ) -> Option<RunDef> {
+        let name = &d.name;
+        self.dependency_name(name);
+        let image = self.literal(image, "the image", "\"amazon/dynamodb-local\"");
+        if image.as_deref() == Some("") {
+            self.error(d.name.span.clone(), "the image cannot be empty");
+        }
+        let at = self.dependency_at(&d.at, "\"dynamodb.test:8000\"");
+        let mut config = ServiceConfig::new(&name.name);
+        self.runs_entries(entries, &mut config, "dependency");
+        let setup = setup.map(|s| {
+            let mut config = ServiceConfig::new(&name.name);
+            self.runs_entries(&s.entries, &mut config, "setup");
+            let mut outputs: Vec<String> = Vec::new();
+            for o in &s.outputs {
+                if outputs.contains(&o.name.name) {
+                    self.error(
+                        o.name.span.clone(),
+                        format!("there is already an output `{}`", o.name.name),
+                    );
+                    continue;
+                }
+                outputs.push(o.name.name.clone());
+            }
+            if config.image.is_empty() && config.command.is_none() {
+                self.error(
+                    s.span.clone(),
+                    "a setup without an `image` runs `command` on the host, and needs one, such as `command = [\"./setup.sh\", \"http://{dynamodb}\"]`",
+                );
+            }
+            if config.memory_limit.is_some() && config.image.is_empty() {
+                self.error(
+                    s.span.clone(),
+                    "a setup on the host has no `memory_limit`; only one in a VM, with an `image`, does",
+                );
+            }
+            SetupDef { config, outputs }
+        });
+        let (host, port) = at?;
+        config.image = image?;
+        Some(RunDef {
+            config,
+            host,
+            port,
+            setup,
         })
     }
 
@@ -3529,6 +3769,15 @@ impl Checker {
         Option<String>,
     )> {
         let imitation = &op.imitation.name;
+        if self.run_names.contains(imitation) {
+            self.error(
+                op.imitation.span.clone(),
+                format!(
+                    "`{imitation}` is run from its image, not imitated; send it a request with a protocol, as in `do http POST \"/\" to {imitation}` (ADR 0045)"
+                ),
+            );
+            return None;
+        }
         let decl = crate::imitation::imitation(imitation)?.declaration();
         // The dependency is the one the place names; without a place, the one the imitation imitates.
         let named = match &op.place {
@@ -4014,8 +4263,23 @@ impl Checker {
         scope: &Scope,
         action: &str,
     ) -> Option<(RequestDef, Vec<(String, Shape)>)> {
-        match self.ports_of(&r.service.name) {
-            None => {
+        let target = &r.service.name;
+        match (&r.port, self.ports_of(target)) {
+            // A dependency run from an image has one address, and its name is the entry point (ADR 0045).
+            (None, _) if self.run_names.contains(target) => {}
+            (None, _) => self.error(
+                r.service.span.clone(),
+                format!(
+                    "`{target}` is imitated; what pbt does with it is one of its imitation's operations, as in `do <imitation> <operation> … to {target}.<resource>`"
+                ),
+            ),
+            (Some(port), _) if self.run_names.contains(target) => self.error(
+                port.span.clone(),
+                format!(
+                    "`{target}` is run from its image and reached at its one address: `to {target}`, without a port"
+                ),
+            ),
+            (Some(_), None) => {
                 let message = if self.services.len() == 1 {
                     let (service, port) = self.example_port();
                     format!(
@@ -4031,7 +4295,7 @@ impl Checker {
                 };
                 self.error(r.service.span.clone(), message);
             }
-            Some(ports) if !ports.contains(&r.port.name) => {
+            (Some(port), Some(ports)) if !ports.contains(&port.name) => {
                 let known = ports
                     .iter()
                     .map(|p| format!("`{p}`"))
@@ -4051,11 +4315,11 @@ impl Checker {
                     format!("its {many} are {known}")
                 };
                 self.error(
-                    r.port.span.clone(),
-                    format!("`{}` is not a {one} of {whose}; {hint}", r.port.name),
+                    port.span.clone(),
+                    format!("`{}` is not a {one} of {whose}; {hint}", port.name),
                 );
             }
-            Some(_) => {}
+            (Some(_), Some(_)) => {}
         }
         let adapter = protocol::adapter(&r.protocol.name).expect("parsed: a known protocol");
         let decl = adapter.declaration();
@@ -4195,7 +4459,7 @@ impl Checker {
                     .cloned(),
                 Place::Request => None,
             }
-            .unwrap_or(r.protocol.span.start..r.port.span.end);
+            .unwrap_or(r.protocol.span.start..r.port.as_ref().unwrap_or(&r.service).span.end);
             self.error(span, problem.message.clone());
         }
         if !checked.problems.is_empty() {
@@ -4207,7 +4471,10 @@ impl Checker {
                 head,
                 fields,
                 json,
-                port: format!("{}.{}", r.service.name, r.port.name),
+                port: match &r.port {
+                    Some(port) => format!("{}.{}", r.service.name, port.name),
+                    None => r.service.name.clone(),
+                },
                 opens: checked.opens,
             },
             checked.shapes,
@@ -5234,6 +5501,20 @@ impl Checker {
 
     fn infer(&mut self, e: &Expr, scope: &Scope) -> Ty {
         match &e.kind {
+            // An output of a run dependency's setup, the same for the whole run, so usable anywhere a
+            // value is (ADR 0045).
+            ExprKind::Read(dependency, output) if self.run_names.contains(&dependency.name) => {
+                if self.output(dependency, output).is_none() {
+                    return self.fresh();
+                }
+                let key = format!("{}.{}", dependency.name, output.name);
+                if let Some(ty) = self.output_types.get(&key) {
+                    return ty.clone();
+                }
+                let ty = self.fresh();
+                self.output_types.insert(key, ty.clone());
+                ty
+            }
             ExprKind::Read(dependency, resource) => {
                 if !scope.states {
                     self.error(

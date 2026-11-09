@@ -298,7 +298,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A `dependency` block, after its keyword (ADR 0038).
+    /// A `dependency` block, after its keyword (ADR 0038, 0045).
     fn dependency(&mut self) -> Result<ItemKind> {
         let name = self.ident("a dependency name")?;
         self.expect_tok(Tok::LBrace, "`{`")?;
@@ -306,8 +306,14 @@ impl<'a> Parser<'a> {
         if !comments.is_empty() {
             return Err(Diagnostic::new(
                 self.peek().span.clone(),
-                "a dependency's first line is `imitate <imitation> at \"<host>:<port>\"`; put comments about it above the block",
+                "a dependency's first line is `imitate <imitation> at \"<host>:<port>\"` or `run \"<image>\" at \"<host>:<port>\"`; put comments about it above the block",
             ));
+        }
+        if self.eat_word("run") {
+            return self.run_dependency(name);
+        }
+        if !self.is_word("imitate") {
+            return Err(self.unexpected("`imitate <imitation> at \"<host>:<port>\"` or `run \"<image>\" at \"<host>:<port>\"`"));
         }
         self.expect_word("imitate")?;
         let imitation = self.ident("an imitation, such as `sqs`")?;
@@ -324,15 +330,106 @@ impl<'a> Parser<'a> {
             let comments = self.comments();
             if self.peek().tok == Tok::RBrace {
                 self.next();
-                return Ok(ItemKind::Dependency(Dependency {
+                return Ok(ItemKind::Dependency(Box::new(Dependency {
                     name,
-                    imitation,
+                    plays: Plays::Imitate { imitation, entries },
                     at,
-                    entries,
                     trailing: comments,
-                }));
+                })));
             }
             entries.push(self.block_entry(comments)?);
+        }
+    }
+
+    /// A dependency run from its own image, after `run` (ADR 0045): the image, where it is reached, the
+    /// entries of a `service` block that say what runs, and at most one `setup` block.
+    fn run_dependency(&mut self, name: Ident) -> Result<ItemKind> {
+        let image = self.expr()?;
+        self.expect_word("at")?;
+        let at = self.expr()?;
+        let mut entries = Vec::new();
+        let mut setup: Option<Setup> = None;
+        loop {
+            let comments = self.comments();
+            if self.peek().tok == Tok::RBrace {
+                self.next();
+                return Ok(ItemKind::Dependency(Box::new(Dependency {
+                    name,
+                    plays: Plays::Run {
+                        image,
+                        entries,
+                        setup,
+                    },
+                    at,
+                    trailing: comments,
+                })));
+            }
+            let start = self.peek().span.start;
+            if self.is_word("setup") {
+                if setup.is_some() {
+                    return Err(Diagnostic::new(
+                        self.peek().span.clone(),
+                        "a dependency has at most one `setup` block, which can set up every dependency",
+                    ));
+                }
+                self.next();
+                setup = Some(self.setup(comments, start)?);
+                continue;
+            }
+            if self.is_word("platform") {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    "a dependency run from an image has no platform: it is reached at the address after `at` (ADR 0045)",
+                ));
+            }
+            let kind = self.service_entry()?;
+            entries.push(ServiceEntry {
+                comments,
+                kind,
+                span: start..self.prev_end(),
+            });
+        }
+    }
+
+    /// A `setup` block, after its keyword (ADR 0045): the entries of a `service` block that say what runs,
+    /// and `output <name>` lines.
+    fn setup(&mut self, comments: Vec<String>, start: usize) -> Result<Setup> {
+        self.expect_tok(Tok::LBrace, "`{`")?;
+        let mut entries = Vec::new();
+        let mut outputs = Vec::new();
+        loop {
+            let line_comments = self.comments();
+            if self.peek().tok == Tok::RBrace {
+                self.next();
+                return Ok(Setup {
+                    comments,
+                    entries,
+                    outputs,
+                    trailing: line_comments,
+                    span: start..self.prev_end(),
+                });
+            }
+            if self.eat_word("output") {
+                let name = self.ident("an output's name")?;
+                outputs.push(OutputLine {
+                    comments: line_comments,
+                    name,
+                });
+                continue;
+            }
+            if self.is_word("platform") {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    "a setup is a program run once, and has no platform (ADR 0045)",
+                ));
+            }
+            let entry_start = self.peek().span.start;
+            let kind = self.service_entry()?;
+            entries.push(ServiceEntry {
+                comments: line_comments,
+                kind,
+                span: entry_start..self.prev_end(),
+            });
         }
     }
 
@@ -823,14 +920,19 @@ impl<'a> Parser<'a> {
         }
         self.expect_word("to")?;
         let service = self.ident("the service")?;
-        if self.peek().tok != Tok::Dot {
+        let port = if self.peek().tok == Tok::Dot {
+            self.next();
+            Some(self.ident("a port of the service")?)
+        } else if self.dependencies.contains(&service.name) {
+            // A dependency run from an image is reached at its one address (ADR 0045); the checker
+            // refuses any other dependency.
+            None
+        } else {
             return Err(Diagnostic::new(
                 service.span.clone(),
                 format!("a port is named with its service, as in `to {example}` (ADR 0040)"),
             ));
-        }
-        self.next();
-        let port = self.ident("a port of the service")?;
+        };
         let with = self.with_fields()?;
         Ok(StmtKind::Request(Request {
             protocol,

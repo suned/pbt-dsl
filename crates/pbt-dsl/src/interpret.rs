@@ -32,6 +32,9 @@ pub const START: i64 = 1_893_456_000_000;
 #[derive(Debug, Clone)]
 pub struct Spec {
     program: Program,
+    /// The outputs of the run dependencies' setups, by `<dependency>.<output>`, once they have run
+    /// (ADR 0045). The same for the whole run.
+    outputs: std::sync::OnceLock<BTreeMap<String, Value>>,
 }
 
 /// One action with its drawn arguments: what a test case is made of.
@@ -172,6 +175,27 @@ fn to_val(v: &Value) -> Val {
         }
         Value::Handle(_, n) => Val::Handle(u64::from(*n)),
         other => unreachable!("checked: {other} is not sent to a dependency"),
+    }
+}
+
+/// A JSON value, such as an output of a setup (ADR 0045), as the model holds it. A number with a fraction
+/// is kept as its text.
+fn from_json(v: &Json) -> Value {
+    match v {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Bool(*b),
+        Json::Number(n) => match n.as_i64() {
+            Some(n) => Value::Num(n),
+            None => Value::Text(n.to_string()),
+        },
+        Json::String(s) => Value::Text(s.clone()),
+        Json::Array(items) => Value::List(items.iter().map(from_json).collect()),
+        Json::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), from_json(v)))
+                .collect(),
+        ),
     }
 }
 
@@ -421,7 +445,10 @@ impl Spec {
     pub fn parse_in(name: &str, src: &str, base: &Path) -> Result<Spec, String> {
         let file = parser::parse(src).map_err(|d| diag::render(name, src, &[d]))?;
         let program = check::check(&file, base).map_err(|ds| diag::render(name, src, &ds))?;
-        let spec = Spec { program };
+        let spec = Spec {
+            program,
+            outputs: std::sync::OnceLock::new(),
+        };
         spec.initial_invariants()
             .map_err(|d| diag::render(name, src, &[d]))?;
         Ok(spec)
@@ -541,7 +568,7 @@ impl Spec {
         mut suts: BTreeMap<String, Box<dyn Sut>>,
         infra: Option<Infra>,
     ) -> Ports {
-        let by_name = self
+        let mut by_name: BTreeMap<String, Box<dyn Sut>> = self
             .program
             .services
             .iter()
@@ -555,6 +582,12 @@ impl Spec {
                 None => suts.remove(&s.name).map(|sut| (s.name.clone(), sut)),
             })
             .collect();
+        // A dependency run from its image is reached by its name alone (ADR 0045).
+        for r in &self.program.runs {
+            if let Some(sut) = suts.remove(&r.config.name) {
+                by_name.insert(r.config.name.clone(), sut);
+            }
+        }
         Ports {
             by_name,
             sessions: Sessions::default(),
@@ -600,9 +633,31 @@ impl Spec {
         infra::addresses(infra, &self.program.dependencies)
     }
 
+    /// Gives the outputs the run dependencies' setups wrote, by `<dependency>.<output>`, before the first
+    /// test case (ADR 0045). They are read where the specification names them. Only the first call counts.
+    pub fn set_outputs(&self, outputs: &BTreeMap<String, Json>) {
+        let _ = self.outputs.set(
+            outputs
+                .iter()
+                .map(|(k, v)| (k.clone(), from_json(v)))
+                .collect(),
+        );
+    }
+
+    /// The outputs, as a state that only they are in: what a request, built without the model's state,
+    /// can read.
+    fn outputs_state(&self) -> BTreeMap<String, Value> {
+        self.outputs.get().cloned().unwrap_or_default()
+    }
+
     /// The imitated dependencies (ADR 0038).
     pub fn dependencies(&self) -> &[DependencyDef] {
         &self.program.dependencies
+    }
+
+    /// The dependencies run from their own images (ADR 0045).
+    pub fn runs(&self) -> &[crate::check::RunDef] {
+        &self.program.runs
     }
 
     fn action(&self, call: &Call) -> &ActionDef {
@@ -2020,6 +2075,7 @@ impl StateMachine for Spec {
             .chain([(NOW.to_string(), Value::Time(START))])
             .collect();
         let mut state = state;
+        state.extend(self.outputs_state());
         let infra: Vec<Box<dyn Instance>> = self
             .program
             .dependencies
@@ -3032,7 +3088,7 @@ impl Spec {
         args: &[(String, Value)],
         now: i64,
     ) -> Result<(), String> {
-        let no_state = BTreeMap::new();
+        let no_state = self.outputs_state();
         let env = Env {
             args,
             bindings: &[],
@@ -3250,7 +3306,7 @@ impl Spec {
         let start = Instant::now();
         let performed = match &call.delivery {
             None => {
-                let no_state = BTreeMap::new();
+                let no_state = self.outputs_state();
                 let args_env = Env {
                     args: &call.args,
                     bindings: &[],
@@ -3735,8 +3791,9 @@ impl Spec {
             }
             return response;
         }
-        // Requests are built from the arguments only; the checker rejects state in a request.
-        let no_state = BTreeMap::new();
+        // Requests are built from the arguments only, and the outputs of setups (ADR 0045); the checker
+        // rejects state in a request.
+        let no_state = self.outputs_state();
         let args_env = Env {
             args: &call.args,
             bindings: &[],
