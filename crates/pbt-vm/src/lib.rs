@@ -55,6 +55,16 @@ pub struct Start {
     pub function: Option<String>,
 }
 
+/// What a program run to completion with `Vm::run_once` did.
+#[derive(Debug, Clone)]
+pub struct RunOnce {
+    pub status: i32,
+    /// Its standard output, and the VM's console, where its standard error goes.
+    pub output: String,
+    /// The file it was asked to write, if it did.
+    pub file: Option<Vec<u8>>,
+}
+
 /// The kernel command line: the console, and the guest's static address on the VM network, with a host name.
 /// Without one the kernel names the guest by its address, and Go's resolver, finding no `search` line,
 /// takes the domain from that name (`0.2.15`) and looks up `store.0.2.15` before `store`.
@@ -97,9 +107,37 @@ impl Vm {
     /// `state` then gives a VM whose SUT is ready. The writable disk, if any, is left as the saved VM
     /// knows it.
     pub fn snapshot(config: &VmConfig, start: &Start, state: &Path) -> io::Result<()> {
-        let mut vm = Vm::boot(config, Vec::new())?;
-        let saved = vm.start_and_save(config, start, state);
-        drop(vm);
+        Vm::start(config, start, Vec::new())?.save_to(config, state)
+    }
+
+    /// Boots a VM whose network accepts connections to `endpoints`, starts the SUT as `snapshot` does, and
+    /// leaves it running, so that others can reach it before it is saved with `save_to` (ADR 0045).
+    pub fn start(config: &VmConfig, start: &Start, endpoints: Vec<Endpoint>) -> io::Result<Vm> {
+        let mut vm = Vm::launch(config, Vec::new(), endpoints, false, 0)?;
+        vm.control("start")?;
+        vm.wait_for_agent(Duration::from_secs(10))?;
+        vm.start_sut(config, start)?;
+        Ok(vm)
+    }
+
+    /// Saves a VM that `start` started to `state`, and stops it. Every forwarded connection is closed
+    /// first, so that none is open in the saved state whose other end belongs to this run.
+    pub fn save_to(mut self, config: &VmConfig, state: &Path) -> io::Result<()> {
+        if !self.network.close_forwarded(Duration::from_secs(5)) {
+            return Err(io::Error::other(
+                "a connection to another VM was still open after it was closed",
+            ));
+        }
+        // The disk and the guest's memory are saved separately, so they must agree: nothing the guest
+        // has written may be on its way to the disk.
+        expect_done(self.agent().request(&Request::Sync)?)?;
+        // Close the agent connection first, so that no host connection is open in the saved state: a
+        // restored guest would otherwise start with a vsock connection whose host side no longer exists.
+        self.agent = None;
+        std::thread::sleep(Duration::from_millis(50));
+        self.pause()?;
+        let saved = self.save(state);
+        drop(self);
         // The VM is gone, but what it wrote may still be in the host's cache. A clone must see it.
         if let Some(disk) = &config.writable {
             std::fs::File::open(disk)?.sync_all()?;
@@ -107,14 +145,87 @@ impl Vm {
         saved
     }
 
-    fn start_and_save(&mut self, config: &VmConfig, start: &Start, state: &Path) -> io::Result<()> {
-        let vm = self;
+    /// Boots a VM whose network accepts connections to `endpoints`, prepares the root from the image
+    /// layers, and runs a program to completion, as a setup is run (ADR 0045): its exit status, its output,
+    /// and the contents of the file `read` (an absolute path in the root), if it wrote one. `read`'s
+    /// directory is made first. Fails if the program has not finished within `timeout`.
+    pub fn run_once(
+        config: &VmConfig,
+        endpoints: Vec<Endpoint>,
+        run: &Start,
+        read: &str,
+        timeout: Duration,
+    ) -> io::Result<RunOnce> {
+        let mut vm = Vm::launch(config, Vec::new(), endpoints, false, 0)?;
+        vm.control("start")?;
+        vm.wait_for_agent(Duration::from_secs(10))?;
+        vm.prepare_root(config)?;
+        let dir = Path::new(read).parent().unwrap_or(Path::new("/"));
+        let mkdir = Request::Run {
+            argv: vec!["mkdir".into(), "-p".into(), dir.display().to_string()],
+            cwd: None,
+            env: Vec::new(),
+        };
+        match vm.agent().request(&mkdir)? {
+            Reply::Ran { status: 0, .. } => {}
+            other => {
+                return Err(io::Error::other(format!(
+                    "could not make {} with the image's `mkdir`: {other:?}",
+                    dir.display()
+                )));
+            }
+        }
+        let request = Request::Run {
+            argv: run.argv.clone(),
+            cwd: run.cwd.clone(),
+            env: run.env.clone(),
+        };
+        let (status, stdout) = match vm.agent().request_within(&request, timeout) {
+            Ok(Reply::Ran { status, stdout }) => (status, stdout),
+            Ok(other) => return Err(io::Error::other(format!("{:?}: {other:?}", run.argv))),
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(io::Error::other(format!(
+                    "{:?} had not finished after {timeout:?}",
+                    run.argv
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        let relative = read.trim_start_matches('/').to_string();
+        let file = match vm.agent().request(&Request::ReadFiles {
+            paths: vec![relative],
+        })? {
+            Reply::Files { mut contents } => contents.pop().flatten(),
+            other => return Err(io::Error::other(format!("{other:?}"))),
+        };
+        // What it wrote to standard error goes to the console.
+        let console = std::fs::read_to_string(vm.dir.join("console.log")).unwrap_or_default();
+        Ok(RunOnce {
+            status,
+            output: format!("{stdout}{console}"),
+            file,
+        })
+    }
+
+    /// Builds the SUT's root from the image layers on the VM's disks, if it has any.
+    fn prepare_root(&mut self, config: &VmConfig) -> io::Result<()> {
         let device = |i: usize| format!("/dev/vd{}", (b'a' + i as u8) as char);
         if !config.disks.is_empty() {
             let disks = (0..config.disks.len()).map(device).collect();
             let upper = config.writable.as_ref().map(|_| device(config.disks.len()));
-            expect_done(vm.agent().request(&Request::PrepareRoot { disks, upper })?)?;
+            expect_done(
+                self.agent()
+                    .request(&Request::PrepareRoot { disks, upper })?,
+            )?;
         }
+        Ok(())
+    }
+
+    fn start_sut(&mut self, config: &VmConfig, start: &Start) -> io::Result<()> {
+        let vm = self;
+        vm.prepare_root(config)?;
         let ready_timeout_ms = start.ready_timeout.as_millis() as u64;
         let request = match &start.function {
             Some(arn) => Request::StartFunction {
@@ -144,15 +255,7 @@ impl Vm {
         for &port in &start.ports {
             expect_done(vm.agent().request(&Request::Forward { port })?)?;
         }
-        // The disk and the guest's memory are saved separately, so they must agree: nothing the guest
-        // has written may be on its way to the disk.
-        expect_done(vm.agent().request(&Request::Sync)?)?;
-        // Close the agent connection first, so that no host connection is open in the saved state: a
-        // restored guest would otherwise start with a vsock connection whose host side no longer exists.
-        vm.agent = None;
-        std::thread::sleep(Duration::from_millis(50));
-        vm.pause()?;
-        vm.save(state)
+        Ok(())
     }
 
     /// Starts a VM from a saved state, resumes it, and waits until its agent answers. Connections to
@@ -721,6 +824,14 @@ impl Agent {
             ));
         }
         serde_json::from_str(&reply).map_err(io::Error::other)
+    }
+
+    /// `request`, failing with `WouldBlock` or `TimedOut` if no answer comes within `timeout`.
+    pub fn request_within(&mut self, request: &Request, timeout: Duration) -> io::Result<Reply> {
+        self.reader.get_ref().set_read_timeout(Some(timeout))?;
+        let reply = self.request(request);
+        self.reader.get_ref().set_read_timeout(None)?;
+        reply
     }
 
     /// Runs a program in the guest's work directory and returns its standard output.

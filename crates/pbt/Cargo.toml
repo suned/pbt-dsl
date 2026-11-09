@@ -15,3 +15,4 @@ pbt-imitation = { path = "../pbt-imitation" }
 pbt-runtime.workspace = true
 pbt-vm = { path = "../pbt-vm" }
 clap = { version = "4", features = ["derive"] }
+serde_json = "1"

@@ -2,6 +2,7 @@
 //! report the result. The corpus acceptance tests use the same functions.
 
 mod report;
+mod runs;
 mod setup;
 
 use std::panic::{self, AssertUnwindSafe};

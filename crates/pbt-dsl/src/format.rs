@@ -53,9 +53,7 @@ fn item(out: &mut String, kind: &ItemKind) {
         } => {
             out.push_str(&format!("service {} {{\n", name.name));
             // A fixed order, so that every service block reads the same way. Comments move with their entry.
-            let mut entries: Vec<&ServiceEntry> = entries.iter().collect();
-            entries.sort_by_key(|e| ENTRY_ORDER.iter().position(|w| *w == e.kind.word()));
-            for (i, e) in entries.iter().enumerate() {
+            for (i, e) in sorted_entries(entries).iter().enumerate() {
                 if let EntryKind::Platform(p) = &e.kind {
                     // The platform's block is set apart from the lines before it by a blank line.
                     if i > 0 {
@@ -68,20 +66,7 @@ fn item(out: &mut String, kind: &ItemKind) {
                     out.push_str("  }\n");
                     continue;
                 }
-                comments(out, &e.comments, "  ");
-                let line = match &e.kind {
-                    EntryKind::Image(v)
-                    | EntryKind::Workdir(v)
-                    | EntryKind::Command(v)
-                    | EntryKind::ReadyTimeout(v)
-                    | EntryKind::MemoryLimit(v) => format!("{} = {}", e.kind.word(), expr(v)),
-                    EntryKind::Layer { dir, at } => format!("layer {} at {}", expr(dir), expr(at)),
-                    EntryKind::Env { name, value } => {
-                        format!("env {} = {}", name.name, expr(value))
-                    }
-                    EntryKind::Platform(_) => unreachable!("written above"),
-                };
-                out.push_str(&format!("  {line}\n"));
+                service_entry(out, e, "  ");
             }
             comments(out, trailing, "  ");
             out.push_str("}\n");
@@ -105,12 +90,45 @@ fn item(out: &mut String, kind: &ItemKind) {
         }
         ItemKind::Dependency(d) => {
             out.push_str(&format!("dependency {} {{\n", d.name.name));
-            out.push_str(&format!(
-                "  imitate {} at {}\n",
-                d.imitation.name,
-                expr(&d.at)
-            ));
-            block_entries(out, &d.entries, true);
+            match &d.plays {
+                Plays::Imitate { imitation, entries } => {
+                    out.push_str(&format!(
+                        "  imitate {} at {}\n",
+                        imitation.name,
+                        expr(&d.at)
+                    ));
+                    block_entries(out, entries, true);
+                }
+                Plays::Run {
+                    image,
+                    entries,
+                    setup,
+                } => {
+                    out.push_str(&format!("  run {} at {}\n", expr(image), expr(&d.at)));
+                    for e in sorted_entries(entries) {
+                        service_entry(out, e, "  ");
+                    }
+                    // The setup's block is set apart from the lines before it by a blank line, as a
+                    // platform's is.
+                    if let Some(setup) = setup {
+                        out.push('\n');
+                        comments(out, &setup.comments, "  ");
+                        out.push_str("  setup {\n");
+                        for e in sorted_entries(&setup.entries) {
+                            service_entry(out, e, "    ");
+                        }
+                        if !setup.entries.is_empty() && !setup.outputs.is_empty() {
+                            out.push('\n');
+                        }
+                        for o in &setup.outputs {
+                            comments(out, &o.comments, "    ");
+                            out.push_str(&format!("    output {}\n", o.name.name));
+                        }
+                        comments(out, &setup.trailing, "    ");
+                        out.push_str("  }\n");
+                    }
+                }
+            }
             comments(out, &d.trailing, "  ");
             out.push_str("}\n");
         }
@@ -452,6 +470,30 @@ fn operation(prefix: &str, op: &Operation) -> String {
 }
 
 /// A request line (ADR 0032, 0040).
+/// A `service` block's entries in a fixed order, so that every block reads the same way. Comments move with
+/// their entry.
+fn sorted_entries(entries: &[ServiceEntry]) -> Vec<&ServiceEntry> {
+    let mut entries: Vec<&ServiceEntry> = entries.iter().collect();
+    entries.sort_by_key(|e| ENTRY_ORDER.iter().position(|w| *w == e.kind.word()));
+    entries
+}
+
+/// One line of a `service` block, a run dependency or a setup, other than a platform, with its comments.
+fn service_entry(out: &mut String, e: &ServiceEntry, indent: &str) {
+    comments(out, &e.comments, indent);
+    let line = match &e.kind {
+        EntryKind::Image(v)
+        | EntryKind::Workdir(v)
+        | EntryKind::Command(v)
+        | EntryKind::ReadyTimeout(v)
+        | EntryKind::MemoryLimit(v) => format!("{} = {}", e.kind.word(), expr(v)),
+        EntryKind::Layer { dir, at } => format!("layer {} at {}", expr(dir), expr(at)),
+        EntryKind::Env { name, value } => format!("env {} = {}", name.name, expr(value)),
+        EntryKind::Platform(_) => unreachable!("a platform is written as a block"),
+    };
+    out.push_str(&format!("{indent}{line}\n"));
+}
+
 fn request(r: &Request, indent: usize) -> String {
     let head: Vec<String> = r
         .head
@@ -461,13 +503,11 @@ fn request(r: &Request, indent: usize) -> String {
             HeadArg::Expr(e) => text_value(e, indent),
         })
         .collect();
-    let head = format!(
-        "do {} {} to {}.{}",
-        r.protocol.name,
-        head.join(" "),
-        r.service.name,
-        r.port.name
-    );
+    let target = match &r.port {
+        Some(port) => format!("{}.{}", r.service.name, port.name),
+        None => r.service.name.clone(),
+    };
+    let head = format!("do {} {} to {target}", r.protocol.name, head.join(" "));
     line(&head, None, &named(&r.with), indent)
 }
 
@@ -858,6 +898,14 @@ mod tests {
         // Formatting does not check the platform's declaration, so a resource of each form can be shown.
         let messy = "service f{platform p{timeout=2s url public\nsource events{queue=sqs.events} port api=1} command=[\"./f\"]}\n";
         let want = "service f {\n  command = [\"./f\"]\n\n  platform p {\n    timeout = 2s\n    url public\n\n    source events {\n      queue = sqs.events\n    }\n    port api = 1\n  }\n}\n";
+        assert_eq!(fmt(messy), want);
+        assert_eq!(fmt(want), want);
+    }
+
+    #[test]
+    fn a_run_dependency_has_its_entries_in_order_and_its_setup_last() {
+        let messy = "dependency d{run \"i\" at \"d.test:1\" ready_timeout=2s\n// Tables.\nsetup{output t\n// The CLI.\nimage=\"cli\" command=[\"./s\"]\n// Done.\n} command=[\"./d\"]}\naction a(){do http GET \"/\" to d}\n";
+        let want = "dependency d {\n  run \"i\" at \"d.test:1\"\n  command = [\"./d\"]\n  ready_timeout = 2s\n\n  // Tables.\n  setup {\n    // The CLI.\n    image = \"cli\"\n    command = [\"./s\"]\n\n    output t\n    // Done.\n  }\n}\n\naction a() {\n  do http GET \"/\" to d\n}\n";
         assert_eq!(fmt(messy), want);
         assert_eq!(fmt(want), want);
     }

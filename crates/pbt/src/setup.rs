@@ -9,6 +9,7 @@ use pbt_dsl::{Names, Ports, ServiceConfig, Spec};
 use pbt_runner::{Launch, Process};
 
 use crate::RunOptions;
+use crate::runs;
 
 /// Makes a fresh, ready service for every test case.
 pub type Factory<'a> = Box<dyn FnMut() -> Ports + 'a>;
@@ -78,6 +79,14 @@ pub fn sut_factory<'a>(
     if options.no_isolation && spec.uses_effects() {
         return Err(SetupError::Spec(format!(
             "`{name}` expects effects, which need a VM to observe; run it without --no-isolation"
+        )));
+    }
+    if options.no_isolation
+        && let Some(run) = spec.runs().first()
+    {
+        return Err(SetupError::Spec(format!(
+            "`{}` is run from its image, which needs a VM; run it without --no-isolation (ADR 0045)",
+            run.config.name
         )));
     }
     if options.no_isolation {
@@ -198,6 +207,7 @@ fn processes<'a>(
                 dependencies: dependencies.clone(),
                 addresses: addresses.clone(),
                 ports,
+                outputs: Default::default(),
             };
             let mut argv = service.command(&names).expect("checked above");
             argv.extend(extra.iter().cloned());
@@ -314,7 +324,7 @@ fn queue_name(spec: &Spec, dependency: &str, resource: &str) -> String {
 
 /// The working directory on the host. A `workdir` inside a layer's path is that place in the layer's
 /// directory; a relative one is relative to the specification's directory.
-fn host_workdir(service: &ServiceConfig, dir: &Path) -> Result<PathBuf, SetupError> {
+pub(crate) fn host_workdir(service: &ServiceConfig, dir: &Path) -> Result<PathBuf, SetupError> {
     let Some(workdir) = &service.workdir else {
         return Ok(dir.to_path_buf());
     };
@@ -402,34 +412,51 @@ fn vms<'a>(
             );
         }
     }
-    let dependencies: BTreeMap<String, String> = spec
+    let mut dependencies: BTreeMap<String, String> = spec
         .dependencies()
         .iter()
         .map(|d| (d.name.clone(), format!("{}:{}", d.host, d.port)))
         .collect();
+    // A dependency run from its image is reached where the specification says, which the VM's network
+    // passes to its VM (ADR 0045).
+    for run in spec.runs() {
+        dependencies.insert(
+            run.config.name.clone(),
+            format!("{}:{}", run.host, run.port),
+        );
+    }
+    let place = VmPlace {
+        vmm: &vmm,
+        guest: &guest,
+        vms: &vms,
+        cache: &cache,
+        dir,
+    };
+
+    // The dependencies run from their images start first, then their setups run, and then the services
+    // start, and reach them while they do (ADR 0045).
+    let started = runs::start(spec, &place, &dependencies).map_err(setup)?;
+    let outputs = runs::set_up(spec, &place, &started, &dependencies).map_err(setup)?;
+    spec.set_outputs(&outputs);
+    let outputs = runs::output_texts(&outputs);
+    let run_endpoints = started.endpoints();
 
     let mut prepared = Vec::new();
     let mut images = Vec::new();
     for service in &services {
-        eprintln!("{}: resolving {}", service.name, service.image);
-        let pinned = pbt_image::resolve(&service.image)
-            .map_err(|e| setup(whose(service, format!("image {}: {e}", service.image))))?;
-        let layers: Vec<pbt_image::Layer> = service
-            .layers
-            .iter()
-            .map(|(d, at)| pbt_image::Layer {
-                dir: dir.join(d),
-                prefix: at.trim_start_matches('/').to_string(),
-            })
-            .collect();
-        eprintln!("{}: preparing {pinned}", service.name);
-        let image = pbt_image::prepare(&pinned, "linux/arm64", &layers, &cache.join("images"))
-            .map_err(|e| setup(whose(service, format!("image {pinned}: {e}"))))?;
+        let VmImage {
+            pinned,
+            image,
+            config,
+            state,
+            files,
+        } = vm_image(&place, &service.name, service).map_err(|e| setup(whose(service, e)))?;
 
         let names = Names {
             ports: service.port_numbers(),
             addresses: addresses.clone(),
             dependencies: dependencies.clone(),
+            outputs: outputs.clone(),
         };
         let mut argv = service.command(&names).unwrap_or_else(|| image.cmd.clone());
         argv.extend(options.extra_args.iter().cloned());
@@ -439,11 +466,7 @@ fn vms<'a>(
                 service.name
             )));
         }
-        let mut env: Vec<String> = image.env.clone();
-        for (name, value) in service.env(&names) {
-            env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != name);
-            env.push(format!("{name}={value}"));
-        }
+        let mut env = merged_env(&image.env, service.env(&names));
         let cwd = service.workdir.clone().unwrap_or(image.working_dir.clone());
         // A function is started with Lambda's variables, and served the Runtime API by the guest agent
         // (ADR 0044).
@@ -466,26 +489,6 @@ fn vms<'a>(
             launch
         });
 
-        let id = format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT_SNAPSHOT.fetch_add(1, Ordering::SeqCst)
-        );
-        let config = pbt_vm::VmConfig {
-            vmm: vmm.clone(),
-            kernel: guest.join("Image"),
-            initrd: guest.join("initrd.cpio.gz"),
-            cpus: 1,
-            memory_mib: vm_memory_mib(service.memory_limit),
-            machine_id: vms.join(format!("{id}.machine-id")),
-            disks: image.layers.clone(),
-            writable: Some(vms.join(format!("{id}.disk"))),
-        };
-        // A fresh disk for the files the service writes, from the empty one built with the guest (ADR
-        // 0030).
-        let disk = config.writable.clone().expect("a writable disk");
-        std::fs::copy(guest.join("upper.ext4"), &disk)
-            .map_err(|e| setup(format!("{}: {e}", disk.display())))?;
         let ports: Vec<u16> = service.ports.iter().map(|(_, n)| *n).collect();
         let start = pbt_vm::Start {
             argv,
@@ -496,7 +499,6 @@ fn vms<'a>(
             memory_limit: service.memory_limit,
             function: function.as_ref().map(|f| f.arn()),
         };
-        let state = vms.join(format!("{id}.vzstate"));
         images.push(pinned);
         prepared.push((
             start,
@@ -506,34 +508,54 @@ fn vms<'a>(
                 url: service.lambda.as_ref().is_some_and(|l| l.url.is_some()),
                 function,
                 ports,
-                _files: Saved {
-                    files: vec![state.clone(), config.machine_id.clone(), disk],
-                },
+                _files: files,
                 config,
                 state,
             },
         ));
     }
 
-    // Started together, each saved once its own ports accept connections (ADR 0041).
+    // Started together, each ready once its own ports accept connections (ADR 0041), and then saved
+    // together: the services first, which closes their connections to the dependencies, then the
+    // dependencies (ADR 0045).
     for service in &services {
         eprintln!("{}: starting the service and saving the VM", service.name);
     }
-    let started: Vec<std::io::Result<()>> = std::thread::scope(|scope| {
+    let live: Vec<std::io::Result<pbt_vm::Vm>> = std::thread::scope(|scope| {
         let handles: Vec<_> = prepared
             .iter()
             .map(|(start, saved)| {
-                scope.spawn(move || pbt_vm::Vm::snapshot(&saved.config, start, &saved.state))
+                let endpoints = run_endpoints.clone();
+                scope.spawn(move || pbt_vm::Vm::start(&saved.config, start, endpoints))
             })
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().expect("the snapshot thread"))
+            .map(|h| h.join().expect("the start thread"))
             .collect()
     });
-    for (service, result) in services.iter().zip(started) {
-        result.map_err(|e| setup(whose(service, format!("the service did not start: {e}"))))?;
+    let mut running = Vec::new();
+    for (service, vm) in services.iter().zip(live) {
+        running.push(
+            vm.map_err(|e| setup(whose(service, format!("the service did not start: {e}"))))?,
+        );
     }
+    let saving: Vec<std::io::Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .iter()
+            .zip(running)
+            .map(|((_, saved), vm)| scope.spawn(move || vm.save_to(&saved.config, &saved.state)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("the save thread"))
+            .collect()
+    });
+    for (service, result) in services.iter().zip(saving) {
+        result.map_err(|e| setup(whose(service, format!("could not save the VM: {e}"))))?;
+    }
+    let saved_runs = started.save().map_err(setup)?;
+    let run_images: Vec<String> = saved_runs.iter().map(|r| r.image.pinned.clone()).collect();
     let saved: Vec<SavedVm> = prepared.into_iter().map(|(_, saved)| saved).collect();
 
     let destinations: Vec<pbt_vm::Endpoint> = spec
@@ -600,6 +622,14 @@ fn vms<'a>(
                 });
             }
         }
+        // A relay into each dependency run from its image, as into a service's port (ADR 0045).
+        let run_relays: Vec<pbt_vm::Relay> = saved_runs
+            .iter()
+            .map(|r| pbt_vm::Relay::bind().unwrap_or_else(|e| fail(&r.run.config.name, e)))
+            .collect();
+        for (r, relay) in saved_runs.iter().zip(&run_relays) {
+            endpoints.push(runs::run_endpoint(&r.run, relay));
+        }
         // Each function URL's gateway listens on the host from the start, so that the other services are
         // given its address (ADR 0044).
         let mut gateways: BTreeMap<String, std::net::TcpListener> = BTreeMap::new();
@@ -617,7 +647,8 @@ fn vms<'a>(
                 gateways.insert(vm.name.clone(), listener);
             }
         }
-        let restored: Vec<std::io::Result<pbt_vm::Vm>> = std::thread::scope(|scope| {
+        type Restored = Vec<std::io::Result<pbt_vm::Vm>>;
+        let (restored, restored_runs): (Restored, Restored) = std::thread::scope(|scope| {
             let handles: Vec<_> = saved
                 .iter()
                 .map(|vm| {
@@ -627,12 +658,38 @@ fn vms<'a>(
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("the restore thread"))
-                .collect()
+            let run_handles: Vec<_> = saved_runs
+                .iter()
+                .map(|r| {
+                    let endpoints = endpoints.clone();
+                    scope.spawn(move || {
+                        pbt_vm::Vm::restore(
+                            &r.image.config,
+                            &r.image.state,
+                            Vec::new(),
+                            endpoints,
+                            r.run.port,
+                        )
+                    })
+                })
+                .collect();
+            let join = |h: std::thread::ScopedJoinHandle<'_, std::io::Result<pbt_vm::Vm>>| {
+                h.join().expect("the restore thread")
+            };
+            (
+                handles.into_iter().map(join).collect(),
+                run_handles.into_iter().map(join).collect(),
+            )
         });
         let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
+        for ((r, restored), relay) in saved_runs.iter().zip(restored_runs).zip(run_relays) {
+            let vm = restored.unwrap_or_else(|e| fail(&r.run.config.name, e));
+            relay.attach(&vm, r.run.port);
+            suts.insert(
+                r.run.config.name.clone(),
+                Box::new(RunVm { vm, _relay: relay }),
+            );
+        }
         let mut functions = Vec::new();
         for ((saved, restored), relays) in saved.iter().zip(restored).zip(relays) {
             let mut vm = restored.unwrap_or_else(|e| fail(&saved.name, e));
@@ -698,10 +755,20 @@ fn vms<'a>(
     Ok((
         Box::new(factory),
         Setup {
-            description: if several {
-                format!("one VM for each service: {}", images.join(", "))
-            } else {
-                format!("image {}", images[0])
+            description: {
+                let services = if several {
+                    format!("one VM for each service: {}", images.join(", "))
+                } else {
+                    format!("image {}", images[0])
+                };
+                if run_images.is_empty() {
+                    services
+                } else {
+                    format!(
+                        "{services}; dependencies run from {}",
+                        run_images.join(", ")
+                    )
+                }
             },
         },
     ))
@@ -807,6 +874,109 @@ impl pbt_runner::Sut for ServiceVm {
     }
 }
 
+/// Where VMs are made: the VM driver, the guest, the directory for saved VMs, the cache of images, and the
+/// specification's directory, which layers are relative to.
+pub(crate) struct VmPlace<'b> {
+    pub vmm: &'b Path,
+    pub guest: &'b Path,
+    pub vms: &'b Path,
+    pub cache: &'b Path,
+    pub dir: &'b Path,
+}
+
+/// An image prepared for a VM: what the image says about how to start, the VM's configuration with a fresh
+/// writable disk, where it is saved, and the files that are removed when the run is over.
+pub(crate) struct VmImage {
+    pub pinned: String,
+    pub image: pbt_image::Image,
+    pub config: pbt_vm::VmConfig,
+    pub state: PathBuf,
+    pub files: Saved,
+}
+
+/// Resolves and prepares what `what` runs, a service's, a dependency's or a setup's image with its layers,
+/// for a VM of its own; `name` names it in progress messages.
+pub(crate) fn vm_image(
+    place: &VmPlace,
+    name: &str,
+    what: &ServiceConfig,
+) -> Result<VmImage, String> {
+    eprintln!("{name}: resolving {}", what.image);
+    let pinned =
+        pbt_image::resolve(&what.image).map_err(|e| format!("image {}: {e}", what.image))?;
+    let layers: Vec<pbt_image::Layer> = what
+        .layers
+        .iter()
+        .map(|(d, at)| pbt_image::Layer {
+            dir: place.dir.join(d),
+            prefix: at.trim_start_matches('/').to_string(),
+        })
+        .collect();
+    eprintln!("{name}: preparing {pinned}");
+    let image = pbt_image::prepare(&pinned, "linux/arm64", &layers, &place.cache.join("images"))
+        .map_err(|e| format!("image {pinned}: {e}"))?;
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT_SNAPSHOT.fetch_add(1, Ordering::SeqCst)
+    );
+    let config = pbt_vm::VmConfig {
+        vmm: place.vmm.to_path_buf(),
+        kernel: place.guest.join("Image"),
+        initrd: place.guest.join("initrd.cpio.gz"),
+        cpus: 1,
+        memory_mib: vm_memory_mib(what.memory_limit),
+        machine_id: place.vms.join(format!("{id}.machine-id")),
+        disks: image.layers.clone(),
+        writable: Some(place.vms.join(format!("{id}.disk"))),
+    };
+    // A fresh disk for the files it writes, from the empty one built with the guest (ADR 0030).
+    let disk = config.writable.clone().expect("a writable disk");
+    std::fs::copy(place.guest.join("upper.ext4"), &disk)
+        .map_err(|e| format!("{}: {e}", disk.display()))?;
+    let state = place.vms.join(format!("{id}.vzstate"));
+    Ok(VmImage {
+        pinned,
+        image,
+        files: Saved {
+            files: vec![state.clone(), config.machine_id.clone(), disk],
+        },
+        config,
+        state,
+    })
+}
+
+/// The image's environment with the specification's variables set over it.
+pub(crate) fn merged_env(image: &[String], set: Vec<(String, String)>) -> Vec<String> {
+    let mut env: Vec<String> = image.to_vec();
+    for (name, value) in set {
+        env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != name);
+        env.push(format!("{name}={value}"));
+    }
+    env
+}
+
+/// A dependency run from its image, restored for a test case (ADR 0045). A request reaches it at its port;
+/// it has the test case's clock; what it does is not an effect, and its traffic is the services'.
+struct RunVm {
+    vm: pbt_vm::Vm,
+    _relay: pbt_vm::Relay,
+}
+
+impl pbt_runner::Sut for RunVm {
+    fn connect(&self) -> std::io::Result<Box<dyn pbt_runner::Stream>> {
+        self.vm.connect()
+    }
+
+    fn set_clock(&mut self, unix_ms: i64) -> std::io::Result<()> {
+        self.vm.set_clock(unix_ms)
+    }
+
+    fn out_of_memory(&mut self) -> std::io::Result<bool> {
+        self.vm.out_of_memory()
+    }
+}
+
 /// The memory a VM is given: 256 MiB, or the service's limit and 128 MiB for the guest besides, so that the
 /// limit, not the VM, is what the service runs out of (ADR 0030).
 fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
@@ -815,7 +985,7 @@ fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
 }
 
 /// A saved VM's files, removed when the run that made them is over.
-struct Saved {
+pub(crate) struct Saved {
     files: Vec<PathBuf>,
 }
 

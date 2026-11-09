@@ -219,6 +219,31 @@ pub const SHOP: Entry = Entry {
     },
 };
 
+/// notes: each action as `expected.json` names it, with a note's text as `text`; a request without a user is
+/// a `list` with `null` for one (ADR 0045).
+#[allow(dead_code)]
+pub const NOTES: Entry = Entry {
+    name: "notes",
+    references: &[],
+    to_step: |call| {
+        let names: &[(&str, &str)] = &[
+            ("user", "user"),
+            ("id", "id"),
+            ("content", "text"),
+            ("batch", "notes"),
+        ];
+        match call.action.as_str() {
+            "anonymous" => Step {
+                op: "list".into(),
+                args: [("user".to_string(), serde_json::Value::Null)]
+                    .into_iter()
+                    .collect(),
+            },
+            other => step(other, call, names),
+        }
+    },
+};
+
 /// referrals: a message sent is a `send` with its body, or its text when it is not JSON; a delivery is a
 /// `deliver` of the messages delivered together, with `cold_start` when the function got a new execution
 /// environment first (ADR 0043); messages are references.

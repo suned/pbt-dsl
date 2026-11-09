@@ -22,9 +22,11 @@ observed effect against the specification, and shrinks any failure to a minimal 
 > ([ADR 0032](docs/adr/0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md),
 > [ADR 0033](docs/adr/0033-graphql-in-the-dsl.md), [ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)).
 > A specification can describe several services that run together, each in a VM of its own
-> ([ADR 0041](docs/adr/0041-run-several-services-together.md)), and services deployed as AWS Lambda
+> ([ADR 0041](docs/adr/0041-run-several-services-together.md)), services deployed as AWS Lambda
 > functions ([ADR 0043](docs/adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md),
-> [ADR 0044](docs/adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)).
+> [ADR 0044](docs/adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)), and infrastructure
+> such as DynamoDB run from its own image beside them, its resources created by a setup program
+> ([ADR 0045](docs/adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)).
 > Read [`AGENTS.md`](AGENTS.md)
 > before contributing, and check [`docs/adr/`](docs/adr/) for what has been decided.
 
@@ -139,8 +141,9 @@ version 2 for `corpus/accounts` ([ADR 0015](docs/adr/0015-syntax-of-the-dsl-vers
 ([ADR 0028](docs/adr/0028-generate-structured-and-invalid-input.md)), resources for `corpus/canvases`
 ([ADR 0030](docs/adr/0030-resources-in-the-dsl.md)), GraphQL for `corpus/projects`
 ([ADR 0033](docs/adr/0033-graphql-in-the-dsl.md)), subscriptions for `corpus/rooms`
-([ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)), and several services for `corpus/shop`
-([ADR 0041](docs/adr/0041-run-several-services-together.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
+([ADR 0034](docs/adr/0034-graphql-subscriptions-in-the-dsl.md)), several services for `corpus/shop`
+([ADR 0041](docs/adr/0041-run-several-services-together.md)), and infrastructure run from its own image for
+`corpus/notes` ([ADR 0045](docs/adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)). The language as it is today is described in [`docs/language.md`](docs/language.md).
 
 ### 4. Protocol adapters
 
@@ -194,7 +197,7 @@ corpus/              reference services with planted bugs, the framework's accep
   fulfilment/        a warehouse fed by an SQS queue (Node, AWS SDK v3), specified in fulfilment.pbt; its bugs need an imitated queue
   shop/              three services that call each other (Node and Python), specified in shop.pbt; its bugs show only across services
   referrals/         two AWS Lambda functions and two services they use (Go, aws-lambda-go), specified in referrals.pbt; its bugs show only on Lambda
-  notes/             notes in DynamoDB, run from DynamoDB Local's image (Node, AWS SDK v3); its bugs need DynamoDB itself, not yet specified
+  notes/             notes in DynamoDB, run from DynamoDB Local's image (Node, AWS SDK v3), specified in notes.pbt; its bugs need DynamoDB itself
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision
@@ -215,6 +218,9 @@ an OCI image ([ADR 0010](docs/adr/0010-package-suts-as-oci-images.md), `devbox r
 each service when there are several ([ADR 0041](docs/adr/0041-run-several-services-together.md)), or as
 ordinary processes (`--no-isolation`, `devbox run test-pbt`). A Lambda function in a VM is served the
 Runtime API by the guest agent ([ADR 0044](docs/adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)).
+A dependency run from its image, such as DynamoDB Local, starts before the services in a VM of its own,
+and its setup program creates its resources before they start
+([ADR 0045](docs/adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)).
 
 ## Development environment
 

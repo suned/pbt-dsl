@@ -104,19 +104,20 @@ does, and `pbt run --no-isolation` serves the Lambda platform to the functions. 
 caught. In VMs (`referrals_vm`), its programs run from a copy of the entry built for Linux, since `bin/`
 holds the host build; the correct variant and `counter-ids`, which needs a new environment, are tested.
 
-`notes` is not yet specified. It is the target for running infrastructure from its own image
+`notes` is specified in `notes.pbt`. It is the target for running infrastructure from its own image
 ([ADR 0045](../docs/adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)): its service
-keeps each user's notes in a DynamoDB table, which a setup program creates under a generated name before
-the service starts, and which another service writes to as well. Every one of its bugs passes a unit test
-that stands in for the table with a dictionary; each shows only against what DynamoDB does: a `PutItem`
-that replaces an item, a `Limit` that ends a page before the last item, a `Limit` counted before a
-filter, or an item without the attributes the service writes. One, `unprocessed-ignored`, needs DynamoDB
-to leave an item of a batch unprocessed, which a local DynamoDB never does and the framework will make as
-a fault; it waits for the record on faults. Its self-check runs DynamoDB Local's host build, which devbox
-installs, starts it once, and gives each case a table of its own through the entry's
-`setup/create.sh`, run with the AWS CLI; a proxy between the service and the table makes the faults.
-DynamoDB Local binds every interface, so the check needs a machine that allows it. Its packages are
-installed as `projects`' are.
+keeps each user's notes in a DynamoDB table, run from DynamoDB Local's image, which a setup program,
+the AWS CLI in an image of its own, creates under a generated name before the service starts, and which
+another service writes to as well. Every one of its bugs passes a unit test that stands in for the table
+with a dictionary; each shows only against what DynamoDB does: a `PutItem` that replaces an item, a `Limit`
+that ends a page before the last item, a `Limit` counted before a filter, or an item without the
+attributes the service writes. One, `unprocessed-ignored`, needs DynamoDB to leave an item of a batch
+unprocessed, which a local DynamoDB never does and the framework will make as a fault; it waits for the
+record on faults, and the acceptance tests leave it out. A dependency run from an image needs a VM, so its
+bugs are caught only in VMs (`notes_vm`). Its self-check runs DynamoDB Local's host build, which devbox
+installs, starts it once, and gives each case a table of its own through the entry's `setup/create.sh`, run
+with the AWS CLI; a proxy between the service and the table makes the faults. DynamoDB Local binds every
+interface, so the check needs a machine that allows it. Its packages are installed as `projects`' are.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

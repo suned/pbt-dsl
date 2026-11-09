@@ -42,7 +42,7 @@ pub enum ItemKind {
     },
     /// `dependency <name> { imitate <imitation> at "<host>:<port>" … }`: infrastructure the service uses,
     /// imitated by the framework (ADR 0038, 0040).
-    Dependency(Dependency),
+    Dependency(Box<Dependency>),
     State {
         name: Ident,
         init: Expr,
@@ -65,17 +65,52 @@ pub enum ItemKind {
     },
 }
 
-/// A `dependency` block (ADR 0038).
+/// A `dependency` block: imitated (ADR 0038), or run from its own image (ADR 0045).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dependency {
     pub name: Ident,
-    /// The imitation, after `imitate`.
-    pub imitation: Ident,
+    /// What plays it: the line at its head and what follows.
+    pub plays: Plays,
     /// Where the service reaches it in a VM, after `at`: `"<host>:<port>"`.
     pub at: Expr,
-    pub entries: Vec<BlockEntry>,
     /// Comments before the closing brace.
     pub trailing: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Plays {
+    /// `imitate <imitation> at …`, then the imitation's settings and resources (ADR 0038).
+    Imitate {
+        imitation: Ident,
+        entries: Vec<BlockEntry>,
+    },
+    /// `run "<image>" at …`, then the entries of a `service` block that say what runs, and a `setup`
+    /// block (ADR 0045).
+    Run {
+        image: Expr,
+        entries: Vec<ServiceEntry>,
+        setup: Option<Setup>,
+    },
+}
+
+/// `setup { … }` in a run dependency: a program run once, before any service starts, which creates the
+/// dependency's resources and writes its outputs (ADR 0045).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setup {
+    pub comments: Vec<String>,
+    pub entries: Vec<ServiceEntry>,
+    /// The `output <name>` lines.
+    pub outputs: Vec<OutputLine>,
+    /// Comments before the closing brace.
+    pub trailing: Vec<String>,
+    pub span: Span,
+}
+
+/// `output <name>` in a `setup` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutputLine {
+    pub comments: Vec<String>,
+    pub name: Ident,
 }
 
 /// `platform <name> { … }` in a `service` block: how the service runs and is reached (ADR 0043).
@@ -239,8 +274,9 @@ pub enum Post {
 pub struct Request {
     pub protocol: Ident,
     pub head: Vec<HeadArg>,
+    /// The service, or a dependency run from an image, which has one address and so no port (ADR 0045).
     pub service: Ident,
-    pub port: Ident,
+    pub port: Option<Ident>,
     pub with: Vec<(Ident, Expr)>,
 }
 
