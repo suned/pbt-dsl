@@ -846,7 +846,7 @@ fn subscription_mistakes() {
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with data {"messageChanged": {"id": any other, "text": body}}"#,
-            "rooms.pbt:103:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other` with `any`; write the value each must have",
+            "rooms.pbt:103:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other`; write the value each must have",
         ),
         (
             "    expect response within 100ms with subscription new s\n",
@@ -908,7 +908,7 @@ fn dependency_mistakes() {
         (
             "imitate sqs at",
             "imitate sns at",
-            "fulfilment.pbt:23:11: error: unknown imitation `sns`; the imitations are `sqs`",
+            "fulfilment.pbt:23:11: error: unknown imitation `sns`; the imitations are `sqs`, `eventbridge`",
         ),
         (
             "imitate sqs at \"sqs.test:80\"",
@@ -1091,7 +1091,7 @@ fn lambda_mistakes() {
         (
             "    url public\n",
             "    memory = 128\n    url public\n",
-            "referrals.pbt:12:5: error: `memory` is neither a setting nor a kind of resource of `lambda`; its settings are `timeout`, `handler` and `region`, and its resources `url` and `event_source`",
+            "referrals.pbt:12:5: error: `memory` is neither a setting nor a kind of resource of `lambda`; its settings are `timeout`, `handler`, `region`, `maximum_retry_attempts`, `maximum_event_age` and `on_failure`, and its resources `url` and `event_source`",
         ),
         (
             "url public",
@@ -1228,6 +1228,84 @@ fn run_dependency_mistakes() {
         let got = got.lines().next().expect("an error").to_string();
         if got != first_line {
             wrong.push(format!("{to:?}:\n  {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const LOYALTY: &str = include_str!("../../../corpus/loyalty/loyalty.pbt");
+
+/// Rules, targets and asynchronous invocation (ADR 0047): the first error after replacing `from` with `to` in
+/// loyalty.pbt ends with the message given.
+#[test]
+fn eventbridge_mistakes() {
+    Spec::parse("loyalty.pbt", LOYALTY).unwrap();
+    let mut wrong = Vec::new();
+    for (from, to, message) in [
+        (
+            "    bus = shop\n    pattern = {\"source\"",
+            "    bus = shopp\n    pattern = {\"source\"",
+            "error: `shopp` is not a bus of `eventbridge`; its buses are `shop`",
+        ),
+        (
+            "{\"prefix\": \"carrier.\"}",
+            "{\"prefx\": \"carrier.\"}",
+            "error: the rule `parcels`: the pattern at `source`: `prefx` is not an operator of EventBridge's patterns; they are `prefix`, `suffix`, `equals-ignore-case`, `wildcard`, `anything-but`, `numeric`, `exists` and `cidr`",
+        ),
+        (
+            "[\">=\", 100]",
+            "[\">=\", 100, \"<\"]",
+            "error: the rule `outcomes`: the pattern at `detail` at `total`: `numeric` takes one or two comparisons, such as `[\">=\", 100]` or `[\">\", 0, \"<=\", 5]`",
+        ),
+        (
+            "queue = sqs.inbox",
+            "queue = sqs.inboxx",
+            "error: `inboxx` is not a queue of `sqs`; its queues are `inbox` and `loyalty_failed`",
+        ),
+        (
+            "queue = sqs.inbox",
+            "queue = eventbridge.shop",
+            "error: this names a queue of a dependency imitated by `sqs`, but `eventbridge` is imitated by `eventbridge`",
+        ),
+        (
+            "function = loyalty",
+            "function = ledger",
+            "error: `ledger` runs on `server`; only a function, a service on `lambda`, is invoked by a target",
+        ),
+        (
+            "    queue = sqs.inbox\n",
+            "    queue = sqs.inbox\n    function = loyalty\n",
+            "error: the target `inbox` sends to exactly one of a `queue`, such as `queue = sqs.inbox`, or a `function`, such as `function = loyalty`",
+        ),
+        (
+            "    input_template = \"\"\"{\"order\": <order>, \"parcel\": <parcel>}\"\"\"\n",
+            "",
+            "error: the target `inbox`: `input_paths` needs an `input_template`",
+        ),
+        (
+            "maximum_retry_attempts = 2",
+            "maximum_retry_attempts = 3",
+            "error: `maximum_retry_attempts` is 0, 1 or 2, as Lambda's is",
+        ),
+        (
+            "on_failure = sqs.loyalty_failed",
+            "on_failure = sqs.failed",
+            "error: `failed` is not a queue of `sqs`; its queues are `inbox` and `loyalty_failed`",
+        ),
+        (
+            "expect eventbridge put new r to",
+            "expect eventbridge put r to",
+            "error: the event is created by the call, so it is named with `new`, such as `new e` (ADR 0047)",
+        ),
+    ] {
+        assert!(LOYALTY.contains(from), "{from:?} is not in loyalty.pbt");
+        let lines: Vec<String> = errors_in("loyalty.pbt", LOYALTY, from, to)
+            .lines()
+            .filter(|l| l.starts_with("loyalty.pbt:"))
+            .map(String::from)
+            .collect();
+        if !lines.first().is_some_and(|l| l.ends_with(message)) {
+            wrong.push(format!("{to:?}:\n  {}", lines.join("\n  ")));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

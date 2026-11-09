@@ -145,6 +145,12 @@ pub struct LambdaConfig {
     /// The name of the function's URL, if it has one.
     pub url: Option<String>,
     pub event_sources: Vec<EventSourceConfig>,
+    /// Asynchronous invocation, as Lambda's event invoke configuration has it (ADR 0047): how many times a
+    /// failed invocation is retried, how old an event may grow, and the dependency and queue an event that
+    /// failed for good goes to.
+    pub maximum_retry_attempts: u32,
+    pub maximum_event_age: std::time::Duration,
+    pub on_failure: Option<(String, String)>,
 }
 
 /// An SQS event source of a function (ADR 0043): the platform's poller reads a queue of an imitated
@@ -164,6 +170,8 @@ pub struct EventSourceConfig {
 impl LambdaConfig {
     pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     pub const DEFAULT_REGION: &str = "eu-west-1";
+    pub const DEFAULT_RETRY_ATTEMPTS: u32 = 2;
+    pub const DEFAULT_EVENT_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 }
 
 /// A string in `command` or `env`, which may refer to ports by name.
@@ -394,6 +402,8 @@ pub enum EffectDefKind {
         observation: String,
         resource: Option<String>,
         fields: Vec<(String, Expr)>,
+        /// The parts of the head that name what the call created with `new`, and the names (ADR 0047).
+        binds: Vec<(String, String)>,
     },
 }
 
@@ -544,6 +554,9 @@ struct Checker {
     /// The type of each output read in an expression, by `<dependency>.<output>`: whatever JSON value the
     /// setup writes, one type for every use.
     output_types: BTreeMap<String, Ty>,
+    /// Settings that name a resource of another dependency or a function (ADR 0047), checked once every
+    /// dependency and service is known: what they must be, the value, and where.
+    references: Vec<(pbt_imitation::Type, String, Span)>,
     /// Values ranged over or tested with `in` before their kind of collection was known, with the type of
     /// their keys or elements.
     collections: Vec<(Ty, Ty)>,
@@ -665,6 +678,50 @@ fn inline(p: &Param) -> Option<&[Source]> {
 }
 
 /// A protocol's settings, with the defaults for those `values` does not give.
+/// The plural of a kind of resource, for messages: `queues`, `buses`.
+fn plural(kind: &str) -> String {
+    if kind.ends_with('s') {
+        format!("{kind}es")
+    } else {
+        format!("{kind}s")
+    }
+}
+
+/// A JSON value written out in a setting, such as an EventBridge rule's pattern (ADR 0047): text, numbers,
+/// booleans, `null`, lists and objects, without names or interpolation.
+fn literal_json(e: &Expr) -> Option<pbt_imitation::Val> {
+    use pbt_imitation::Val;
+    Some(match &e.kind {
+        ExprKind::Str(parts) => match parts.as_slice() {
+            [] => Val::Text(String::new()),
+            [StrPart::Lit(s)] => Val::Text(s.clone()),
+            _ => return None,
+        },
+        ExprKind::Raw { text, .. } => Val::Text(text.clone()),
+        ExprKind::Num(n) => Val::Int(*n),
+        ExprKind::Neg(inner) => match &inner.kind {
+            ExprKind::Num(n) => Val::Int(-*n),
+            _ => return None,
+        },
+        ExprKind::Bool(b) => Val::Bool(*b),
+        ExprKind::Null => Val::Null,
+        ExprKind::List { items, rest: false } => {
+            Val::List(items.iter().map(literal_json).collect::<Option<_>>()?)
+        }
+        ExprKind::Object {
+            spread: None,
+            fields,
+            rest: false,
+        } => Val::Object(
+            fields
+                .iter()
+                .map(|f| Some((f.key.clone(), literal_json(&f.value)?)))
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    })
+}
+
 fn with_defaults(decl: &Declaration, mut values: BTreeMap<String, String>) -> Settings {
     for s in &decl.settings {
         if let Some(d) = &s.default {
@@ -1064,6 +1121,7 @@ impl Checker {
                 services.push((config, name.span.clone()));
             }
         }
+        self.check_references();
 
         // States, then `random` definitions, then actions: each needs the types of the ones before.
         let mut states = Vec::new();
@@ -1698,6 +1756,9 @@ impl Checker {
             region: LambdaConfig::DEFAULT_REGION.to_string(),
             url: None,
             event_sources: Vec::new(),
+            maximum_retry_attempts: LambdaConfig::DEFAULT_RETRY_ATTEMPTS,
+            maximum_event_age: LambdaConfig::DEFAULT_EVENT_AGE,
+            on_failure: None,
         };
         let mut seen: Vec<&str> = Vec::new();
         for entry in &p.entries {
@@ -1735,10 +1796,49 @@ impl Checker {
                                 config.region = r;
                             }
                         }
+                        "maximum_retry_attempts" => match line.value.kind {
+                            ExprKind::Num(n) if (0..=2).contains(&n) => {
+                                config.maximum_retry_attempts = n as u32;
+                            }
+                            _ => self.error(
+                                line.value.span.clone(),
+                                "`maximum_retry_attempts` is 0, 1 or 2, as Lambda's is",
+                            ),
+                        },
+                        "maximum_event_age" => match line.value.kind {
+                            ExprKind::Duration(n, unit)
+                                if (60_000..=21_600_000).contains(&(n * unit.millis())) =>
+                            {
+                                config.maximum_event_age =
+                                    std::time::Duration::from_millis(n * unit.millis());
+                            }
+                            _ => self.error(
+                                line.value.span.clone(),
+                                "`maximum_event_age` is a duration from `1m` to `6h`, as Lambda's is",
+                            ),
+                        },
+                        "on_failure" => match &line.value.kind {
+                            ExprKind::Read(d, q) => {
+                                let ty = pbt_imitation::Type::Reference {
+                                    imitation: "sqs",
+                                    kind: "queue",
+                                };
+                                self.references.push((
+                                    ty,
+                                    format!("{}.{}", d.name, q.name),
+                                    line.value.span.clone(),
+                                ));
+                                config.on_failure = Some((d.name.clone(), q.name.clone()));
+                            }
+                            _ => self.error(
+                                line.value.span.clone(),
+                                "`on_failure` names a queue of an imitated SQS dependency, such as `sqs.failed`",
+                            ),
+                        },
                         _ => self.error(
                             line.name.span.clone(),
                             format!(
-                                "`{key}` is neither a setting nor a kind of resource of `lambda`; its settings are `timeout`, `handler` and `region`, and its resources `url` and `event_source`"
+                                "`{key}` is neither a setting nor a kind of resource of `lambda`; its settings are `timeout`, `handler`, `region`, `maximum_retry_attempts`, `maximum_event_age` and `on_failure`, and its resources `url` and `event_source`"
                             ),
                         ),
                     }
@@ -3499,6 +3599,8 @@ impl Checker {
         let (host, port) = self.dependency_at(&d.at, "\"sqs.test:80\"")?;
         let mut lines = Vec::new();
         let mut resources = Vec::new();
+        // Settings that name another resource of this dependency, checked once all of them are known.
+        let mut internal: Vec<(&str, String, Span)> = Vec::new();
         for entry in entries {
             match entry {
                 BlockEntry::Setting(line) => lines.push(line),
@@ -3541,12 +3643,42 @@ impl Checker {
                     let lines: Vec<&SettingLine> = r.settings.iter().collect();
                     let settings =
                         self.imitation_settings(&kind.settings, &lines, &what, &r.name.span);
+                    for line in &lines {
+                        if let Some(s) = kind.settings.iter().find(|s| s.name == line.name.name)
+                            && let pbt_imitation::Type::Resource(of) = s.ty
+                            && let ExprKind::Name(n) = &line.value.kind
+                        {
+                            internal.push((of, n.clone(), line.value.span.clone()));
+                        }
+                    }
                     resources.push(pbt_imitation::Resource {
                         kind: kind.name.to_string(),
                         name: r.name.name.clone(),
                         settings,
                     });
                 }
+            }
+        }
+        for (kind, named, span) in internal {
+            if !resources
+                .iter()
+                .any(|r: &pbt_imitation::Resource| r.kind == kind && r.name == named)
+            {
+                let known = protocol::names(
+                    resources
+                        .iter()
+                        .filter(|r| r.kind == kind)
+                        .map(|r| r.name.as_str()),
+                );
+                self.error(
+                    span,
+                    format!(
+                        "`{named}` is not a {kind} of `{}`; its {} are {known}",
+                        name.name,
+                        plural(kind)
+                    ),
+                );
+                return None;
             }
         }
         let what = format!("`{}`", decl.name);
@@ -3660,6 +3792,64 @@ impl Checker {
         })
     }
 
+    /// Checks every setting that names a resource of another dependency or a function (ADR 0047), now that
+    /// every dependency and service is known.
+    fn check_references(&mut self) {
+        use pbt_imitation::Type;
+        for (ty, named, span) in std::mem::take(&mut self.references) {
+            match ty {
+                Type::Reference { imitation, kind } => {
+                    let (d, r) = named
+                        .split_once('.')
+                        .expect("written `<dependency>.<resource>`");
+                    let Some(def) = self.dependencies.iter().find(|x| x.name == d) else {
+                        if !self.dependency_names.iter().any(|n| n == d) {
+                            let known =
+                                protocol::names(self.dependency_names.iter().map(String::as_str));
+                            self.error(
+                                span,
+                                format!("`{d}` is not a dependency; the dependencies are {known}"),
+                            );
+                        }
+                        continue;
+                    };
+                    if def.imitation != imitation {
+                        let message = format!(
+                            "this names a {kind} of a dependency imitated by `{imitation}`, but `{d}` is imitated by `{}`",
+                            def.imitation
+                        );
+                        self.error(span, message);
+                    } else if !def.resources.iter().any(|x| x.kind == kind && x.name == r) {
+                        let known = protocol::names(
+                            def.resources
+                                .iter()
+                                .filter(|x| x.kind == kind)
+                                .map(|x| x.name.as_str()),
+                        );
+                        self.error(
+                            span,
+                            format!(
+                                "`{r}` is not a {kind} of `{d}`; its {} are {known}",
+                                plural(kind)
+                            ),
+                        );
+                    }
+                }
+                Type::Function if !self.functions.contains(&named) => {
+                    let message = if self.services.iter().any(|(n, _)| *n == named) {
+                        format!(
+                            "`{named}` runs on `server`; only a function, a service on `lambda`, is invoked by a target"
+                        )
+                    } else {
+                        format!("`{named}` is not a service")
+                    };
+                    self.error(span, message);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// The settings `lines` give, each a literal of its declared type, and the defaults of those they do
     /// not. `what` names their owner, which `span` points at, for messages.
     fn imitation_settings(
@@ -3688,6 +3878,21 @@ impl Checker {
                 continue;
             }
             let value = match (setting.ty, &line.value.kind) {
+                (Type::Json, _) => literal_json(&line.value),
+                (Type::Text, ExprKind::Raw { text, .. }) => Some(Val::Text(text.clone())),
+                (Type::Reference { .. }, ExprKind::Read(d, r)) => {
+                    let named = format!("{}.{}", d.name, r.name);
+                    self.references
+                        .push((setting.ty, named.clone(), line.value.span.clone()));
+                    Some(Val::Text(named))
+                }
+                (Type::Function, ExprKind::Name(n)) => {
+                    self.references
+                        .push((setting.ty, n.clone(), line.value.span.clone()));
+                    Some(Val::Text(n.clone()))
+                }
+                // Checked against the dependency's resources once its block is.
+                (Type::Resource(_), ExprKind::Name(n)) => Some(Val::Text(n.clone())),
                 (Type::Bool, ExprKind::Bool(b)) => Some(Val::Bool(*b)),
                 (Type::Integer, ExprKind::Num(n)) => Some(Val::Int(*n)),
                 (Type::Duration, ExprKind::Duration(n, unit)) => {
@@ -3702,10 +3907,18 @@ impl Checker {
             };
             let Some(value) = value else {
                 let want = match setting.ty {
-                    Type::Bool => "`true` or `false`",
-                    Type::Integer => "an integer",
-                    Type::Duration => "a duration, such as `30s`",
-                    _ => "text, without `{…}`",
+                    Type::Bool => "`true` or `false`".to_string(),
+                    Type::Integer => "an integer".to_string(),
+                    Type::Duration => "a duration, such as `30s`".to_string(),
+                    Type::Json => "a JSON value written out, without names or `{…}`".to_string(),
+                    Type::Reference { kind, .. } => {
+                        format!("a {kind} of a dependency, such as `sqs.inbox`")
+                    }
+                    Type::Function => {
+                        "a service on `lambda`, by its name, such as `loyalty`".to_string()
+                    }
+                    Type::Resource(kind) => format!("a {kind} of this dependency, by its name"),
+                    _ => "text, without `{…}`".to_string(),
                 };
                 self.error(line.value.span.clone(), format!("`{key}` is {want}"));
                 continue;
@@ -3736,7 +3949,8 @@ impl Checker {
             Type::Text => Ty::Text,
             Type::Duration => Ty::Duration,
             Type::Handle => Ty::Handle,
-            Type::Body => self.fresh(),
+            Type::Body | Type::Json => self.fresh(),
+            Type::Reference { .. } | Type::Function | Type::Resource(_) => Ty::Text,
         }
     }
 
@@ -4070,7 +4284,16 @@ impl Checker {
         bound: &mut Vec<(String, Ty, Span)>,
     ) -> Option<EffectDefKind> {
         use pbt_imitation::Part;
-        let (dep, decl, resource) = self.dependency_of(op)?;
+        let Some((dep, decl, resource)) = self.dependency_of(op) else {
+            // What the line names with `new` is still defined, so that a mistake in the dependency is
+            // reported once, and not again wherever the name is used.
+            for e in &op.head {
+                if let ExprKind::New(id) = &e.kind {
+                    bound.push((id.name.clone(), Ty::Handle, id.span.clone()));
+                }
+            }
+            return None;
+        };
         let Some(od) = decl.observation(&op.name.name) else {
             self.error(
                 op.name.span.clone(),
@@ -4085,7 +4308,23 @@ impl Checker {
         };
         let start = bound.len();
         let mut fields = Vec::new();
-        if op.head.len() != od.head.len() {
+        let mut binds = Vec::new();
+        let mut news = Vec::new();
+        // A part that binds may be left out, when the line does not name what the call created (ADR 0047).
+        let named_parts = od
+            .head
+            .iter()
+            .filter(|p| !matches!(p, Part::Binds { .. }))
+            .count();
+        let head: Vec<&Part> = if op.head.len() == od.head.len() {
+            od.head.iter().collect()
+        } else {
+            od.head
+                .iter()
+                .filter(|p| !matches!(p, Part::Binds { .. }))
+                .collect()
+        };
+        if op.head.len() != od.head.len() && op.head.len() != named_parts {
             self.error(
                 op.name.span.clone(),
                 format!(
@@ -4108,14 +4347,26 @@ impl Checker {
             );
             return None;
         }
-        for (part, e) in od.head.iter().zip(&op.head) {
+        for (part, e) in head.into_iter().zip(&op.head) {
             match part {
                 Part::Word(w) => {
                     if !matches!(&e.kind, ExprKind::Name(n) if n == w) {
                         self.error(e.span.clone(), format!("expected `{w}`"));
                     }
                 }
-                Part::Slot { name, ty } | Part::Binds { name, ty } => {
+                Part::Binds { name, .. } => match &e.kind {
+                    ExprKind::New(id) => {
+                        binds.push((name.to_string(), id.name.clone()));
+                        news.push((id.name.clone(), Ty::Handle, id.span.clone()));
+                    }
+                    _ => self.error(
+                        e.span.clone(),
+                        format!(
+                            "the {name} is created by the call, so it is named with `new`, such as `new e` (ADR 0047)"
+                        ),
+                    ),
+                },
+                Part::Slot { name, ty } => {
                     self.imitation_value(*ty, e, scope, &format!("`{name}`"));
                     fields.push((name.to_string(), e.clone()));
                 }
@@ -4159,11 +4410,13 @@ impl Checker {
             );
             return None;
         }
+        bound.extend(news);
         Some(EffectDefKind::Dependency {
             dependency: dep.name.clone(),
             observation: od.name.to_string(),
             resource,
             fields,
+            binds,
         })
     }
 
@@ -4928,7 +5181,7 @@ impl Checker {
             self.error(
                 span.clone(),
                 format!(
-                    "a line in a `for each` block stands for several lines, so it cannot bind `{n}` with `any`; write the value each must have"
+                    "a line in a `for each` block stands for several lines, so it cannot bind `{n}`; write the value each must have"
                 ),
             );
         } else if matches!(e.kind, EffectKind::Event { .. } | EffectKind::End { .. })

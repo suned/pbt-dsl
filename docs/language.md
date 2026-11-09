@@ -129,6 +129,9 @@ in:
   | `region = "<text>"` | `AWS_REGION` | `"eu-west-1"` |
   | `url <name>` | a function URL, at most one; requests reach it as `to api.public`, and other services as `"{api.public}"` | none |
   | `event_source <name> { … }` | an SQS event source: `queue`, a queue of an imitated dependency, as `sqs.events` (required); `batch_size`, the most messages in one invocation, 1 to 10 (`10`); `report_batch_item_failures`, whether the function reports the messages it could not apply (`false`) | none |
+  | `maximum_retry_attempts = <n>` | how many times a failed asynchronous invocation is retried, 0 to 2 | `2` |
+  | `maximum_event_age = <duration>` | how long an event may wait for an asynchronous invocation, `1m` to `6h` | `6h` |
+  | `on_failure = <dependency>.<queue>` | an SQS queue an event that failed for good is sent to, as an invocation record | none |
 
   A function has one execution environment, which handles one invocation at a time. It is ready once its
   program first asks for an invocation; one that reports an initialisation error or exits first stops the
@@ -151,7 +154,15 @@ in:
   report shows it on the step's line as `(new environment)`. An invocation stopped at its timeout during a
   step is told with what was observed, as ``(`events` was stopped at its timeout of 2s)``.
 
-  A function needs a `url` or an `event_source`. In a VM, the guest agent serves the program the Runtime
+  A function that an EventBridge target names is invoked asynchronously (see [EventBridge](#eventbridge)):
+  the platform holds each event the target sends it, and `do eventbridge deliver e to eventbridge.<target>`
+  invokes the function with one. An invocation that fails is retried a minute later, and the next two
+  minutes after that, on the service's clock, up to `maximum_retry_attempts`; an event that has failed for
+  good, or waited longer than `maximum_event_age`, goes to `on_failure` as Lambda's invocation record, with
+  the event as its `requestPayload`. Which ready event comes next, and whether one already handled comes
+  again, as Lambda may invoke a function twice with one event, are choices.
+
+  A function needs a `url`, an `event_source`, or a target that names it. In a VM, the guest agent serves the program the Runtime
   API inside the VM, which is saved once the program first asks for an invocation, so that every test case
   starts from the initialised environment; a new environment is the program started again in its VM,
   with `/tmp` emptied, which is not an effect. Another service reaches a function URL at the function's
@@ -960,6 +971,19 @@ action placement(m from one of placed_order) {
   the service saw fail are one call, and no imitation makes a call fail yet. Fields it leaves out are not
   checked. Every call needs a line and every line a call, among all the actions of the step, or it is an
   `effect` violation. It may stand in a `for each` block, and cannot bind with `any`.
+- **`new <name>` in an effect line's head**, where the observation names what the call created, such as
+  `expect eventbridge put new e to eventbridge.shop with …`, binds its handle for the rule's `afterwards`
+  lines, so that what one service sends can be delivered to another
+  ([ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)). It is taken from the first
+  call of the step the line describes that no other such line took. A call the infrastructure refused
+  still matches, and its handle is never delivered. A line in a `for each` block cannot bind. The slot may
+  be left out, as in `expect eventbridge put to eventbridge.shop with …`.
+- **Routing between dependencies.** A resource may send what it gets to a resource of another dependency,
+  as an EventBridge rule's target sends events to an SQS queue, or to a function, which its platform
+  invokes. What the service or an action put in during a step is routed at the start of the next one, and
+  what the target makes of it keeps its handle: an event `e` routed to a queue is delivered with
+  `do sqs deliver e from sqs.inbox`. Two copies of one thing in one queue are two deliveries of the same
+  handle, as a message delivered again is.
 - **`<dependency>.<resource>`** is what the dependency holds of a resource, read as it is once the step
   has ended, in rules, `expect` lines and invariants.
 - **A handle**, such as a message, is a value of its own kind: it can be compared, kept in the state and
@@ -990,6 +1014,63 @@ deleted is delivered again (standard queues only, and always when nothing else i
 more come with it, up to ten; those beyond what a receive asks for come with the next. A FIFO queue delivers each group in order, with one batch of a group in flight at a time, and
 drops a message whose deduplication id it has seen within five minutes. Faults, message attributes,
 dead-letter queues and SNS are not imitated yet.
+
+### EventBridge
+
+`imitate eventbridge` is Amazon EventBridge over the AWS JSON 1.1 protocol that current AWS SDKs use, found
+through `AWS_ENDPOINT_URL_EVENTBRIDGE`: `PutEvents`, with any credentials
+([ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)). Rules and targets are written
+as the deployment declares them, such as Terraform's `aws_cloudwatch_event_rule` and
+`aws_cloudwatch_event_target`.
+
+```text
+dependency eventbridge {
+  imitate eventbridge at "events.test:80"
+  bus shop
+
+  rule parcels {
+    bus = shop
+    pattern = {"source": [{"prefix": "carrier."}], "detail-type": ["ParcelDelivered"]}
+  }
+
+  target inbox {
+    rule = parcels
+    queue = sqs.inbox
+    input_paths = {"order": "$.detail.order", "parcel": "$.detail.parcel"}
+    input_template = """{"order": <order>, "parcel": <parcel>}"""
+  }
+
+  target loyalty {
+    rule = parcels
+    function = loyalty
+  }
+}
+```
+
+| | |
+|---|---|
+| Settings | `account` (`"000000000000"`), `region` (`"eu-west-1"`) |
+| Resource `bus` | `name` (the resource's); there is no `default` bus unless declared |
+| Resource `rule` | `bus`, a bus of the dependency (required); `pattern`, an EventBridge event pattern as JSON (required) |
+| Resource `target` | `rule` (required); exactly one of `queue`, an SQS queue of another dependency, and `function`, a service on `lambda`; `group`, a FIFO queue's message group; at most one of `input` (a constant JSON value), `input_path` (a JSONPath, such as `"$.detail"`), and `input_paths` with `input_template`; without them the target gets the event's envelope |
+| `do eventbridge put new <event> to <dependency>.<bus> with source <text>, detail_type <text>, detail <object>[, resources <list>]` | another service puts an event |
+| `do eventbridge deliver <event> to <dependency>.<target>` | for a target that names a function, its platform invokes it with the event; result field `succeeded`: whether the invocation returned without an error or a timeout |
+| `expect eventbridge put [new <event>] to <dependency>.<bus> [with source <text>, detail_type <text>, detail <value>, resources <list>]` | the service put an event, alone or with others in one call |
+| `eventbridge.<bus>` | the events the bus accepted, oldest first, each as `{"source": …, "detail-type": …, "detail": …}`; of a rule, those it matched; of a target, those it was sent |
+
+A pattern means what it means to AWS, in the whole of its language: values, `prefix`, `suffix`,
+`equals-ignore-case`, `wildcard`, `anything-but`, `numeric`, `exists`, `cidr` and `$or`; `pbt check`
+reports one AWS would refuse. An event's envelope has `version`, `id`, `detail-type`, `source`, `account`,
+`time` (the service's clock when it was put), `region`, `resources` and `detail`. A target that names a
+queue sends the queue a message whose body is what its input makes of the event, with the event's `id` as
+its deduplication id.
+
+`PutEvents` takes at most ten entries and 256 KiB, and refuses a larger call as a whole; an entry without
+`Source`, `DetailType` or `Detail`, with a `Detail` that is not a JSON object, or for a bus that is not
+declared, fails on its own, listed in `Entries` with its `ErrorCode`. Routing's choices: whether an event
+waits for a later step, in which order the events routed together reach their targets, and whether a target
+gets an event twice. Scheduled rules, other targets, a target's retry policy and dead-letter queue,
+archives and faults are not imitated.
 
 ## Infrastructure run from an image
 
@@ -1065,7 +1146,7 @@ action write_elsewhere(user from users, id from ids, content from texts) {
 |---|---|
 | Values | text `"…"` with `{…}` interpolation; text `"""…"""` without escapes or interpolation, which may span lines and loses the indentation its lines have in common (a first and a last line that are blank are dropped); integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
 | Names | arguments, bound values, states, and `now` |
-| Infrastructure | `sqs.shipments`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)); `dynamodb.table`: an output of a run dependency's setup (see [Infrastructure run from an image](#infrastructure-run-from-an-image)) |
+| Infrastructure | `sqs.shipments`, `eventbridge.shop`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)); `dynamodb.table`: an output of a run dependency's setup (see [Infrastructure run from an image](#infrastructure-run-from-an-image)) |
 | Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Conversion | `seconds(d)`, `unix_seconds(t)` (see [Time](#time)) |

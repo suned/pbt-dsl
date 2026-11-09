@@ -1,0 +1,10 @@
+[package]
+name = "pbt-eventbridge"
+description = "Amazon EventBridge, imitated over the AWS JSON 1.1 protocol, routing to other imitations through pbt-imitation only (ADR 0047)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pbt-imitation = { path = "../pbt-imitation" }
+serde_json = "1"

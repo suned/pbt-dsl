@@ -12,6 +12,7 @@ pbt-runner.workspace = true
 pbt-lambda = { path = "../pbt-lambda" }
 pbt-imitation = { path = "../pbt-imitation" }
 pbt-sqs = { path = "../pbt-sqs" }
+pbt-eventbridge = { path = "../pbt-eventbridge" }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Tests whether text is a value of `text matching /…/` (ADR 0028).
 regex = "1"

@@ -200,6 +200,15 @@ starting points, not recommendations.
   shrinker still cover only a few small spans after a deletion. Open: whether shrinking should rewrite later `earlier` choices to keep
   pointing at the same values when it deletes a step, as `one of` keeps its order
   ([ADR 0023](adr/0023-draw-one-of-in-the-order-values-entered-the-state.md)).
+- **Shrinking routed deliveries.** What one dependency routes to another (ADR 0047) is routed at the start
+  of the next step, with choices of its own, and a delivery from the target names what was routed by its
+  handle. Deleting a step changes which events are routed together and which handle a delivery picks, so
+  the shrinker can stop at a local minimum: `loyalty`'s `count-not-set` is sometimes shrunk to six steps
+  where four suffice, with a carrier's event delivered in a batch with others rather than alone and twice,
+  and `award-per-delivery` to nine where seven suffice.
+  Undecided: whether routing's choices should be drawn per event rather than per step, and whether a
+  delivery should name what it picks by something more stable than its position among those ready.
+
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that
   [ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) requires, and how to replay a

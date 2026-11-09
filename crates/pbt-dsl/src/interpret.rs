@@ -23,6 +23,7 @@ use crate::random;
 use crate::sessions::{Event, Opening, Sessions};
 use crate::syntax::{BinOp, Binder, Expr, ExprKind, Form, NOW, StrPart};
 use crate::value::{self, Value};
+use pbt_imitation::Performed;
 use pbt_imitation::{Chooser, Instance, Refusal, Val};
 
 /// The time every test case starts at: 2030-01-01 00:00:00 UTC, in milliseconds (ADR 0020).
@@ -50,6 +51,9 @@ pub struct Call {
     /// For a request to a function URL, whether the function starts a new execution environment first,
     /// as Lambda may before any invocation (ADR 0043).
     pub new_environment: bool,
+    /// The choices the imitations made routing what they held for others at the start of the step
+    /// (ADR 0047), which they make again when the step runs.
+    pub routing: Vec<u64>,
 }
 
 /// A delivery an imitation chose when the step was drawn (ADR 0038): the choices it made, which it makes
@@ -106,6 +110,8 @@ pub struct Model {
     opened_by: Vec<(Value, String)>,
     /// Each imitated dependency's state after the last step, by the dependency's index (ADR 0038).
     infra: Vec<Box<dyn Instance>>,
+    /// What the framework keeps for routing between the dependencies after the last step (ADR 0047).
+    routing: infra::Routing,
 }
 
 /// An action's event lines, open while later actions run (ADR 0036), with the names they see as the action
@@ -271,6 +277,14 @@ impl Chooser for Replay<'_> {
     }
 }
 
+/// The calls the service made to the dependencies during a step, by the dependency's index, and those a
+/// line that names what the call created has taken (ADR 0047).
+#[derive(Default)]
+struct StepCalls {
+    observed: Vec<(usize, pbt_imitation::Observed)>,
+    claimed: Vec<usize>,
+}
+
 /// A call the specification expects the service to have made to a dependency (ADR 0038): an effect line,
 /// with its values.
 #[derive(Debug, Clone)]
@@ -279,6 +293,8 @@ struct ExpectedCall {
     observation: String,
     resource: Option<String>,
     fields: Vec<(String, Value)>,
+    /// The parts of the observation's head that name what the call created, and the names (ADR 0047).
+    binds: Vec<(String, String)>,
     shown: String,
 }
 
@@ -364,6 +380,8 @@ pub struct InfraStep {
     pub binds: Vec<(String, Value)>,
     /// For a delivery, the result fields of each thing delivered, in order.
     pub results: Vec<Vec<(String, Value)>>,
+    /// What the framework keeps for routing between the dependencies, once the step has ended (ADR 0047).
+    pub routing: infra::Routing,
 }
 
 /// Sets every service's clock (ADR 0020, 0041).
@@ -625,7 +643,7 @@ impl Spec {
         if self.program.dependencies.is_empty() {
             return Ok(None);
         }
-        Infra::start(&self.program.dependencies).map(Some)
+        Infra::start(&self.program.dependencies, self.initial_routing()).map(Some)
     }
 
     /// Where the service reaches each dependency without isolation: where its imitation listens.
@@ -1926,8 +1944,12 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
             observation,
             resource,
             fields,
+            binds,
         } => {
             let mut s = format!("{dependency} {observation}");
+            for (_, name) in binds {
+                s.push_str(&format!(" new {name}"));
+            }
             if let Some(r) = resource {
                 s.push_str(&format!(" on {r}"));
             }
@@ -1959,6 +1981,7 @@ fn expected_call(def: &EffectDef, env: &Env) -> Result<ExpectedCall, EvalError> 
         observation,
         resource,
         fields,
+        binds,
     } = &def.kind
     else {
         unreachable!("a line about a dependency")
@@ -1972,6 +1995,7 @@ fn expected_call(def: &EffectDef, env: &Env) -> Result<ExpectedCall, EvalError> 
         observation: observation.clone(),
         resource: resource.clone(),
         fields: values,
+        binds: binds.clone(),
         shown: show_def(def, env)?,
     })
 }
@@ -2089,6 +2113,7 @@ impl StateMachine for Spec {
         }
         Model {
             infra,
+            routing: self.initial_routing(),
             state,
             drawn: vec![Vec::new(); self.program.randoms.len()],
             members,
@@ -2111,12 +2136,20 @@ impl StateMachine for Spec {
         // actions, and one that is not ready gives way to the next that is, so that what a choice means does
         // not depend on the state.
         let actions = &self.program.actions;
+        let Value::Time(now) = model.state[NOW] else {
+            unreachable!("checked: `now` is a time")
+        };
+        // What the dependencies hold for others reaches it first (ADR 0047).
+        let (routed, routing, routing_choices) = self.routed(model, c, now);
         let ready = |i: usize| {
             // What a dependency delivers is its pick, when its contract allows a delivery (ADR 0038).
             if let Some(op) = &actions[i].operation
                 && op.delivers.is_some()
             {
-                return model.infra[self.dependency_index(&op.dependency)]
+                if let Some(function) = self.function_target(op) {
+                    return routing.queues[function].ready(now);
+                }
+                return routed[self.dependency_index(&op.dependency)]
                     .ready(&op.operation, &op.resource);
             }
             actions[i]
@@ -2129,15 +2162,14 @@ impl StateMachine for Spec {
             .map(|i| (first + i) % actions.len())
             .find(|&i| ready(i))?;
         let action = &self.program.actions[index];
-        let Value::Time(now) = model.state[NOW] else {
-            unreachable!("checked: `now` is a time")
-        };
         if action
             .operation
             .as_ref()
             .is_some_and(|op| op.delivers.is_some())
         {
-            return Some(self.delivery(model, index, c, now));
+            let mut call = self.delivery(model, &routed, &routing, index, c, now);
+            call.routing = routing_choices;
+            return Some(call);
         }
         let draw_args = |c: &mut Choices| -> Vec<(String, Value)> {
             action
@@ -2155,7 +2187,7 @@ impl StateMachine for Spec {
         // other values are drawn (ADR 0038).
         if let Some(op) = &action.operation {
             let mut attempts = 0;
-            while let Err(refused) = self.try_operation(model, op, &args, now) {
+            while let Err(refused) = self.try_operation(&routed, op, &args, now) {
                 attempts += 1;
                 if attempts == REFUSED_ATTEMPTS {
                     spec_error(
@@ -2176,6 +2208,7 @@ impl StateMachine for Spec {
             .as_ref()
             .is_some_and(|r| self.is_function(service_of(&r.port)))
             && c.draw(1) == 1;
+        let routing = routing_choices;
         Some(Call {
             action: action.name.clone(),
             args,
@@ -2183,6 +2216,7 @@ impl StateMachine for Spec {
             now,
             delivery: None,
             new_environment,
+            routing,
         })
     }
 
@@ -2834,6 +2868,7 @@ impl Spec {
         call: &Call,
         response: &Response,
         calls: &mut Vec<ExpectedCall>,
+        step_calls: &mut StepCalls,
     ) -> Result<(), Violation> {
         let action = self.action(call);
         model.step += 1;
@@ -2976,10 +3011,34 @@ impl Spec {
             .chain(&action.effects)
             .filter(|d| is_dependency(d))
             .collect();
+        let mut created = Vec::new();
         for line in expand(&dependency_defs, &env).map_err(mistake)? {
             let call = line
                 .with(&env, |env| expected_call(line.def, env))
                 .map_err(mistake)?;
+            // A line that names what the call created binds it now, from the first call of the step it
+            // describes that no other such line took, so that the rule's `afterwards` lines can read it
+            // (ADR 0047). Whether every call has its line is checked with the whole step.
+            if !call.binds.is_empty() {
+                let deps = &self.program.dependencies;
+                let found = step_calls.observed.iter().enumerate().find(|(k, (i, o))| {
+                    !step_calls.claimed.contains(k)
+                        && call.matches(&deps[*i].name, o, self.handle_word(*i))
+                });
+                let Some((k, (i, o))) = found else {
+                    return Err(violation(
+                        Kind::Effect,
+                        call.shown.clone(),
+                        format!("no call to `{}` that it describes", call.dependency),
+                    ));
+                };
+                step_calls.claimed.push(k);
+                for (slot, name) in &call.binds {
+                    if let Some((_, Val::Handle(h))) = o.fields.iter().find(|(n, _)| n == slot) {
+                        created.push((name.clone(), self.handle_of(&model.routing, *i, *h)));
+                    }
+                }
+            }
             calls.push(call);
         }
         if let Some(effects) = &response.effects {
@@ -3047,6 +3106,7 @@ impl Spec {
                 }
             }
         }
+        bound.extend(created);
         let env = Env {
             args: &call.args,
             bindings: &bound,
@@ -3083,7 +3143,7 @@ impl Spec {
     /// when the dependency refuses these values. A mistake in the specification is reported at once.
     fn try_operation(
         &self,
-        model: &Model,
+        infra: &[Box<dyn Instance>],
         op: &check::OperationDef,
         args: &[(String, Value)],
         now: i64,
@@ -3102,7 +3162,7 @@ impl Spec {
             values.push((n.clone(), to_val(&v)));
         }
         let d = self.dependency_index(&op.dependency);
-        let mut state = model.infra[d].clone_box();
+        let mut state = infra[d].clone_box();
         match state.perform(
             now,
             &op.operation,
@@ -3136,6 +3196,109 @@ impl Spec {
         })
     }
 
+    /// Whether a target of a dependency names service `name`, which its platform then invokes
+    /// asynchronously (ADR 0047).
+    pub fn is_target(&self, name: &str) -> bool {
+        self.program.dependencies.iter().any(|d| {
+            d.resources.iter().any(|r| {
+                r.kind == "target"
+                    && r.settings
+                        .iter()
+                        .any(|(n, v)| n == "function" && *v == Val::Text(name.to_string()))
+            })
+        })
+    }
+
+    /// The function a delivery's resource, a target, names, if it names one (ADR 0047).
+    fn function_target(&self, op: &check::OperationDef) -> Option<&str> {
+        let d = &self.program.dependencies[self.dependency_index(&op.dependency)];
+        d.resources
+            .iter()
+            .find(|r| r.name == op.resource && r.kind == "target")?
+            .settings
+            .iter()
+            .find_map(|(n, v)| match v {
+                Val::Text(f) if n == "function" => Some(f.as_str()),
+                _ => None,
+            })
+    }
+
+    /// The routing state at the start of a test case: an empty asynchronous invocation queue for each
+    /// function a target names (ADR 0047).
+    fn initial_routing(&self) -> infra::Routing {
+        let queues = self
+            .program
+            .services
+            .iter()
+            .filter(|s| self.is_target(&s.name))
+            .filter_map(|s| {
+                let l = s.lambda.as_ref()?;
+                Some((
+                    s.name.clone(),
+                    crate::asynchronous::Queue::new(
+                        &s.name,
+                        &l.region,
+                        l.maximum_retry_attempts,
+                        l.maximum_event_age.as_millis() as i64,
+                        l.on_failure.clone(),
+                    ),
+                ))
+            })
+            .collect();
+        infra::Routing {
+            aliases: BTreeMap::new(),
+            queues,
+        }
+    }
+
+    /// The dependencies' states and the routing state once what they hold for others has been routed at
+    /// the start of a step, on copies, with the choices drawn for it (ADR 0047).
+    fn routed(
+        &self,
+        model: &Model,
+        c: &mut Choices,
+        now: i64,
+    ) -> (Vec<Box<dyn Instance>>, infra::Routing, Vec<u64>) {
+        let mut states = model.infra.clone();
+        let mut routing = model.routing.clone();
+        if states.is_empty() {
+            return (states, routing, Vec::new());
+        }
+        let mut chooser = Recording {
+            c,
+            drawn: Vec::new(),
+            departures: Vec::new(),
+        };
+        {
+            let mut instances: Vec<&mut (dyn Instance + 'static)> =
+                states.iter_mut().map(|s| &mut **s).collect();
+            infra::route_all(
+                &mut instances,
+                &mut routing,
+                &self.program.dependencies,
+                now,
+                &mut chooser,
+            )
+            .unwrap_or_else(|e| spec_error("routing", EvalError(e)));
+        }
+        (states, routing, chooser.drawn)
+    }
+
+    /// A dependency's own handle as the model holds it: the handle of what was first forwarded, when it is
+    /// what a forward made (ADR 0047).
+    fn handle_of(&self, routing: &infra::Routing, d: usize, local: u64) -> Value {
+        let (origin, n) = routing.origin(d, local);
+        Value::Handle(self.handle_word(origin).to_string(), n as u32)
+    }
+
+    /// A value dependency `d` gives, as the model holds it, its handles followed back through forwards.
+    fn val_of(&self, routing: &infra::Routing, d: usize, v: &Val) -> Value {
+        match v {
+            Val::Handle(n) => self.handle_of(routing, d, *n),
+            other => from_val(other, self.handle_word(d)),
+        }
+    }
+
     fn dependency_index(&self, name: &str) -> usize {
         self.program
             .dependencies
@@ -3166,31 +3329,60 @@ impl Spec {
     /// A step in which a dependency delivers to the service (ADR 0038). What it delivers is its pick, made
     /// on a copy of its state with the test case's choices; each thing delivered goes to the action whose
     /// argument can be drawn as it.
-    fn delivery(&self, model: &Model, index: usize, c: &mut Choices, now: i64) -> Call {
+    fn delivery(
+        &self,
+        model: &Model,
+        infra: &[Box<dyn Instance>],
+        routing: &infra::Routing,
+        index: usize,
+        c: &mut Choices,
+        now: i64,
+    ) -> Call {
         let actions = &self.program.actions;
         let op = actions[index].operation.as_ref().expect("an operation");
         let d = self.dependency_index(&op.dependency);
-        let handle = self.handle_word(d);
-        let mut state = model.infra[d].clone_box();
         let mut chooser = Recording {
             c,
             drawn: Vec::new(),
             departures: Vec::new(),
         };
-        let performed = state
-            .perform(now, &op.operation, &op.resource, &[], &mut chooser)
-            .unwrap_or_else(|r| spec_error(&actions[index].name, refusal(r)));
+        // A function target's events are its platform's to deliver, one in each invocation (ADR 0047).
+        let function = self.function_target(op);
+        let (delivered, forced): (Vec<Value>, Vec<&'static str>) = match function {
+            Some(f) => {
+                let mut queue = routing.queues[f].clone();
+                let (i, forced) = queue.deliver(now, &mut chooser);
+                let (origin, _) = queue.event(i);
+                let forced = if forced {
+                    vec!["redelivery"]
+                } else {
+                    Vec::new()
+                };
+                (vec![self.handle_of(routing, origin.0, origin.1)], forced)
+            }
+            None => {
+                let mut state = infra[d].clone_box();
+                let performed = state
+                    .perform(now, &op.operation, &op.resource, &[], &mut chooser)
+                    .unwrap_or_else(|r| spec_error(&actions[index].name, refusal(r)));
+                let delivered = performed
+                    .delivered
+                    .iter()
+                    .map(|v| self.val_of(routing, d, v))
+                    .collect();
+                (delivered, performed.departures)
+            }
+        };
         let (choices, mut departures) = (chooser.drawn, chooser.departures);
-        for d in &performed.departures {
+        for d in &forced {
             if !departures.contains(d) {
                 departures.insert(0, d);
             }
         }
-        let mut calls: Vec<Call> = performed
-            .delivered
+        let mut calls: Vec<Call> = delivered
             .iter()
-            .map(|v| {
-                let value = from_val(v, handle);
+            .map(|value| {
+                let value = value.clone();
                 let handlers: Vec<usize> = (0..actions.len())
                     .filter(|&j| {
                         let Some(other) = &actions[j].operation else {
@@ -3242,14 +3434,16 @@ impl Spec {
                     index: j,
                     now,
                     delivery: None,
-            new_environment: false,
+                    new_environment: false,
+                    routing: Vec::new(),
                 }
             })
             .collect();
         // A function that an event source invokes with the delivery may get a new execution environment
         // first, as Lambda may give it one before any invocation (ADR 0043).
         let mut new_environment = None;
-        if let Some(function) = self.event_source_function(&op.dependency, &op.resource)
+        if let Some(function) =
+            function.or_else(|| self.event_source_function(&op.dependency, &op.resource))
             && c.draw(1) == 1
         {
             new_environment = Some(function.to_string());
@@ -3290,7 +3484,6 @@ impl Spec {
             .and_then(|d| positive(d, &env).ok())
             .unwrap_or(IO_TIMEOUT);
         let d = self.dependency_index(&op.dependency);
-        let handle = self.handle_word(d);
         if let Some(function) = call
             .delivery
             .as_ref()
@@ -3304,7 +3497,35 @@ impl Spec {
             .as_ref()
             .expect("a specification with dependencies runs with them");
         let start = Instant::now();
+        // A function target's event is delivered by its platform, which invokes the function with it
+        // (ADR 0047).
+        let mut invoked = None;
+        if let (Some(function), Some(delivery)) = (self.function_target(op), &call.delivery) {
+            let (i, origin, payload) = infra.take_invocation(
+                function,
+                &mut Replay {
+                    choices: &delivery.choices,
+                    at: 0,
+                },
+            );
+            let outcome = match ports.functions.get(function) {
+                Some((f, _)) => f.invoke(payload.as_bytes()),
+                None => pbt_lambda::Outcome::Failed(format!("`{function}` is not running")),
+            };
+            let response = match &outcome {
+                pbt_lambda::Outcome::Response(b) | pbt_lambda::Outcome::Error(b) => {
+                    String::from_utf8_lossy(b).into_owned()
+                }
+                _ => String::new(),
+            };
+            let ok = !outcome.is_error();
+            infra
+                .complete_invocation(function, i, ok, &response)
+                .unwrap_or_else(|e| spec_error(&action.name, EvalError(e)));
+            invoked = Some((origin, ok));
+        }
         let performed = match &call.delivery {
+            _ if invoked.is_some() => Ok(Performed::default()),
             None => {
                 let no_state = self.outputs_state();
                 let args_env = Env {
@@ -3342,17 +3563,21 @@ impl Spec {
             ),
         }
         .unwrap_or_else(|r| spec_error(&action.name, refusal(r)));
+        let routing = infra.routing();
         let binds: Vec<(String, Value)> = op
             .binds
             .iter()
             .zip(&performed.binds)
-            .map(|(n, v)| (n.clone(), from_val(v, handle)))
+            .map(|(n, v)| (n.clone(), self.val_of(&routing, d, v)))
             .collect();
-        let delivered: Vec<Value> = performed
-            .delivered
-            .iter()
-            .map(|v| from_val(v, handle))
-            .collect();
+        let delivered: Vec<Value> = match invoked {
+            Some(((od, n), _)) => vec![self.handle_of(&routing, od, n)],
+            None => performed
+                .delivered
+                .iter()
+                .map(|v| self.val_of(&routing, d, v))
+                .collect(),
+        };
         let mut fields = Ok(Vec::new());
         if let Some(delivery) = &call.delivery {
             let planned: Vec<Value> = std::iter::once(call)
@@ -3374,14 +3599,16 @@ impl Spec {
                 )));
             }
         }
-        let step = self.infra_step(
+        let mut step = self.infra_step(
             infra,
             start + limit,
             limit,
             binds,
-            Some((d, op.operation.as_str())),
-            &delivered,
+            Some((d, op.operation.as_str(), &performed.delivered)),
         );
+        if let Some((_, ok)) = invoked {
+            step.results = vec![vec![("succeeded".to_string(), Value::Bool(ok))]];
+        }
         if fields.is_ok()
             && let Some(first) = step.results.first()
         {
@@ -3411,16 +3638,15 @@ impl Spec {
     }
 
     /// Waits until the service is done with the step, or `deadline` passes, and takes what happened to the
-    /// dependencies: with `delivered`, the result fields of each thing operation `op` of dependency `d`
-    /// delivered.
+    /// dependencies: with `op`, the result fields of each thing operation `op` of dependency `d` delivered,
+    /// by the dependency's own handles.
     fn infra_step(
         &self,
         infra: &Infra,
         deadline: Instant,
         limit: Duration,
         binds: Vec<(String, Value)>,
-        op: Option<(usize, &str)>,
-        delivered: &[Value],
+        op: Option<(usize, &str, &[Val])>,
     ) -> InfraStep {
         let settled = if infra.settle(deadline) {
             Ok(())
@@ -3429,13 +3655,13 @@ impl Spec {
         };
         let snapshot = infra.snapshot();
         let results = match op {
-            Some((d, operation)) => {
+            Some((d, operation, delivered)) => {
                 let handle = self.handle_word(d);
                 delivered
                     .iter()
                     .map(|v| {
                         snapshot[d]
-                            .results(operation, &to_val(v))
+                            .results(operation, v)
                             .iter()
                             .map(|(n, v)| (n.clone(), from_val(v, handle)))
                             .collect()
@@ -3451,6 +3677,7 @@ impl Spec {
             settled,
             binds,
             results,
+            routing: infra.routing(),
         }
     }
 
@@ -3673,11 +3900,22 @@ impl Spec {
         response: &Response,
     ) -> Result<(), Violation> {
         let Some(step) = &response.infra else {
-            return self.check_one(model, call, response, &mut Vec::new());
+            return self.check_one(
+                model,
+                call,
+                response,
+                &mut Vec::new(),
+                &mut StepCalls::default(),
+            );
         };
         let action = self.action(call);
         // What the dependencies hold is read as it is once the step has ended (ADR 0038).
         model.infra = step.snapshot.clone();
+        model.routing = step.routing.clone();
+        let mut step_calls = StepCalls {
+            observed: step.observed.clone(),
+            claimed: Vec::new(),
+        };
         let mut state = std::mem::take(&mut model.state);
         self.read_infra(&model.infra, &mut state);
         model.state = state;
@@ -3729,7 +3967,10 @@ impl Spec {
             })
         };
         let mut expected = Vec::new();
-        named(&call, self.check_one(model, &call, response, &mut expected))?;
+        named(
+            &call,
+            self.check_one(model, &call, response, &mut expected, &mut step_calls),
+        )?;
         // Several things delivered in one step are that many actions, in the order delivered, each seeing
         // the model as the one before left it.
         for (k, sub) in more.iter().enumerate() {
@@ -3743,7 +3984,7 @@ impl Spec {
             };
             named(
                 sub,
-                self.check_one(model, sub, &sub_response, &mut expected),
+                self.check_one(model, sub, &sub_response, &mut expected, &mut step_calls),
             )?;
         }
         self.check_dependency_calls(&step_check, &expected, &step.observed)
@@ -3756,6 +3997,14 @@ impl Spec {
         let action = self.action(call);
         if let Some(infra) = &ports.infra {
             infra.advance(call.now);
+            // What the dependencies hold for others reaches it first, as it did when the step was drawn
+            // (ADR 0047).
+            infra
+                .route(&mut Replay {
+                    choices: &call.routing,
+                    at: 0,
+                })
+                .unwrap_or_else(|e| spec_error(&action.name, EvalError(e)));
         }
         if let Some(op) = &action.operation {
             return self.run_operation(ports, model, call, action, op);
@@ -3780,14 +4029,8 @@ impl Spec {
                     }
                 }
                 let start = Instant::now();
-                response.infra = Some(self.infra_step(
-                    infra,
-                    start + IO_TIMEOUT,
-                    IO_TIMEOUT,
-                    Vec::new(),
-                    None,
-                    &[],
-                ));
+                response.infra =
+                    Some(self.infra_step(infra, start + IO_TIMEOUT, IO_TIMEOUT, Vec::new(), None));
             }
             return response;
         }
@@ -3977,7 +4220,6 @@ impl Spec {
                 IO_TIMEOUT,
                 Vec::new(),
                 None,
-                &[],
             )
         });
         Response {

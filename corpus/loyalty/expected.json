@@ -1,0 +1,441 @@
+{
+  "service": "loyalty",
+  "spec": "SPEC.md",
+  "services": [
+    "orders",
+    "loyalty",
+    "ledger"
+  ],
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "parcels-over-ten": {
+      "service": "orders",
+      "description": "Each order's ParcelDispatched events are put in one PutEvents call, without reading the answer. PutEvents takes at most ten entries and refuses a larger call as a whole, so an order of eleven parcels or more is answered 201 with none of its parcels on the bus.",
+      "violation": "invariant",
+      "minimal_case": [
+        {
+          "op": "place",
+          "id": "o1",
+          "customer": "a",
+          "total": 1,
+          "parcels": [
+            "p0",
+            "p1",
+            "p2",
+            "p3",
+            "p4",
+            "p5",
+            "p6",
+            "p7",
+            "p8",
+            "p9",
+            "p10"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 0,
+        "expected": {
+          "status": 201,
+          "body": {
+            "id": "o1",
+            "status": "dispatched"
+          },
+          "put": [
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p0"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p1"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p2"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p3"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p4"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p5"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p6"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p7"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p8"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p9"
+              }
+            },
+            {
+              "source": "shop.orders",
+              "detail-type": "ParcelDispatched",
+              "detail": {
+                "order": "o1",
+                "parcel": "p10"
+              }
+            }
+          ]
+        },
+        "observed": {
+          "status": 201,
+          "body": {
+            "id": "o1",
+            "status": "dispatched"
+          },
+          "put": []
+        }
+      }
+    },
+    "count-not-set": {
+      "service": "orders",
+      "description": "A parcel's arrival is counted, rather than recorded in a set, so a delivery of the carrier's event that arrives twice, from EventBridge or from SQS, counts as another parcel: an order is taken as delivered, and published, before all its parcels have arrived.",
+      "violation": "effect",
+      "minimal_case": [
+        {
+          "op": "place",
+          "id": "o1",
+          "customer": "a",
+          "total": 1,
+          "parcels": [
+            "p0",
+            "p1"
+          ]
+        },
+        {
+          "op": "put",
+          "id": "c0",
+          "order": "o1",
+          "parcel": "p0"
+        },
+        {
+          "op": "inbox",
+          "messages": [
+            "c0"
+          ]
+        },
+        {
+          "op": "inbox",
+          "messages": [
+            "c0"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "deleted": [
+            "c0"
+          ],
+          "put": []
+        },
+        "observed": {
+          "deleted": [
+            "c0"
+          ],
+          "put": [
+            {
+              "source": "shop.orders",
+              "detail-type": "OrderDelivered",
+              "detail": {
+                "customer": "a",
+                "order": "o1",
+                "total": 1
+              }
+            }
+          ]
+        }
+      }
+    },
+    "award-per-delivery": {
+      "service": "loyalty",
+      "description": "Each attempt to award an order's points gets an id of its own, the order's award numbered by how many times this environment has been invoked with the order, so that a retry is never taken for an earlier attempt. An event delivered twice records two awards.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "enroll",
+          "customer": "a"
+        },
+        {
+          "op": "place",
+          "id": "o1",
+          "customer": "a",
+          "total": 100,
+          "parcels": [
+            "p0"
+          ]
+        },
+        {
+          "op": "put",
+          "id": "c0",
+          "order": "o1",
+          "parcel": "p0"
+        },
+        {
+          "op": "inbox",
+          "messages": [
+            "c0"
+          ]
+        },
+        {
+          "op": "invoke",
+          "event": "delivered/o1"
+        },
+        {
+          "op": "invoke",
+          "event": "delivered/o1"
+        },
+        {
+          "op": "get_customer",
+          "customer": "a"
+        }
+      ],
+      "failure": {
+        "step": 6,
+        "expected": {
+          "status": 200,
+          "body": {
+            "customer": "a",
+            "balance": 100
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "balance": 200,
+            "customer": "a"
+          }
+        }
+      }
+    },
+    "refund-before-award": {
+      "service": "loyalty",
+      "description": "A refund of an order with no award yet records nothing, since there is nothing to revoke. When the refund's event arrives before the delivery's, the award is made afterwards and never revoked.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "enroll",
+          "customer": "a"
+        },
+        {
+          "op": "place",
+          "id": "o1",
+          "customer": "a",
+          "total": 100,
+          "parcels": [
+            "p0"
+          ]
+        },
+        {
+          "op": "put",
+          "id": "c0",
+          "order": "o1",
+          "parcel": "p0"
+        },
+        {
+          "op": "inbox",
+          "messages": [
+            "c0"
+          ]
+        },
+        {
+          "op": "refund",
+          "id": "o1"
+        },
+        {
+          "op": "invoke",
+          "event": "refunded/o1"
+        },
+        {
+          "op": "invoke",
+          "event": "delivered/o1"
+        },
+        {
+          "op": "get_customer",
+          "customer": "a"
+        }
+      ],
+      "failure": {
+        "step": 7,
+        "expected": {
+          "status": 200,
+          "body": {
+            "customer": "a",
+            "balance": 0
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "balance": 100,
+            "customer": "a"
+          }
+        }
+      }
+    },
+    "error-swallowed": {
+      "service": "loyalty",
+      "description": "When the ledger refuses an entry because the customer is not enrolled, the function logs it and returns success, so Lambda never retries the event: the points are lost even if the customer enrols before a retry would have come.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "place",
+          "id": "o1",
+          "customer": "a",
+          "total": 100,
+          "parcels": [
+            "p0"
+          ]
+        },
+        {
+          "op": "put",
+          "id": "c0",
+          "order": "o1",
+          "parcel": "p0"
+        },
+        {
+          "op": "inbox",
+          "messages": [
+            "c0"
+          ]
+        },
+        {
+          "op": "invoke",
+          "event": "delivered/o1"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "succeeded": false
+        },
+        "observed": {
+          "succeeded": true
+        }
+      }
+    },
+    "expiry-from-now": {
+      "service": "loyalty",
+      "description": "An award expires a year after the function is invoked, rather than a year after the event's time. When the event waits before it is delivered, or is retried, the award lasts longer than SPEC.md allows.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "enroll",
+          "customer": "a"
+        },
+        {
+          "op": "place",
+          "id": "o1",
+          "customer": "a",
+          "total": 100,
+          "parcels": [
+            "p0"
+          ]
+        },
+        {
+          "op": "put",
+          "id": "c0",
+          "order": "o1",
+          "parcel": "p0"
+        },
+        {
+          "op": "inbox",
+          "messages": [
+            "c0"
+          ]
+        },
+        {
+          "op": "advance",
+          "seconds": 60
+        },
+        {
+          "op": "invoke",
+          "event": "delivered/o1"
+        },
+        {
+          "op": "get_award",
+          "order": "o1"
+        }
+      ],
+      "failure": {
+        "step": 6,
+        "expected": {
+          "status": 200,
+          "body": {
+            "id": "award-o1",
+            "customer": "a",
+            "points": 100,
+            "expires_in": 31536000
+          }
+        },
+        "observed": {
+          "status": 200,
+          "body": {
+            "id": "award-o1",
+            "customer": "a",
+            "points": 100,
+            "expires_in": 31536060
+          }
+        }
+      }
+    }
+  }
+}

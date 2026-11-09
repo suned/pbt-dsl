@@ -19,6 +19,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`shop`](shop/SPEC.md) | several of the team's own services run together, each from its own image: checkout calling inventory and payments over HTTP, compensation of a refused order, a price read from another service, idempotency relied on across services, a retry whose first answer was lost between two services | Node and Python (standard libraries) |
 | [`referrals`](referrals/SPEC.md) | services packaged as AWS Lambda functions: a function URL, an SQS event source with batches and partial failures, a new execution environment for an invocation, an invocation stopped at its timeout | Go, aws-lambda-go |
 | [`notes`](notes/SPEC.md) | infrastructure run from its own image (DynamoDB Local): a table created by a setup program under a generated name, conditional writes, `Limit` and `LastEvaluatedKey`, a `Limit` counted before a filter, items another service wrote, unprocessed batch items | Node, AWS SDK v3 |
+| [`loyalty`](loyalty/SPEC.md) | an event bus the framework imitates: rules that route by pattern to a queue, with an input transformer, and to a Lambda function invoked asynchronously; events delivered at least once, out of order and late, retries on the service's clock, a call's limit of ten entries, and events one service puts handed on to the next | Go, AWS SDK for Go v2, aws-lambda-go |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -118,6 +119,18 @@ bugs are caught only in VMs (`notes_vm`). Its self-check runs DynamoDB Local's h
 installs, starts it once, and gives each case a table of its own through the entry's `setup/create.sh`, run
 with the AWS CLI; a proxy between the service and the table makes the faults. DynamoDB Local binds every
 interface, so the check needs a machine that allows it. Its packages are installed as `projects`' are.
+
+`loyalty` is specified in `loyalty.pbt`. It is the target for imitating EventBridge and routing between
+imitations ([ADR 0047](../docs/adr/0047-imitate-eventbridge-and-route-between-imitations.md)): `orders`, a
+Go service on the AWS SDK for Go v2, puts events on a bus and reads an inbox queue that a rule fills with
+the carrier's events; a second rule invokes `loyalty`, a function in Go with `aws-lambda-go`,
+asynchronously with large orders delivered or refunded; and `ledger`, a plain HTTP service, holds the
+points. Every one of its bugs passes a test in which each event is put once and arrives once, in order, at
+once; each shows only in what EventBridge, SQS or Lambda may do beyond that: a call of more than ten entries
+refused as a whole, an event delivered twice, events out of order, an invocation that fails and must be
+retried, or an event delivered late. Its self-check builds the services with `go build`, plays EventBridge
+and SQS on a local server and the Lambda platform as `referrals`' does, and applies the entry's two rules
+itself. It uses time, so its bugs are caught in a VM.
 
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.

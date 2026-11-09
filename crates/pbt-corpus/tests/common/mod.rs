@@ -297,6 +297,65 @@ pub const REFERRALS: Entry = Entry {
     },
 };
 
+/// loyalty: the carrier's events and the deliveries of every event are named by their handles, which are
+/// references (ADR 0047).
+#[allow(dead_code)]
+pub const LOYALTY: Entry = Entry {
+    name: "loyalty",
+    references: &["id", "messages", "event"],
+    to_step: |call| {
+        let handle = |c: &Call| serde_json::Value::from(c.args[0].1.to_string());
+        match call.action.as_str() {
+            "place" => step(
+                "place",
+                call,
+                &[
+                    ("id", "id"),
+                    ("customer", "customer"),
+                    ("total", "total"),
+                    ("parcels", "parcels"),
+                ],
+            ),
+            "get_order" => step("get_order", call, &[("id", "id")]),
+            "refund" => step("refund", call, &[("o", "id")]),
+            "carrier_delivers" => {
+                let parcel = call
+                    .arg("parcel")
+                    .map_or(serde_json::Value::Null, Value::to_json);
+                Step {
+                    op: "put".into(),
+                    args: [
+                        ("id".to_string(), serde_json::Value::from("c")),
+                        ("order".to_string(), parcel["order"].clone()),
+                        ("parcel".to_string(), parcel["parcel"].clone()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                }
+            }
+            "parcel_arrives" => {
+                let messages = std::iter::once(call)
+                    .chain(call.delivery.iter().flat_map(|d| &d.more))
+                    .map(handle)
+                    .collect();
+                Step {
+                    op: "inbox".into(),
+                    args: [("messages".to_string(), serde_json::Value::Array(messages))]
+                        .into_iter()
+                        .collect(),
+                }
+            }
+            "award" | "revoke" => Step {
+                op: "invoke".into(),
+                args: [("event".to_string(), handle(call))].into_iter().collect(),
+            },
+            "timestep" => step("advance", call, &[("delay", "seconds")]),
+            "get_award" => step("get_award", call, &[("o", "order")]),
+            other => step(other, call, &[("customer", "customer")]),
+        }
+    },
+};
+
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names
