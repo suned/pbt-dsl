@@ -790,6 +790,7 @@ name = "pbt-dsl"
 version = "0.1.0"
 dependencies = [
  "apollo-compiler",
+ "pbt-eventbridge",
  "pbt-http",
  "pbt-imitation",
  "pbt-lambda",
@@ -798,6 +799,14 @@ dependencies = [
  "pbt-sqs",
  "proptest",
  "regex",
+ "serde_json",
+]
+
+[[package]]
+name = "pbt-eventbridge"
+version = "0.1.0"
+dependencies = [
+ "pbt-imitation",
  "serde_json",
 ]
 

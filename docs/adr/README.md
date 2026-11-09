@@ -73,13 +73,14 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md), [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0035](0035-give-a-protocol-s-settings-in-the-service-block-for-a-port.md) | Give a protocol's settings in the service block, for a port | Proposed |
 | [0036](0036-check-events-after-their-action-while-later-actions-run.md) | Check events after their action, while later actions run | Accepted |
-| [0037](0037-imitate-infrastructure-through-an-interface-users-can-implement.md) | Imitate infrastructure through an interface users can implement | Accepted; amended by [0038](0038-imitated-infrastructure-in-the-dsl.md) |
-| [0038](0038-imitated-infrastructure-in-the-dsl.md) | Imitated infrastructure in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
+| [0037](0037-imitate-infrastructure-through-an-interface-users-can-implement.md) | Imitate infrastructure through an interface users can implement | Accepted; amended by [0038](0038-imitated-infrastructure-in-the-dsl.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md) |
+| [0038](0038-imitated-infrastructure-in-the-dsl.md) | Imitated infrastructure in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md) |
 | [0039](0039-mark-an-action-s-stimulus-with-do.md) | Mark an action's stimulus with `do` | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted; amended by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) |
 | [0041](0041-run-several-services-together.md) | Run several services together | Accepted |
 | [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) | Write a condition on a matched value beside its `any` | Accepted |
-| [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) | Run every service on a platform, and add AWS Lambda | Accepted; amended by [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md) |
+| [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) | Run every service on a platform, and add AWS Lambda | Accepted; amended by [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md) |
 | [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md) | Serve the Lambda Runtime API inside the function's VM | Accepted |
 | [0045](0045-run-infrastructure-from-its-own-image-beside-the-services.md) | Run infrastructure from its own image beside the services | Accepted |
 | [0046](0046-draw-the-system-a-specification-describes-as-an-interactive-page.md) | Draw the system a specification describes as an interactive page | Proposed |
+| [0047](0047-imitate-eventbridge-and-route-between-imitations.md) | Imitate EventBridge, and route between imitations | Accepted |

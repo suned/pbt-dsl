@@ -21,6 +21,7 @@
         "npm ci --prefix corpus/fulfilment --no-audit --no-fund",
         "npm ci --prefix corpus/notes --no-audit --no-fund",
         "go -C corpus/referrals build -o bin/ ./...",
+        "go -C corpus/loyalty build -o bin/ ./...",
         "cargo test --workspace",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
@@ -30,6 +31,7 @@
         "npm ci --prefix corpus/fulfilment --no-audit --no-fund",
         "npm ci --prefix corpus/notes --no-audit --no-fund",
         "go -C corpus/referrals build -o bin/ ./...",
+        "go -C corpus/loyalty build -o bin/ ./...",
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
       ],
       "test-virt": [
@@ -42,7 +44,7 @@
         "guest/build.sh",
         "cargo build -p pbt-vmm",
         "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
-        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm --test fulfilment_vm --test shop_vm --test referrals_vm --test notes_vm -- --ignored --nocapture --test-threads=3"
+        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm --test fulfilment_vm --test shop_vm --test referrals_vm --test notes_vm --test loyalty_vm -- --ignored --nocapture --test-threads=3"
       ],
       "lint": [
         "cargo fmt --check",

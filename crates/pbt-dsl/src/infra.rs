@@ -3,6 +3,10 @@
 //! reads each request with the HTTP adapter's server direction, hands it to the imitation, and holds the
 //! connection open while the imitation holds the request, until a later operation or a move of the clock
 //! answers it. The imitation's state is a value, which the model keeps a copy of after every step.
+//!
+//! At the start of every step, each imitation routes what it holds for others (ADR 0047): the framework
+//! performs each forward on its target, a resource of another dependency or a function's asynchronous
+//! invocation queue, and remembers that what the target made of it has the handle of what was forwarded.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -14,10 +18,169 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use pbt_imitation::{
-    Answer, Chooser, Handled, Instance, Observed, Performed, Refusal, Request, Val,
+    Answer, Chooser, Handled, Instance, Observed, Performed, Refusal, Request, Target, Val,
 };
 
+use crate::asynchronous::Queue;
 use crate::check::DependencyDef;
+
+/// What the framework keeps beside the imitations' states for routing between them (ADR 0047): for each
+/// thing a dependency made of a forward, by the dependency's index and its own handle, the handle of what
+/// was first forwarded; and the asynchronous invocation queue of each function a target names.
+#[derive(Debug, Clone, Default)]
+pub struct Routing {
+    pub aliases: BTreeMap<(usize, u64), (usize, u64)>,
+    pub queues: BTreeMap<String, Queue>,
+}
+
+impl Routing {
+    /// The handle a dependency's own handle stands for: the one first forwarded, or itself.
+    pub fn origin(&self, dependency: usize, handle: u64) -> (usize, u64) {
+        self.aliases
+            .get(&(dependency, handle))
+            .copied()
+            .unwrap_or((dependency, handle))
+    }
+}
+
+/// Answers now due to held requests, by the dependency's index.
+pub type Due = Vec<(usize, Vec<(u64, Answer)>)>;
+
+/// Performs `operation` with `fields` on resource `resource` of dependency `dependency`, as a forward of
+/// `origin`, and remembers what it made under that handle.
+#[allow(clippy::too_many_arguments)]
+fn forward_to(
+    instances: &mut [&mut (dyn Instance + 'static)],
+    routing: &mut Routing,
+    dependencies: &[DependencyDef],
+    from: &str,
+    (dependency, resource): (&str, &str),
+    operation: &str,
+    fields: &[(String, Val)],
+    origin: (usize, u64),
+    now: i64,
+    c: &mut dyn Chooser,
+    due: &mut Due,
+) -> Result<(), String> {
+    let t = dependencies
+        .iter()
+        .position(|d| d.name == dependency)
+        .ok_or_else(|| format!("{from} forwards to `{dependency}`, which is not a dependency"))?;
+    let performed = instances[t]
+        .perform(now, operation, resource, fields, c)
+        .map_err(|r| {
+            let (Refusal::Mistake(why) | Refusal::Refused(why)) = r;
+            format!("{from} forwarded to `{dependency}.{resource}`, which refused it: {why}")
+        })?;
+    if let Some(Val::Handle(m)) = performed.binds.first() {
+        routing.aliases.insert((t, *m), origin);
+    }
+    due.push((t, performed.answers));
+    Ok(())
+}
+
+/// Sends the invocation record of an event that failed for good to its function's on-failure destination,
+/// as Lambda does (ADR 0047).
+#[allow(clippy::too_many_arguments)]
+pub fn send_record(
+    instances: &mut [&mut (dyn Instance + 'static)],
+    routing: &mut Routing,
+    dependencies: &[DependencyDef],
+    function: &str,
+    origin: (usize, u64),
+    record: String,
+    now: i64,
+    c: &mut dyn Chooser,
+    due: &mut Due,
+) -> Result<(), String> {
+    let Some((d, q)) = routing.queues[function].on_failure.clone() else {
+        return Ok(());
+    };
+    forward_to(
+        instances,
+        routing,
+        dependencies,
+        &format!("`{function}`'s asynchronous invocation"),
+        (&d, &q),
+        "send",
+        &[("body".to_string(), Val::Text(record))],
+        origin,
+        now,
+        c,
+        due,
+    )
+}
+
+/// Routes what each imitation holds for others, at `now` (ADR 0047): gives up on the events of functions
+/// that have waited too long, then performs each imitation's forwards, in the order of the dependencies.
+/// A target that refuses a forward is a mistake in the specification, such as a FIFO queue without a
+/// `group`.
+pub fn route_all(
+    instances: &mut [&mut (dyn Instance + 'static)],
+    routing: &mut Routing,
+    dependencies: &[DependencyDef],
+    now: i64,
+    c: &mut dyn Chooser,
+) -> Result<Due, String> {
+    let mut due = Vec::new();
+    let functions: Vec<String> = routing.queues.keys().cloned().collect();
+    for f in functions {
+        let expired = routing.queues.get_mut(&f).expect("a queue").expire(now);
+        for (origin, record) in expired {
+            send_record(
+                instances,
+                routing,
+                dependencies,
+                &f,
+                origin,
+                record,
+                now,
+                c,
+                &mut due,
+            )?;
+        }
+    }
+    for i in 0..instances.len() {
+        let from = format!("`{}`", dependencies[i].name);
+        for f in instances[i].route(now, c) {
+            let origin = routing.origin(i, f.handle);
+            match &f.target {
+                Target::Resource {
+                    dependency,
+                    resource,
+                } => forward_to(
+                    instances,
+                    routing,
+                    dependencies,
+                    &from,
+                    (dependency, resource),
+                    f.operation,
+                    &f.fields,
+                    origin,
+                    now,
+                    c,
+                    &mut due,
+                )?,
+                Target::Function(name) => {
+                    let payload = f
+                        .fields
+                        .iter()
+                        .find(|(n, _)| n == "event")
+                        .map(|(_, v)| v.to_body())
+                        .unwrap_or_default();
+                    routing
+                        .queues
+                        .get_mut(name)
+                        .ok_or_else(|| {
+                            format!("{from} forwards to `{name}`, which is not a function")
+                        })?
+                        .enqueue(origin, payload, now);
+                }
+            }
+        }
+    }
+    Ok(due)
+}
 
 /// How long the service must have sent nothing new before a step counts as done, once every imitation is
 /// idle: what it does in reply to its last answer comes this soon or not as part of the step.
@@ -29,6 +192,8 @@ pub struct Infra {
     /// The framework's own consumers of each dependency, by its index: Lambda's pollers (ADR 0043), each
     /// with whether it is waiting for messages.
     consumers: Mutex<Vec<(usize, Consumer)>>,
+    dependencies: Vec<DependencyDef>,
+    routing: Mutex<Routing>,
 }
 
 /// Whether one of the framework's own consumers is waiting for messages, with nothing in progress.
@@ -60,8 +225,9 @@ struct Inner {
 }
 
 impl Infra {
-    /// Starts each dependency's imitation, listening on a free port of 127.0.0.1.
-    pub fn start(dependencies: &[DependencyDef]) -> io::Result<Infra> {
+    /// Starts each dependency's imitation, listening on a free port of 127.0.0.1, with the asynchronous
+    /// invocation queues of the functions targets name (ADR 0047).
+    pub fn start(dependencies: &[DependencyDef], routing: Routing) -> io::Result<Infra> {
         let mut hosts = Vec::new();
         for d in dependencies {
             let instance = create(d).map_err(io::Error::other)?;
@@ -88,6 +254,8 @@ impl Infra {
         Ok(Infra {
             hosts,
             consumers: Mutex::new(Vec::new()),
+            dependencies: dependencies.to_vec(),
+            routing: Mutex::new(routing),
         })
     }
 
@@ -126,6 +294,114 @@ impl Infra {
             route(&mut inner, answers);
             h.shared.changed.notify_all();
         }
+    }
+
+    /// Runs `f` on every imitation's state at once, with the routing state and the latest time on the
+    /// service's clock, and answers the held requests it makes due.
+    fn with_all<T>(
+        &self,
+        f: impl FnOnce(
+            &mut [&mut (dyn Instance + 'static)],
+            &mut Routing,
+            &[DependencyDef],
+            i64,
+            &mut Due,
+        ) -> T,
+    ) -> T {
+        let mut guards: Vec<_> = self
+            .hosts
+            .iter()
+            .map(|h| h.shared.inner.lock().expect("imitation"))
+            .collect();
+        let now = guards.iter().map(|g| g.now).max().unwrap_or(0);
+        let mut routing = self.routing.lock().expect("routing");
+        let mut due = Vec::new();
+        let out = {
+            let mut instances: Vec<&mut (dyn Instance + 'static)> =
+                guards.iter_mut().map(|g| &mut *g.instance).collect();
+            f(
+                &mut instances,
+                &mut routing,
+                &self.dependencies,
+                now,
+                &mut due,
+            )
+        };
+        for (t, answers) in due {
+            if !answers.is_empty() {
+                guards[t].last_activity = Instant::now();
+            }
+            route(&mut guards[t], answers);
+        }
+        drop(guards);
+        for h in &self.hosts {
+            h.shared.changed.notify_all();
+        }
+        out
+    }
+
+    /// Routes what each imitation holds for others (ADR 0047), at the start of a step, with the choices
+    /// drawn when the step was.
+    pub fn route(&self, c: &mut dyn Chooser) -> Result<(), String> {
+        self.with_all(|instances, routing, dependencies, now, due| {
+            due.extend(route_all(instances, routing, dependencies, now, c)?);
+            Ok(())
+        })
+    }
+
+    /// Picks the event an invocation of `function` carries from its asynchronous invocation queue (ADR 0047):
+    /// its index there, its handle and its payload.
+    pub fn take_invocation(
+        &self,
+        function: &str,
+        c: &mut dyn Chooser,
+    ) -> (usize, (usize, u64), String) {
+        self.with_all(|_, routing, _, now, _| {
+            let q = routing
+                .queues
+                .get_mut(function)
+                .expect("a function's queue");
+            let (i, _) = q.deliver(now, c);
+            let (origin, payload) = q.event(i);
+            (i, origin, payload.to_string())
+        })
+    }
+
+    /// Records how the invocation of `function` with event `i` ended, and sends an event that failed for
+    /// good to the function's on-failure destination.
+    pub fn complete_invocation(
+        &self,
+        function: &str,
+        i: usize,
+        ok: bool,
+        response: &str,
+    ) -> Result<(), String> {
+        self.with_all(|instances, routing, dependencies, now, due| {
+            let q = routing
+                .queues
+                .get_mut(function)
+                .expect("a function's queue");
+            if let Some(record) = q.complete(i, ok, response, now) {
+                let (origin, _) = q.event(i);
+                send_record(
+                    instances,
+                    routing,
+                    dependencies,
+                    function,
+                    origin,
+                    record,
+                    now,
+                    &mut pbt_imitation::WellBehaved,
+                    due,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The routing state: what each forward was made into, and the functions' queues.
+    pub fn routing(&self) -> Routing {
+        self.routing.lock().expect("routing").clone()
     }
 
     /// Performs one of dependency `i`'s operations, and answers the held requests it makes due.

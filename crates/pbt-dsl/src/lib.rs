@@ -1,6 +1,7 @@
 //! The specification language (ADR 0011), version 1 (ADR 0012): parser, checker, interpreter and
 //! formatter. A checked specification is a `Spec`, which runs as a state machine for `pbt-runtime`.
 
+mod asynchronous;
 mod check;
 pub mod diag;
 pub mod format;

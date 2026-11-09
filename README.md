@@ -171,6 +171,7 @@ crates/
   pbt-http/          HTTP/1.1 as a codec in both directions, used by the `http` protocol adapter
   pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037)
   pbt-sqs/           Amazon SQS, imitated against that interface only
+  pbt-eventbridge/   Amazon EventBridge, imitated against that interface only: rules, patterns and targets (ADR 0047)
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-lambda/        the AWS Lambda platform: execution environments, function URLs and event sources (ADR 0043)
   pbt-lambda-runtime/ the Lambda Runtime API, served on the host and by the guest agent in a VM (ADR 0044)
@@ -198,6 +199,7 @@ corpus/              reference services with planted bugs, the framework's accep
   shop/              three services that call each other (Node and Python), specified in shop.pbt; its bugs show only across services
   referrals/         two AWS Lambda functions and two services they use (Go, aws-lambda-go), specified in referrals.pbt; its bugs show only on Lambda
   notes/             notes in DynamoDB, run from DynamoDB Local's image (Node, AWS SDK v3), specified in notes.pbt; its bugs need DynamoDB itself
+  loyalty/           orders and a loyalty function that talk through an EventBridge bus (Go), specified in loyalty.pbt; needs a VM for its clock
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

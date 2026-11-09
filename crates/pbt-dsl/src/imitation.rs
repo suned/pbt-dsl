@@ -1,5 +1,5 @@
 //! The imitations of infrastructure the framework knows (ADR 0037, 0038), by name. They are written against
-//! `pbt-imitation` only; SQS is the one the framework ships.
+//! `pbt-imitation` only; SQS and EventBridge are the ones the framework ships (ADR 0047).
 
 use std::sync::LazyLock;
 
@@ -7,8 +7,12 @@ use pbt_imitation::{Imitation, Type};
 
 use crate::protocol::FieldType;
 
-static IMITATIONS: LazyLock<Vec<Box<dyn Imitation>>> =
-    LazyLock::new(|| vec![Box::new(pbt_sqs::Sqs::new())]);
+static IMITATIONS: LazyLock<Vec<Box<dyn Imitation>>> = LazyLock::new(|| {
+    vec![
+        Box::new(pbt_sqs::Sqs::new()),
+        Box::new(pbt_eventbridge::EventBridge::new()),
+    ]
+});
 
 /// The imitation called `name`.
 pub fn imitation(name: &str) -> Option<&'static dyn Imitation> {
@@ -34,6 +38,7 @@ pub fn field_type(ty: Type) -> FieldType {
         Type::Text => FieldType::Text,
         Type::Body => FieldType::Body,
         Type::Handle => FieldType::Handle,
-        Type::Bool | Type::Duration => FieldType::Json,
+        Type::Bool | Type::Duration | Type::Json => FieldType::Json,
+        Type::Reference { .. } | Type::Function | Type::Resource(_) => FieldType::Text,
     }
 }

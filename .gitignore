@@ -6,3 +6,4 @@ guest/.cache/
 guest/out/
 node_modules/
 corpus/referrals/bin/
+corpus/loyalty/bin/

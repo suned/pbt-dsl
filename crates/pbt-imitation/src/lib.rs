@@ -12,6 +12,12 @@
 //! resource a specification declares, the operations a specification performs, the observations it reports
 //! of what the service did, and its choice points. The framework's own imitations, such as SQS, use this
 //! crate and nothing else.
+//!
+//! One imitation may hand something to another, as an EventBridge rule puts an event in an SQS queue
+//! (ADR 0047). A setting names the target, a resource of another dependency or a function, and the
+//! imitation returns a `Forward` from `route`; the framework performs it on the target as an operation of
+//! the target's own. The target needs nothing for it: anything another producer can do to it, an imitation
+//! can do too.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -103,6 +109,21 @@ pub enum Type {
     Body,
     /// Something the imitation names, such as a message.
     Handle,
+    /// A JSON value, written in a specification as a literal, such as an EventBridge rule's pattern.
+    Json,
+    /// Another resource of the same dependency, of the named kind, written by its name, such as the bus an
+    /// EventBridge rule is on (ADR 0047). Given to the imitation as the resource's name.
+    Resource(&'static str),
+    /// A resource of another dependency, of the named imitation and kind, written `<dependency>.<resource>`:
+    /// where the imitation forwards to (ADR 0047). Given to the imitation as the text
+    /// `<dependency>.<resource>`.
+    Reference {
+        imitation: &'static str,
+        kind: &'static str,
+    },
+    /// A service on the `lambda` platform, written by its name: a function the imitation forwards to, which
+    /// its platform invokes asynchronously (ADR 0047). Given to the imitation as the service's name.
+    Function,
 }
 
 /// A setting of the imitation or of one of its resources, given in a specification's `dependency` block.
@@ -308,6 +329,47 @@ pub struct Observed {
     pub fields: Vec<(String, Val)>,
 }
 
+/// Where a forward goes (ADR 0047).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A resource of another dependency, as a `Reference` setting names it.
+    Resource {
+        dependency: String,
+        resource: String,
+    },
+    /// A function, as a `Function` setting names it, invoked asynchronously by its platform.
+    Function(String),
+}
+
+/// Something an imitation hands to another (ADR 0047): one of the target's operations that does not
+/// involve the service, such as SQS's `send`, with its fields. For a function, the operation is `invoke`,
+/// with the field `event`, the payload. `handle` is the imitation's own handle of what it forwards, which
+/// the framework keeps for whatever the target makes of it, so that one event is one handle through every
+/// hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Forward {
+    pub target: Target,
+    pub operation: &'static str,
+    pub fields: Vec<(String, Val)>,
+    pub handle: u64,
+}
+
+impl Target {
+    /// The target a `Reference` or `Function` setting's value names.
+    pub fn of(setting: &Val) -> Option<Target> {
+        let Val::Text(s) = setting else {
+            return None;
+        };
+        Some(match s.split_once('.') {
+            Some((d, r)) => Target::Resource {
+                dependency: d.to_string(),
+                resource: r.to_string(),
+            },
+            None => Target::Function(s.clone()),
+        })
+    }
+}
+
 /// How an imitation asks the framework to choose.
 pub trait Chooser {
     /// A value in `[0, max]` at the point named `point`, which the declaration lists. 0 is the
@@ -393,6 +455,14 @@ pub trait Instance: Send + fmt::Debug {
 
     /// The observations since the last call.
     fn observations(&mut self) -> Vec<Observed>;
+
+    /// What the imitation hands to other dependencies now, in order (ADR 0047). The framework calls it at
+    /// the start of every step, so that what the service did during one step reaches its targets before
+    /// the next, and performs each forward on its target. Its choices, such as an event routed twice, are
+    /// the test case's.
+    fn route(&mut self, _now: i64, _c: &mut dyn Chooser) -> Vec<Forward> {
+        Vec::new()
+    }
 }
 
 impl Clone for Box<dyn Instance> {

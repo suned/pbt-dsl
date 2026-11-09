@@ -155,7 +155,7 @@ fn item(out: &mut String, kind: &ItemKind) {
             out.push_str(&format!("invariant {} {{\n", name.name));
             for c in conditions {
                 comments(out, &c.comments, "  ");
-                out.push_str(&format!("  {}\n", expr(&c.expr)));
+                out.push_str(&format!("  {}\n", value_item("", &c.expr, "", 2)));
             }
             comments(out, trailing, "  ");
             out.push_str("}\n");
@@ -183,10 +183,10 @@ fn block_entries(out: &mut String, entries: &[BlockEntry], after_line: bool) {
         match entry {
             BlockEntry::Setting(setting) => {
                 comments(out, &setting.comments, indent);
+                let head = format!("{} = ", setting.name.name);
                 out.push_str(&format!(
-                    "{indent}{} = {}\n",
-                    setting.name.name,
-                    expr(&setting.value)
+                    "{indent}{}\n",
+                    value_item(&head, &setting.value, "", indent.len())
                 ));
             }
             BlockEntry::Resource(r) => {
@@ -204,10 +204,10 @@ fn block_entries(out: &mut String, entries: &[BlockEntry], after_line: bool) {
                     out.push_str(&format!("{head} {{\n"));
                     for setting in &r.settings {
                         comments(out, &setting.comments, &format!("{indent}  "));
+                        let head = format!("{} = ", setting.name.name);
                         out.push_str(&format!(
-                            "{indent}  {} = {}\n",
-                            setting.name.name,
-                            expr(&setting.value)
+                            "{indent}  {}\n",
+                            value_item(&head, &setting.value, "", indent.len() + 2)
                         ));
                     }
                     comments(out, &r.trailing, &format!("{indent}  "));
@@ -695,6 +695,22 @@ fn broken(e: &Expr, indent: usize) -> String {
             let body = value_item("", &b.body, &format!(" {}", binder(b)), indent + 2);
             format!("[\n{pad}{body} {}\n{close}]", binder(b))
         }
+        // `all(…)` and `sum(…)` as a call is broken: the body and its binder on a line of their own, or
+        // each on one when that does not fit.
+        ExprKind::All(b) | ExprKind::Sum(b) => {
+            let name = if matches!(e.kind, ExprKind::All(_)) {
+                "all"
+            } else {
+                "sum"
+            };
+            let one = format!("{} {}", expr(&b.body), binder(b));
+            if fits(indent + 2, &one) {
+                format!("{name}(\n{pad}{one}\n{close})")
+            } else {
+                let body = value_item("", &b.body, "", indent + 2);
+                format!("{name}(\n{pad}{body}\n{pad}{}\n{close})", binder(b))
+            }
+        }
         ExprKind::List { items, rest } => {
             let mut s = String::from("[\n");
             for x in items {
@@ -731,6 +747,19 @@ fn broken(e: &Expr, indent: usize) -> String {
             s
         }
         ExprKind::Any(name, Some(w)) => any_where(name, w, indent),
+        // A comparison whose left side is an object or a list, such as `{…} in eventbridge.shop`, breaks
+        // that side.
+        ExprKind::Binary(op, l, r)
+            if op.precedence() == 4
+                && matches!(l.kind, ExprKind::Object { .. } | ExprKind::List { .. }) =>
+        {
+            format!(
+                "{} {} {}",
+                broken(l, indent),
+                op.as_str(),
+                prec_expr(r, op.precedence() + 1)
+            )
+        }
         _ => text_value(e, indent),
     }
 }

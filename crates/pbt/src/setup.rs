@@ -43,15 +43,14 @@ pub fn sut_factory<'a>(
 ) -> Result<(Factory<'a>, Setup), SetupError> {
     let services = spec.services().to_vec();
     for service in &services {
-        let invoked = service
-            .lambda
-            .as_ref()
-            .is_some_and(|l| l.url.is_some() || !l.event_sources.is_empty());
+        let invoked = service.lambda.as_ref().is_some_and(|l| {
+            l.url.is_some() || !l.event_sources.is_empty() || spec.is_target(&service.name)
+        });
         if service.entry_point().is_none() && !invoked {
             return Err(SetupError::Spec(match service.lambda {
                 None => format!("`{}` declares no port", service.name),
                 Some(_) => format!(
-                    "`{}` has neither a `url` nor an `event_source`, so nothing invokes it",
+                    "`{}` has neither a `url` nor an `event_source`, and no target names it, so nothing invokes it",
                     service.name
                 ),
             }));
