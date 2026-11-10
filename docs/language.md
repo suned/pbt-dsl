@@ -1083,6 +1083,58 @@ waits for a later step, in which order the events routed together reach their ta
 gets an event twice. Scheduled rules, other targets, a target's retry policy and dead-letter queue,
 archives and faults are not imitated.
 
+### Cognito
+
+`imitate cognito` is Amazon Cognito user pools and their app clients
+([ADR 0049](adr/0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md)). It is usually put at
+AWS's own address, served over TLS, so that a service that builds a pool's issuer from its id, as
+`aws-jwt-verify` does, finds the keys there without a change.
+
+```text
+dependency cognito {
+  imitate cognito at "https://cognito-idp.eu-west-1.amazonaws.com"
+
+  user_pool users {
+    id = "eu-west-1_notices"
+  }
+
+  client app {
+    pool = users
+    id = "notices-app"
+    auth_flows = ["user_password"]
+  }
+}
+```
+
+| | |
+|---|---|
+| Settings | `region` (`"eu-west-1"`), `account` (`"000000000000"`) |
+| Resource `user_pool` | `id` (`"<region>_<name>"`): `<region>_` and letters and digits |
+| Resource `client` | `pool`, a user pool of the dependency (required); `id` (the resource's name); `auth_flows`, among `"user_password"`, `"custom_auth"` and `"refresh_token"` (all three); `id_token_validity` and `access_token_validity` (`1h`), `refresh_token_validity` (`720h`) |
+| `do cognito create_user to <dependency>.<pool> with username <text>[, password <text>][, attributes <object>][, groups <list>]` | an administrator creates a user with a permanent password; result fields `created`, false when the username is taken, and `sub` |
+| `do cognito sign_in to <dependency>.<client> with username <text>, password <text>` | the app signs a user in with `USER_PASSWORD_AUTH`; result fields `signed_in`, `id_token`, `access_token` and `refresh_token` (`null` unless signed in), and `challenges` |
+| `do cognito refresh to <dependency>.<client> with token <text>` | the app uses a refresh token; the same result fields, with no new refresh token, as Cognito gives none |
+| `do cognito sign_out to <dependency>.<pool> with token <text>` | the user of an access token signs out everywhere: their refresh tokens stop working, but tokens already issued verify until they expire |
+| `do cognito forge from <dependency>.<pool> with token <text>` | result field `token`: a token the pool issued, with one defect the test case chooses (below) |
+| `cognito.<pool>` | the pool's users, in the order they were created, each `{"username": …, "sub": …, "attributes": …, "groups": …, "enabled": …}` |
+
+A pool's tokens are signed with RS256, by two keys, one for ID tokens and one for access tokens, made from
+the pool's id so that a replay signs the same, and served at `GET /<pool id>/.well-known/jwks.json`, with
+the pool's `openid-configuration` beside them. Their issuer is `<address after at>/<pool id>`, and their
+times are the service's clock. An ID token has `sub`, `aud` (the client's id), `iss`, `token_use` `"id"`,
+`cognito:username`, `auth_time`, `iat`, `exp`, `jti`, `origin_jti`, `cognito:groups` when the user has
+groups, and the user's attributes, `email_verified` and `phone_number_verified` as booleans and the rest as
+text; an access token has `client_id`, `scope`, `username` and `token_use` `"access"`. A `sub` is made from
+the order in which the pool's users were created.
+
+`forge`'s defect is the choice point `defect`, which shrinks towards the first: a claim changed after
+signing (`exp` moved a day later); signed with a key the pool does not have; `alg: none`, without a
+signature; signed with HMAC, with the pool's public key in PEM as the secret; issued by another pool in the
+same region, whose keys are served at its issuer as any pool's are; expired an hour before the service's
+clock. The report names it on the step's line, such as `forge (forged: alg none)`. Custom authentication
+and the pool's triggers, Cognito's API for services and its observations, and the check API Gateway's
+authorizer makes are not imitated yet.
+
 ## Infrastructure run from an image
 
 A dependency that the framework does not imitate, such as a database, runs from its own image, in a VM of

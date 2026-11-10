@@ -69,6 +69,11 @@ pub struct Call {
     /// The choices the imitations made routing what they held for others at the start of the step
     /// (ADR 0047), which they make again when the step runs.
     pub routing: Vec<u64>,
+    /// For an operation that delivers nothing, the choices its imitation made when the step was drawn,
+    /// which it makes again when the step runs, and what they did, for the report, such as
+    /// `forged: alg none` (ADR 0049).
+    pub chosen: Vec<u64>,
+    pub departures: Vec<&'static str>,
 }
 
 /// A delivery an imitation chose when the step was drawn (ADR 0038): the choices it made, which it makes
@@ -2240,11 +2245,19 @@ impl StateMachine for Spec {
                 .collect()
         };
         let mut args = draw_args(c);
+        let mut chosen = (Vec::new(), Vec::new());
         // What a dependency refuses from anyone, such as an empty message, no other service could send, so
         // other values are drawn (ADR 0038).
         if let Some(op) = &action.operation {
             let mut attempts = 0;
-            while let Err(refused) = self.try_operation(&routed, op, &args, now) {
+            loop {
+                let refused = match self.try_operation(&routed, op, &args, now, c) {
+                    Ok(made) => {
+                        chosen = made;
+                        break;
+                    }
+                    Err(refused) => refused,
+                };
                 attempts += 1;
                 if attempts == REFUSED_ATTEMPTS {
                     spec_error(
@@ -2274,6 +2287,8 @@ impl StateMachine for Spec {
             delivery: None,
             new_environment,
             routing,
+            chosen: chosen.0,
+            departures: chosen.1,
         })
     }
 
@@ -3196,15 +3211,17 @@ const REFUSED_ATTEMPTS: usize = 10;
 
 /// Imitated dependencies (ADR 0038).
 impl Spec {
-    /// Performs an operation that delivers nothing on a copy of its dependency's state: `Err` with why,
-    /// when the dependency refuses these values. A mistake in the specification is reported at once.
+    /// Performs an operation that delivers nothing on a copy of its dependency's state, with the test
+    /// case's choices: the choices it made and its departures, or `Err` with why, when the dependency
+    /// refuses these values. A mistake in the specification is reported at once.
     fn try_operation(
         &self,
         infra: &[Box<dyn Instance>],
         op: &check::OperationDef,
         args: &[(String, Value)],
         now: i64,
-    ) -> Result<(), String> {
+        c: &mut Choices,
+    ) -> Result<(Vec<u64>, Vec<&'static str>), String> {
         let no_state = self.outputs_state();
         let env = Env {
             args,
@@ -3220,14 +3237,18 @@ impl Spec {
         }
         let d = self.dependency_index(&op.dependency);
         let mut state = infra[d].clone_box();
-        match state.perform(
-            now,
-            &op.operation,
-            &op.resource,
-            &values,
-            &mut pbt_imitation::WellBehaved,
-        ) {
-            Ok(_) => Ok(()),
+        let mut chooser = Recording {
+            c,
+            drawn: Vec::new(),
+            departures: Vec::new(),
+        };
+        match state.perform(now, &op.operation, &op.resource, &values, &mut chooser) {
+            // An imitation that names what its choices made, such as a forged token's defect, speaks for
+            // them; otherwise the report names the choice points that departed (ADR 0049).
+            Ok(performed) if !performed.departures.is_empty() => {
+                Ok((chooser.drawn, performed.departures))
+            }
+            Ok(_) => Ok((chooser.drawn, chooser.departures)),
             Err(Refusal::Refused(why)) => Err(why),
             Err(Refusal::Mistake(e)) => spec_error(&op.operation, EvalError(e)),
         }
@@ -3493,6 +3514,8 @@ impl Spec {
                     delivery: None,
                     new_environment: false,
                     routing: Vec::new(),
+                    chosen: Vec::new(),
+                    departures: Vec::new(),
                 }
             })
             .collect();
@@ -3605,7 +3628,10 @@ impl Spec {
                     &op.operation,
                     &op.resource,
                     &args,
-                    &mut pbt_imitation::WellBehaved,
+                    &mut Replay {
+                        choices: &call.chosen,
+                        at: 0,
+                    },
                 )
             }
             Some(delivery) => infra.perform(
@@ -3670,6 +3696,15 @@ impl Spec {
             && let Some(first) = step.results.first()
         {
             fields = Ok(first.clone());
+        }
+        // What an operation that delivers nothing answers at once, such as a sign-in's tokens (ADR 0049).
+        if call.delivery.is_none() && invoked.is_none() && !performed.results.is_empty() {
+            let handle = self.handle_word(d);
+            fields = Ok(performed
+                .results
+                .iter()
+                .map(|(n, v)| (n.clone(), from_val(v, handle)))
+                .collect());
         }
         let Ports {
             by_name, sessions, ..

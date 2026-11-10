@@ -1,5 +1,5 @@
 //! The imitations of infrastructure the framework knows (ADR 0037, 0038), by name. They are written against
-//! `pbt-imitation` only; SQS and EventBridge are the ones the framework ships (ADR 0047).
+//! `pbt-imitation` only; SQS, EventBridge (ADR 0047) and Cognito (ADR 0049) are the ones the framework ships.
 
 use std::sync::LazyLock;
 
@@ -11,6 +11,7 @@ static IMITATIONS: LazyLock<Vec<Box<dyn Imitation>>> = LazyLock::new(|| {
     vec![
         Box::new(pbt_sqs::Sqs::new()),
         Box::new(pbt_eventbridge::EventBridge::new()),
+        Box::new(pbt_cognito::Cognito::new()),
     ]
 });
 

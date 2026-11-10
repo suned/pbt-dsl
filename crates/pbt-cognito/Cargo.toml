@@ -1,0 +1,15 @@
+[package]
+name = "pbt-cognito"
+description = "Amazon Cognito user pools, imitated: users, sign-in, tokens and their keys, and forged tokens, written against pbt-imitation only (ADR 0049)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pbt-imitation = { path = "../pbt-imitation" }
+serde_json = "1"
+base64 = "0.22"
+rsa = { version = "0.9", features = ["sha2"] }
+hmac = "0.12"
+# Seeds each pool's keys from its id, so that a replay signs the same.
+rand_chacha = "0.3"

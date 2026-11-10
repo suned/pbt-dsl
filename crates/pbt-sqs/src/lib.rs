@@ -161,6 +161,7 @@ impl Imitation for Sqs {
 
     fn create(
         &self,
+        _at: &pbt_imitation::At,
         settings: &[(String, Val)],
         resources: &[Resource],
     ) -> Result<Box<dyn Instance>, String> {
@@ -1077,6 +1078,7 @@ impl Instance for State {
                     } else {
                         Vec::new()
                     },
+                    results: Vec::new(),
                 })
             }
             other => Err(Refusal::Mistake(format!("SQS has no operation `{other}`"))),
@@ -1160,6 +1162,11 @@ mod tests {
         };
         Sqs::new()
             .create(
+                &pbt_imitation::At {
+                    host: "sqs.test".into(),
+                    port: 80,
+                    secure: false,
+                },
                 &[],
                 &[
                     resource("orders", vec![]),

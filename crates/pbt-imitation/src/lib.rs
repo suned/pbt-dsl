@@ -190,7 +190,8 @@ pub struct Operation {
     /// imitation that picks what is delivered.
     pub delivers: bool,
     /// For an operation that delivers: what the service did with each thing delivered, known once it is
-    /// done with the step, such as whether it deleted a message.
+    /// done with the step, such as whether it deleted a message. For one that delivers nothing: what it
+    /// answers at once, as `Performed::results`, such as the tokens of a sign-in (ADR 0049).
     pub results: Vec<Field>,
 }
 
@@ -309,8 +310,11 @@ pub struct Performed {
     pub answers: Vec<(RequestId, Answer)>,
     /// Choice points at which the operation departed from what the infrastructure usually does without a
     /// choice, because the contract left nothing else, such as a message delivered again when no other is
-    /// visible. Reports name them as they name departures chosen.
+    /// visible, or what a choice made, when every value of it departs, such as a token forged with one
+    /// defect or another (ADR 0049). Reports name them as they name departures chosen.
     pub departures: Vec<&'static str>,
+    /// For an operation that delivers nothing, its result fields, as the declaration lists them.
+    pub results: Vec<(String, Val)>,
 }
 
 /// Why an operation was not performed.
@@ -389,14 +393,42 @@ impl Chooser for WellBehaved {
     }
 }
 
+/// Where a specification puts an imitation, after `at`: where the services reach it in a VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct At {
+    pub host: String,
+    pub port: u16,
+    /// Whether it is served over TLS, at an `https://` address (ADR 0049).
+    pub secure: bool,
+}
+
+impl At {
+    /// The address as a URL's origin: `https://<host>`, or `http://<host>:<port>`, without the scheme's
+    /// own port, as a token's issuer is written.
+    pub fn origin(&self) -> String {
+        let (scheme, default) = if self.secure {
+            ("https", 443)
+        } else {
+            ("http", 80)
+        };
+        if self.port == default {
+            format!("{scheme}://{}", self.host)
+        } else {
+            format!("{scheme}://{}:{}", self.host, self.port)
+        }
+    }
+}
+
 /// An imitation of one kind of infrastructure.
 pub trait Imitation: Send + Sync {
     fn declaration(&self) -> &Declaration;
 
-    /// The state at the start of a test case, given the dependency's settings and its resources, each with
-    /// the settings the specification gave (the framework fills in the defaults and checks the types).
+    /// The state at the start of a test case, given where the specification puts it, the dependency's
+    /// settings and its resources, each with the settings the specification gave (the framework fills in
+    /// the defaults and checks the types).
     fn create(
         &self,
+        at: &At,
         settings: &[(String, Val)],
         resources: &[Resource],
     ) -> Result<Box<dyn Instance>, String>;

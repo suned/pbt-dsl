@@ -237,6 +237,7 @@ impl Imitation for EventBridge {
 
     fn create(
         &self,
+        _at: &pbt_imitation::At,
         settings: &[(String, Val)],
         resources: &[Resource],
     ) -> Result<Box<dyn Instance>, String> {
@@ -903,6 +904,11 @@ mod tests {
     fn shop() -> Box<dyn Instance> {
         EventBridge::new()
             .create(
+                &pbt_imitation::At {
+                    host: "events.test".into(),
+                    port: 80,
+                    secure: false,
+                },
                 &[],
                 &[
                     resource("bus", "shop", vec![]),

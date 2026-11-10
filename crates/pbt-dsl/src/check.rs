@@ -84,6 +84,17 @@ pub struct DependencyDef {
     pub resources: Vec<pbt_imitation::Resource>,
 }
 
+impl DependencyDef {
+    /// Where the specification puts it.
+    pub fn at(&self) -> pbt_imitation::At {
+        pbt_imitation::At {
+            host: self.host.clone(),
+            port: self.port,
+            secure: self.tls,
+        }
+    }
+}
+
 /// An operation of a dependency, as an action's stimulus (ADR 0038).
 #[derive(Debug, Clone)]
 pub struct OperationDef {
@@ -3686,7 +3697,12 @@ impl Checker {
         let what = format!("`{}`", decl.name);
         let settings = self.imitation_settings(&decl.settings, &lines, &what, &name.span);
         // The imitation checks what the declaration cannot say, such as a FIFO queue's name.
-        if let Err(e) = imitation.create(&settings, &resources) {
+        let at = pbt_imitation::At {
+            host: host.clone(),
+            port,
+            secure: tls,
+        };
+        if let Err(e) = imitation.create(&at, &settings, &resources) {
             self.error(name.span.clone(), e);
             return None;
         }
