@@ -1116,6 +1116,10 @@ dependency cognito {
 | `do cognito refresh to <dependency>.<client> with token <text>` | the app uses a refresh token; the same result fields, with no new refresh token, as Cognito gives none |
 | `do cognito sign_out to <dependency>.<pool> with token <text>` | the user of an access token signs out everywhere: their refresh tokens stop working, but tokens already issued verify until they expire |
 | `do cognito forge from <dependency>.<pool> with token <text>` | result field `token`: a token the pool issued, with one defect the test case chooses (below) |
+| `expect cognito create_user to <dependency>.<pool> [with username <text>, attributes <object>, groups <list>]` | the service created a user (`AdminCreateUser`); `attributes` are those it gave, as text |
+| `expect cognito update_user to <dependency>.<pool> [with username <text>, attributes <object>]` | the service changed a user's attributes (`AdminUpdateUserAttributes`): those it gave |
+| `expect cognito delete_user to <dependency>.<pool> [with username <text>]` | the service deleted a user (`AdminDeleteUser`) |
+| `expect cognito sign_out to <dependency>.<pool> [with username <text>]` | the service signed a user out everywhere (`GlobalSignOut`, `AdminUserGlobalSignOut`) |
 | `cognito.<pool>` | the pool's users, in the order they were created, each `{"username": …, "sub": …, "attributes": …, "groups": …, "enabled": …}` |
 
 A pool's tokens are signed with RS256, by two keys, one for ID tokens and one for access tokens, made from
@@ -1131,9 +1135,19 @@ the order in which the pool's users were created.
 signing (`exp` moved a day later); signed with a key the pool does not have; `alg: none`, without a
 signature; signed with HMAC, with the pool's public key in PEM as the secret; issued by another pool in the
 same region, whose keys are served at its issuer as any pool's are; expired an hour before the service's
-clock. The report names it on the step's line, such as `forge (forged: alg none)`. Custom authentication
-and the pool's triggers, Cognito's API for services and its observations, and the check API Gateway's
-authorizer makes are not imitated yet.
+clock. The report names it on the step's line, such as `forge (forged: alg none)`.
+
+Services reach Cognito's API at the same address, over AWS JSON 1.1 with any credentials, as an AWS SDK
+does with no endpoint configured: `InitiateAuth` and `AdminInitiateAuth` with a password
+(`USER_PASSWORD_AUTH`, `ADMIN_USER_PASSWORD_AUTH`, which a client allows with `"user_password"`) or a
+refresh token, `RespondToAuthChallenge` and `AdminRespondToAuthChallenge` for `NEW_PASSWORD_REQUIRED`,
+`AdminCreateUser`, `AdminGetUser`, `AdminUpdateUserAttributes`, `AdminDeleteUser`, `AdminSetUserPassword`,
+`AdminAddUserToGroup`, `GetUser`, `GlobalSignOut`, `AdminUserGlobalSignOut` and `RevokeToken`. A user
+created with a temporary password must choose another before signing in; a user is found by username or by
+`sub`; errors are Cognito's, such as `NotAuthorizedException` for a wrong password or an unknown user, and
+`UsernameExistsException`. `GetUser` and `GlobalSignOut` refuse an access token whose user has signed out
+since it was issued. Any other operation, `USER_SRP_AUTH`, and custom authentication with the pool's
+triggers are outside what is imitated, and so is the check API Gateway's authorizer makes.
 
 ## Infrastructure run from an image
 

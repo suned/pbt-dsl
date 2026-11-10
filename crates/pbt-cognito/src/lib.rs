@@ -8,18 +8,19 @@
 //! served, as on AWS. `forge` makes a token the pool would not accept from one it issued, with one defect
 //! the test case chooses.
 //!
-//! Custom authentication and the triggers, `check` for other imitations, and Cognito's API for services
-//! come in later steps of ADR 0049's order of work: until then a request to the API is outside what the
-//! imitation implements.
+//! Services reach the pools through Cognito's API (`api`), which creates, reads and changes users and signs
+//! them in, and whose calls that change a pool are observed. Custom authentication and the triggers, and
+//! `check` for other imitations, come in later steps of ADR 0049's order of work.
 
+mod api;
 mod jwt;
 
 use std::collections::BTreeMap;
 
 use pbt_imitation::{
-    Answer, At, ChoicePoint, Chooser, Declaration, Field, Handled, Imitation, Instance, Observed,
-    Operation, Performed, Refusal, Request, RequestId, Resource, ResourceKind, Setting, StateType,
-    Type, Val,
+    Answer, At, ChoicePoint, Chooser, Declaration, Field, Handled, Imitation, Instance,
+    Observation, Observed, Operation, Performed, Refusal, Request, RequestId, Resource,
+    ResourceKind, Setting, StateType, Type, Val,
 };
 use serde_json::{Value as Json, json};
 
@@ -65,6 +66,12 @@ impl Cognito {
                 field("refresh_token", Type::Text, true),
                 field("challenges", Type::Json, true),
             ]
+        };
+        let observation = |name, fields| Observation {
+            name,
+            head: Vec::new(),
+            place: "to",
+            fields,
         };
         let operation = |name, place, fields, results| Operation {
             name,
@@ -177,7 +184,25 @@ impl Cognito {
                         vec![field("token", Type::Text, true)],
                     ),
                 ],
-                observations: Vec::new(),
+                observations: vec![
+                    observation(
+                        "create_user",
+                        vec![
+                            field("username", Type::Text, true),
+                            field("attributes", Type::Json, false),
+                            field("groups", Type::Json, false),
+                        ],
+                    ),
+                    observation(
+                        "update_user",
+                        vec![
+                            field("username", Type::Text, true),
+                            field("attributes", Type::Json, false),
+                        ],
+                    ),
+                    observation("delete_user", vec![field("username", Type::Text, true)]),
+                    observation("sign_out", vec![field("username", Type::Text, true)]),
+                ],
                 choice_points: vec![ChoicePoint {
                     name: "defect",
                     description: "the one defect of a forged token: 0 a claim changed after signing, 1 an unknown key, 2 alg none, 3 HMAC with the public key, 4 another pool's, 5 expired",
@@ -240,6 +265,7 @@ impl Imitation for Cognito {
                 Pool {
                     id,
                     users: Vec::new(),
+                    created: 0,
                 },
             );
         }
@@ -292,6 +318,9 @@ impl Imitation for Cognito {
             clients,
             issued: 0,
             refresh: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            sessions_made: 0,
+            observed: Vec::new(),
         }))
     }
 }
@@ -300,6 +329,8 @@ impl Imitation for Cognito {
 struct Pool {
     id: String,
     users: Vec<User>,
+    /// How many users it has had, deleted ones too: what the next `sub` is made from.
+    created: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -307,12 +338,32 @@ struct User {
     username: String,
     sub: String,
     password: Option<String>,
+    status: Status,
     /// As Cognito keeps them: text.
     attributes: BTreeMap<String, String>,
     groups: Vec<String>,
     enabled: bool,
     /// When the user last signed out everywhere, in milliseconds.
     signed_out: Option<i64>,
+    /// When the user was created and last changed, in milliseconds.
+    created: i64,
+    modified: i64,
+}
+
+/// Whether a user may sign in with their password, or must first choose another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Confirmed,
+    ForceChangePassword,
+}
+
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Status::Confirmed => "CONFIRMED",
+            Status::ForceChangePassword => "FORCE_CHANGE_PASSWORD",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +396,11 @@ struct State {
     /// How many tokens the pools have issued, which makes each one's `jti`.
     issued: u64,
     refresh: BTreeMap<String, Refresh>,
+    /// The sessions of a `NEW_PASSWORD_REQUIRED` challenge not yet answered: the client and the username.
+    sessions: BTreeMap<String, (String, String)>,
+    sessions_made: u64,
+    /// What the services did to the pools since the framework last asked.
+    observed: Vec<Observed>,
 }
 
 /// The seeds of a pool's keys.
@@ -376,6 +432,36 @@ impl State {
             }
             n += 1;
         }
+    }
+
+    /// Adds a user to pool `pool`, with a `sub` made from how many users the pool has had.
+    #[allow(clippy::too_many_arguments)]
+    fn add_user(
+        &mut self,
+        pool: &str,
+        username: String,
+        password: Option<String>,
+        status: Status,
+        attributes: BTreeMap<String, String>,
+        groups: Vec<String>,
+        now: i64,
+    ) -> User {
+        let p = self.pools.get_mut(pool).expect("a pool");
+        p.created += 1;
+        let user = User {
+            username,
+            sub: jwt::uuid(&format!("sub:{}:{}", p.id, p.created - 1)),
+            password,
+            status,
+            attributes,
+            groups,
+            enabled: true,
+            signed_out: None,
+            created: now,
+            modified: now,
+        };
+        p.users.push(user.clone());
+        user
     }
 
     fn jti(&mut self, pool_id: &str) -> String {
@@ -461,7 +547,12 @@ impl State {
             .then_some((parsed, key))
     }
 
-    fn create_user(&mut self, pool: &str, args: &[(String, Val)]) -> Result<Performed, Refusal> {
+    fn create_user(
+        &mut self,
+        pool: &str,
+        args: &[(String, Val)],
+        now: i64,
+    ) -> Result<Performed, Refusal> {
         let username = arg_text(args, "username").unwrap_or_default();
         if username.is_empty() || username.chars().any(char::is_whitespace) {
             return Err(Refusal::Refused(format!(
@@ -518,26 +609,28 @@ impl State {
                 )));
             }
         };
-        let p = self.pools.get_mut(pool).expect("a pool");
-        if p.users.iter().any(|u| u.username == username) {
+        if self.pools[pool]
+            .users
+            .iter()
+            .any(|u| u.username == username)
+        {
             return Ok(results(vec![
                 ("created", Val::Bool(false)),
                 ("sub", Val::Null),
             ]));
         }
-        let sub = jwt::uuid(&format!("sub:{}:{}", p.id, p.users.len()));
-        p.users.push(User {
-            username,
-            sub: sub.clone(),
-            password: arg_text(args, "password"),
-            attributes,
-            groups,
-            enabled: true,
-            signed_out: None,
-        });
+        // With a permanent password, as `AdminCreateUser` and `AdminSetUserPassword` make one; without one,
+        // the user cannot sign in with a password until it is set.
+        let password = arg_text(args, "password");
+        let status = if password.is_some() {
+            Status::Confirmed
+        } else {
+            Status::ForceChangePassword
+        };
+        let user = self.add_user(pool, username, password, status, attributes, groups, now);
         Ok(results(vec![
             ("created", Val::Bool(true)),
-            ("sub", Val::Text(sub)),
+            ("sub", Val::Text(user.sub)),
         ]))
     }
 
@@ -567,7 +660,10 @@ impl State {
         let username = arg_text(args, "username").unwrap_or_default();
         let pool = &self.pools[&c.pool];
         let ok = pool.users.iter().any(|u| {
-            u.username == username && u.enabled && u.password.as_deref() == Some(password.as_str())
+            u.username == username
+                && u.enabled
+                && u.status == Status::Confirmed
+                && u.password.as_deref() == Some(password.as_str())
         });
         if !ok {
             return Ok(not_signed_in());
@@ -761,7 +857,7 @@ impl Instance for State {
 
     fn handle(
         &mut self,
-        _now: i64,
+        now: i64,
         _id: RequestId,
         _host: &str,
         request: &Request,
@@ -803,9 +899,23 @@ impl Instance for State {
             .header("X-Amz-Target")
             .and_then(|t| t.strip_prefix("AWSCognitoIdentityProviderService."))
         {
-            return Handled::Unsupported(format!(
-                "Cognito's `{op}`; the API for services is not imitated yet (ADR 0049)"
-            ));
+            let params: Json = if request.body.is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_slice(&request.body) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        return Handled::Answer {
+                            answer: answer(
+                                400,
+                                &json!({"__type": "SerializationException", "message": "the request body is not JSON"}),
+                            ),
+                            poll: false,
+                        };
+                    }
+                }
+            };
+            return self.api(now, op, &params);
         }
         if request.method == "GET" && well_known.is_some() {
             return Handled::Answer {
@@ -866,7 +976,7 @@ impl Instance for State {
             )));
         }
         match operation {
-            "create_user" => self.create_user(resource, args),
+            "create_user" => self.create_user(resource, args, now),
             "sign_in" => self.sign_in(resource, args, now),
             "refresh" => self.refresh(resource, args, now),
             "sign_out" => self.sign_out(resource, args, now),
@@ -922,7 +1032,7 @@ impl Instance for State {
     }
 
     fn observations(&mut self) -> Vec<Observed> {
-        Vec::new()
+        std::mem::take(&mut self.observed)
     }
 }
 

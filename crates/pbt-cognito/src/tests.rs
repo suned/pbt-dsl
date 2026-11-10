@@ -401,15 +401,240 @@ fn an_operation_on_the_wrong_kind_of_resource_is_a_mistake() {
     );
 }
 
+/// A call to Cognito's API: the status and the body.
+fn call(s: &mut Box<dyn Instance>, now: i64, op: &str, params: Json) -> (u16, Json) {
+    let request = Request {
+        method: "POST".into(),
+        path: "/".into(),
+        headers: vec![(
+            "X-Amz-Target".into(),
+            format!("AWSCognitoIdentityProviderService.{op}"),
+        )],
+        body: params.to_string().into_bytes(),
+        secure: true,
+    };
+    match s.handle(
+        now,
+        0,
+        "cognito-idp.eu-west-1.amazonaws.com",
+        &request,
+        &mut pbt_imitation::WellBehaved,
+    ) {
+        Handled::Answer { answer, .. } => {
+            (answer.status, serde_json::from_slice(&answer.body).unwrap())
+        }
+        other => panic!("{op}: {other:?}"),
+    }
+}
+
 #[test]
-fn the_api_is_not_imitated_yet() {
+fn a_user_created_with_a_temporary_password_chooses_another_to_sign_in() {
+    let mut s = notices();
+    let (status, created) = call(
+        &mut s,
+        NOW,
+        "AdminCreateUser",
+        json!({
+            "UserPoolId": "eu-west-1_notices",
+            "Username": "bob",
+            "TemporaryPassword": "Temp-1",
+            "MessageAction": "SUPPRESS",
+            "UserAttributes": [{"Name": "email", "Value": "bob@example.com"}],
+        }),
+    );
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["User"]["UserStatus"], "FORCE_CHANGE_PASSWORD");
+    assert_eq!(
+        s.observations(),
+        vec![Observed {
+            name: "create_user",
+            resource: "users".into(),
+            fields: vec![
+                ("username".into(), Val::Text("bob".into())),
+                (
+                    "attributes".into(),
+                    Val::Object(BTreeMap::from([(
+                        "email".into(),
+                        Val::Text("bob@example.com".into())
+                    )]))
+                ),
+                ("groups".into(), Val::List(Vec::new())),
+            ],
+        }]
+    );
+    let (_, again) = call(
+        &mut s,
+        NOW,
+        "AdminCreateUser",
+        json!({"UserPoolId": "eu-west-1_notices", "Username": "bob"}),
+    );
+    assert_eq!(again["__type"], "UsernameExistsException");
+    let (_, challenge) = call(
+        &mut s,
+        NOW,
+        "InitiateAuth",
+        json!({"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": "notices-app",
+               "AuthParameters": {"USERNAME": "bob", "PASSWORD": "Temp-1"}}),
+    );
+    assert_eq!(challenge["ChallengeName"], "NEW_PASSWORD_REQUIRED");
+    let (status, answered) = call(
+        &mut s,
+        NOW,
+        "RespondToAuthChallenge",
+        json!({"ClientId": "notices-app", "ChallengeName": "NEW_PASSWORD_REQUIRED",
+               "Session": challenge["Session"],
+               "ChallengeResponses": {"USERNAME": "bob", "NEW_PASSWORD": "Chosen-1"}}),
+    );
+    assert_eq!(status, 200, "{answered}");
+    let id = answered["AuthenticationResult"]["IdToken"]
+        .as_str()
+        .unwrap();
+    assert!(accepts(&mut s, id, "notices-app", NOW));
+    let (_, signed) = call(
+        &mut s,
+        NOW,
+        "InitiateAuth",
+        json!({"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": "notices-app",
+               "AuthParameters": {"USERNAME": "bob", "PASSWORD": "Chosen-1"}}),
+    );
+    assert!(signed["AuthenticationResult"]["RefreshToken"].is_string());
+}
+
+#[test]
+fn a_user_is_found_by_username_or_sub_and_changed() {
+    let mut s = notices();
+    let sub = token(&create_ada(&mut s), "sub");
+    let (_, by_sub) = call(
+        &mut s,
+        NOW,
+        "AdminGetUser",
+        json!({"UserPoolId": "eu-west-1_notices", "Username": sub}),
+    );
+    assert_eq!(by_sub["Username"], "ada");
+    assert_eq!(by_sub["UserStatus"], "CONFIRMED");
+    call(
+        &mut s,
+        NOW,
+        "AdminUpdateUserAttributes",
+        json!({"UserPoolId": "eu-west-1_notices", "Username": "ada",
+               "UserAttributes": [{"Name": "email_verified", "Value": "false"}]}),
+    );
+    let (_, after) = call(
+        &mut s,
+        NOW,
+        "AdminGetUser",
+        json!({"UserPoolId": "eu-west-1_notices", "Username": "ada"}),
+    );
+    assert!(
+        after["UserAttributes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"Name": "email_verified", "Value": "false"}))
+    );
+    assert_eq!(s.observations()[0].name, "update_user");
+    call(
+        &mut s,
+        NOW,
+        "AdminDeleteUser",
+        json!({"UserPoolId": "eu-west-1_notices", "Username": "ada"}),
+    );
+    let (status, gone) = call(
+        &mut s,
+        NOW,
+        "AdminGetUser",
+        json!({"UserPoolId": "eu-west-1_notices", "Username": "ada"}),
+    );
+    assert_eq!(
+        (status, gone["__type"].as_str()),
+        (400, Some("UserNotFoundException"))
+    );
+}
+
+#[test]
+fn signing_in_fails_as_cognito_s_does() {
+    let mut s = notices();
+    create_ada(&mut s);
+    let (status, wrong) = call(
+        &mut s,
+        NOW,
+        "InitiateAuth",
+        json!({"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": "notices-app",
+               "AuthParameters": {"USERNAME": "ada", "PASSWORD": "wrong"}}),
+    );
+    assert_eq!(status, 400);
+    assert_eq!(wrong["__type"], "NotAuthorizedException");
+    let (_, nobody) = call(
+        &mut s,
+        NOW,
+        "InitiateAuth",
+        json!({"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": "notices-app",
+               "AuthParameters": {"USERNAME": "eve", "PASSWORD": "x"}}),
+    );
+    assert_eq!(nobody["__type"], "NotAuthorizedException");
+    let (_, refresh) = call(
+        &mut s,
+        NOW,
+        "InitiateAuth",
+        json!({"AuthFlow": "REFRESH_TOKEN_AUTH", "ClientId": "notices-app",
+               "AuthParameters": {"REFRESH_TOKEN": "x"}}),
+    );
+    assert_eq!(
+        (refresh["__type"].as_str(), refresh["message"].as_str()),
+        (
+            Some("NotAuthorizedException"),
+            Some("Invalid Refresh Token")
+        )
+    );
+    let (_, client) = call(
+        &mut s,
+        NOW,
+        "InitiateAuth",
+        json!({"AuthFlow": "USER_PASSWORD_AUTH", "ClientId": "nobody",
+               "AuthParameters": {"USERNAME": "ada", "PASSWORD": "notices-1"}}),
+    );
+    assert_eq!(client["__type"], "ResourceNotFoundException");
+}
+
+#[test]
+fn a_signed_out_user_s_access_token_is_refused_by_the_api() {
+    let mut s = notices();
+    create_ada(&mut s);
+    let access = token(&sign_in(&mut s, "app", "notices-1"), "access_token");
+    let (_, me) = call(&mut s, NOW, "GetUser", json!({"AccessToken": access}));
+    assert_eq!(me["Username"], "ada");
+    let (status, _) = call(
+        &mut s,
+        NOW + 1000,
+        "GlobalSignOut",
+        json!({"AccessToken": access}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(s.observations()[0].name, "sign_out");
+    let (_, revoked) = call(
+        &mut s,
+        NOW + 2000,
+        "GetUser",
+        json!({"AccessToken": access}),
+    );
+    assert_eq!(revoked["message"], "Access Token has been revoked");
+    let (_, expired) = call(
+        &mut s,
+        NOW + 2 * HOUR,
+        "GetUser",
+        json!({"AccessToken": access}),
+    );
+    assert_eq!(expired["message"], "Access Token has expired");
+}
+
+#[test]
+fn what_is_outside_the_api_is_reported() {
     let mut s = notices();
     let request = Request {
         method: "POST".into(),
         path: "/".into(),
         headers: vec![(
             "X-Amz-Target".into(),
-            "AWSCognitoIdentityProviderService.AdminGetUser".into(),
+            "AWSCognitoIdentityProviderService.ListUsers".into(),
         )],
         body: b"{}".to_vec(),
         secure: true,

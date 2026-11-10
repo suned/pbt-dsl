@@ -1,5 +1,7 @@
-// Answers GET /me with the username of the ID token in `Authorization: Bearer <token>`, checked as a
-// verifier of Cognito's tokens checks it, against keys fetched from the issuer. Each variant other than
+// Signs users up and in through Cognito's API with the AWS SDK, which reaches Cognito at AWS's own address
+// for the region (POST /signup, POST /login), and answers GET /me with the username of the ID token in
+// `Authorization: Bearer <token>`, checked as a verifier of Cognito's tokens checks it, against keys fetched
+// from the issuer. Each variant other than
 // `correct` leaves out one check, as a verifier tested only with tokens it signed itself might:
 //
 //   signature-unchecked  checks the claims, not the signature
@@ -11,6 +13,12 @@
 //   node server.js <port> [--variant <name>]
 const crypto = require("node:crypto");
 const http = require("node:http");
+const {
+  AdminCreateUserCommand,
+  AdminSetUserPasswordCommand,
+  CognitoIdentityProviderClient,
+  InitiateAuthCommand,
+} = require("@aws-sdk/client-cognito-identity-provider");
 
 const port = Number(process.argv[2]);
 const at = process.argv.indexOf("--variant");
@@ -21,6 +29,8 @@ const CLIENT = process.env.CLIENT_ID;
 const REGION = POOL.split("_")[0];
 const PREFIX = `https://cognito-idp.${REGION}.amazonaws.com/`;
 const ISSUER = PREFIX + POOL;
+
+const cognito = new CognitoIdentityProviderClient({});
 
 const keys = new Map();
 
@@ -82,8 +92,61 @@ function send(res, status, body) {
   res.end(text);
 }
 
+async function body(req) {
+  let text = "";
+  for await (const chunk of req) text += chunk;
+  return JSON.parse(text || "{}");
+}
+
+// Creates the user as an administrator would, with a temporary password made permanent at once.
+async function signUp({ username, password }) {
+  try {
+    await cognito.send(
+      new AdminCreateUserCommand({
+        UserPoolId: POOL,
+        Username: username,
+        TemporaryPassword: password,
+        MessageAction: "SUPPRESS",
+        UserAttributes: [
+          { Name: "email", Value: `${username}@example.com` },
+          { Name: "email_verified", Value: "true" },
+        ],
+      }),
+    );
+  } catch (e) {
+    if (e.name === "UsernameExistsException") return [409, { error: "taken" }];
+    throw e;
+  }
+  await cognito.send(
+    new AdminSetUserPasswordCommand({ UserPoolId: POOL, Username: username, Password: password, Permanent: true }),
+  );
+  return [201, { username }];
+}
+
+async function logIn({ username, password }) {
+  try {
+    const out = await cognito.send(
+      new InitiateAuthCommand({
+        AuthFlow: "USER_PASSWORD_AUTH",
+        ClientId: CLIENT,
+        AuthParameters: { USERNAME: username, PASSWORD: password },
+      }),
+    );
+    return [200, { token: out.AuthenticationResult.IdToken }];
+  } catch (e) {
+    if (e.name === "NotAuthorizedException") return [401, { error: "unauthorized" }];
+    throw e;
+  }
+}
+
 http
   .createServer(async (req, res) => {
+    try {
+      if (req.method === "POST" && req.url === "/signup") return send(res, ...(await signUp(await body(req))));
+      if (req.method === "POST" && req.url === "/login") return send(res, ...(await logIn(await body(req))));
+    } catch (e) {
+      return send(res, 500, { error: String(e.name ?? e) });
+    }
     if (req.method !== "GET" || req.url !== "/me") return send(res, 404, { error: "not_found" });
     const auth = req.headers.authorization ?? "";
     try {

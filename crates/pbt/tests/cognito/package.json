@@ -1,0 +1,8 @@
+{
+  "name": "pbt-test-cognito",
+  "private": true,
+  "description": "A service that checks Cognito's ID tokens itself, and signs users up and in through Cognito's API with the AWS SDK for JavaScript v3, against pbt's imitation (ADR 0049).",
+  "dependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3"
+  }
+}

@@ -1,6 +1,7 @@
-// A service that trusts the ID tokens of one app client of a Cognito user pool, and checks them itself, as
-// verifiers do: it fetches the pool's keys from the issuer, at AWS's own address, served over TLS (ADR 0049).
-// Each of its variants other than `correct` leaves out one check.
+// A service that signs users up and in through Cognito's API with the AWS SDK, and trusts the ID tokens of
+// one app client of the user pool, which it checks itself, as verifiers do: it fetches the pool's keys from
+// the issuer. The SDK and the verifier reach Cognito at AWS's own address, served over TLS (ADR 0049). Each
+// of its variants other than `correct` leaves out one check of a token.
 service api {
   image = "node:22-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914"
   layer "." at "/sut"
@@ -8,6 +9,10 @@ service api {
   command = ["node", "server.js", "{api}"]
   env USER_POOL_ID = "eu-west-1_notices"
   env CLIENT_ID = "notices-app"
+  env AWS_REGION = "eu-west-1"
+  env AWS_ACCESS_KEY_ID = "test"
+  env AWS_SECRET_ACCESS_KEY = "test"
+  ready_timeout = 20s
 
   platform server {
     port api = 8080
@@ -54,6 +59,26 @@ action register(name from names) {
     expect response with created true
     afterwards name in users
   }
+}
+
+// The service creates the user through Cognito's API.
+action sign_up(name from names) {
+  do http POST "/signup" to api.api with body {"username": name, "password": "notices-1"}
+  when name in users -> expect response with status 409, body {"error": "taken"}
+  otherwise          -> {
+    expect response with status 201, body {"username": name}
+    expect cognito create_user to cognito.users with
+      username name,
+      attributes {"email": "{name}@example.com", "email_verified": "true"}
+    afterwards name in users
+  }
+}
+
+// The service signs the user in through Cognito's API, and answers the ID token.
+action log_in(name from one of users) {
+  do http POST "/login" to api.api with body {"username": name, "password": "notices-1"}
+  expect response with status 200, body {"token": any token}
+  afterwards tokens[token] becomes name
 }
 
 action sign_in(name from one of users) {

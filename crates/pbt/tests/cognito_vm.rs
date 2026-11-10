@@ -1,7 +1,8 @@
-//! An imitated Cognito user pool (ADR 0049) and a service in a VM that checks its ID tokens itself, against
-//! the keys it fetches from the pool's issuer at AWS's own address: the correct service passes, and each
-//! check left out is found, with a token the pool issued to another client or one `forge` made, its defect
-//! shrunk to the first the service accepts.
+//! An imitated Cognito user pool (ADR 0049) and a service in a VM that signs users up and in through
+//! Cognito's API with the AWS SDK, and checks ID tokens itself, against the keys it fetches from the pool's
+//! issuer; both at AWS's own address. The correct service passes, every user it creates expected as an
+//! effect, and each check left out is found, with a token the pool issued to another client or one `forge`
+//! made, its defect shrunk to the first the service accepts.
 //!
 //! macOS only, and ignored by default because it needs the signed VM driver and the guest image. Run it
 //! with `devbox run test-vm`.
@@ -76,7 +77,7 @@ fn correct() {
 fn signature_unchecked() {
     caught(
         "signature-unchecked",
-        &["register", "sign_in", "forge (forged: claim changed)", "me"],
+        &["register", "log_in", "forge (forged: claim changed)", "me"],
     );
 }
 
@@ -85,7 +86,7 @@ fn signature_unchecked() {
 fn alg_from_header() {
     caught(
         "alg-from-header",
-        &["register", "sign_in", "forge (forged: alg none)", "me"],
+        &["register", "log_in", "forge (forged: alg none)", "me"],
     );
 }
 
@@ -94,7 +95,7 @@ fn alg_from_header() {
 fn issuer_prefix() {
     caught(
         "issuer-prefix",
-        &["register", "sign_in", "forge (forged: another pool)", "me"],
+        &["register", "log_in", "forge (forged: another pool)", "me"],
     );
 }
 
