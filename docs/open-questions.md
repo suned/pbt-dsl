@@ -39,6 +39,11 @@ starting points, not recommendations.
   port 443 by its destination only. Reading the request inside it needs the service to trust a
   certificate authority the framework controls: added to the image's trust store, passed by environment
   (`SSL_CERT_FILE` and its equivalents per runtime), or not at all for runtimes that pin their roots.
+  [ADR 0049](adr/0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md) (proposed) serves an
+  imitation at an `https://` address with a certificate authority made for the run, added to the system
+  trust store of every VM and to `NODE_EXTRA_CA_CERTS`. Left open with it: reading requests on port 443
+  to addresses no imitation is at, runtimes with trust stores of their own (the JVM) or pinned roots, and
+  TLS without isolation.
 - **How noisy time is in a VM.** [ADR 0030](adr/0030-resources-in-the-dsl.md) bounds the time of
   requests and effects, measured on the host, and confirms a shrunk failure by replaying it. How far the
   time of a request varies between VMs restored from one snapshot, on a loaded host and on the first
@@ -110,6 +115,12 @@ starting points, not recommendations.
   the provider locally (Cognito in floci) for this: it issues only valid tokens, and the bugs are in the
   tokens a service should refuse, so the framework should issue them, with claims, keys and algorithms
   drawn as values.
+  [ADR 0048](adr/0048-imitate-api-gateway-in-front-of-lambda-functions.md) (proposed) has API Gateway's
+  Cognito authorizer check tokens against a user pool of an imitated Cognito, and
+  [ADR 0049](adr/0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md) (proposed) imitates
+  Cognito user pools: tokens from signing in, forged tokens with one defect each chosen and shrunk, and
+  the keys served at AWS's own `https://` issuer. Other identity providers (Auth0, Keycloak, Entra ID)
+  stay open.
 
 ## PBT runtime
 
@@ -540,6 +551,10 @@ starting points, not recommendations.
   from the deployment description; and whether running an emulator's gateway configured by an ADR 0045
   setup is kept as a check of fidelity. Best decided with a corpus entry whose bugs need the routing or
   the authorizer's claims.
+  [ADR 0048](adr/0048-imitate-api-gateway-in-front-of-lambda-functions.md) (proposed) imitates API Gateway
+  in a `dependency` block, with its routes naming the functions they invoke, request lines naming the API,
+  and a Cognito authorizer that checks tokens against a user pool of an imitated Cognito, rather than
+  claims drawn without a token. It leaves HTTP integrations to services on `server` open.
 - **Command-line programs as SUTs.** Whether the framework tests non-interactive command-line programs
   (one action per invocation: arguments, input and files in; exit status, output streams and file effects
   out) as well as network services, which would let `pbt` test itself. ADR 0003 allows only network

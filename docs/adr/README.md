@@ -84,3 +84,5 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0045](0045-run-infrastructure-from-its-own-image-beside-the-services.md) | Run infrastructure from its own image beside the services | Accepted |
 | [0046](0046-draw-the-system-a-specification-describes-as-an-interactive-page.md) | Draw the system a specification describes as an interactive page | Proposed |
 | [0047](0047-imitate-eventbridge-and-route-between-imitations.md) | Imitate EventBridge, and route between imitations | Accepted |
+| [0048](0048-imitate-api-gateway-in-front-of-lambda-functions.md) | Imitate API Gateway in front of Lambda functions | Accepted |
+| [0049](0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md) | Imitate Cognito user pools, and serve imitations over TLS | Accepted |
