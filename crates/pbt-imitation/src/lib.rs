@@ -20,8 +20,8 @@
 //! can do too.
 //!
 //! An imitation clients connect to, such as API Gateway (ADR 0048), declares entry points, may hold a
-//! request while the framework invokes a function through its platform (`Handled::Invoke`, then `resume`),
-//! and may accept a request's upgrade to a WebSocket, a session it holds (`Handled::Upgrade`). The framework
+//! request while the framework invokes a function through its platform (`Handled::Invoke`, then `resume`)
+//! or performs an operation of another imitation (`Handled::Call`, then `called`), and may accept a request's upgrade to a WebSocket, a session it holds (`Handled::Upgrade`). The framework
 //! then passes it each message (`message`) and the session's end (`ended`), and sends what it gives from
 //! `outgoing` after every call.
 
@@ -336,6 +336,16 @@ pub enum Handled {
     Upgrade { headers: Vec<(String, String)> },
     /// Nothing to answer: a message on a session, or its end, has been dealt with.
     Done,
+    /// Hold it, and perform `operation` with `fields` on `resource` of another dependency, a resource a
+    /// `Reference` setting names (ADR 0048): an operation that does not involve the service, such as a
+    /// user pool's `check` of a token. The framework then calls `called` with its result fields, or why the
+    /// target refused it.
+    Call {
+        dependency: String,
+        resource: String,
+        operation: String,
+        fields: Vec<(String, Val)>,
+    },
 }
 
 /// The framework's number for a session an imitation holds (ADR 0048): the id of the request that opened
@@ -559,6 +569,18 @@ pub trait Instance: Send + fmt::Debug {
         Handled::Unsupported(format!(
             "an invocation for request {id}, which nothing asked for"
         ))
+    }
+
+    /// The result of the call that request `id` asked for (ADR 0048), or why the target refused it: what to
+    /// do with the request now, as `handle` says.
+    fn called(
+        &mut self,
+        _now: i64,
+        id: RequestId,
+        _result: Result<Vec<(String, Val)>, String>,
+        _c: &mut dyn Chooser,
+    ) -> Handled {
+        Handled::Unsupported(format!("a call for request {id}, which nothing asked for"))
     }
 
     /// A message a client sent on session `session` (ADR 0048), with a new id `id` for it: what to do with

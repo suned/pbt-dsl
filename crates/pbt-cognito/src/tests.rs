@@ -656,3 +656,53 @@ fn what_is_outside_the_api_is_reported() {
         Handled::Unsupported(_)
     ));
 }
+
+fn checked(s: &mut Box<dyn Instance>, token: &str, token_use: &str, now: i64) -> Option<Val> {
+    let p = s
+        .perform(
+            now,
+            "check",
+            "users",
+            &args(&[
+                ("token", Val::Text(token.into())),
+                ("token_use", Val::Text(token_use.into())),
+            ]),
+            &mut pbt_imitation::WellBehaved,
+        )
+        .unwrap();
+    (field(&p, "accepted") == &Val::Bool(true)).then(|| field(&p, "claims").clone())
+}
+
+#[test]
+fn a_check_accepts_the_pool_s_own_tokens_with_their_claims_and_no_forged_one() {
+    let mut s = notices();
+    create_ada(&mut s);
+    let signed_in = sign_in(&mut s, "app", "notices-1");
+    let id = token(&signed_in, "id_token");
+    let Some(Val::Object(claims)) = checked(&mut s, &id, "id", NOW) else {
+        panic!("refused")
+    };
+    assert_eq!(claims["email_verified"], Val::Bool(true));
+    assert_eq!(claims["aud"], Val::Text("notices-app".into()));
+    // An ID token is not an access token, and an expired one is refused.
+    assert_eq!(checked(&mut s, &id, "access", NOW), None);
+    assert!(checked(&mut s, &token(&signed_in, "access_token"), "access", NOW).is_some());
+    assert_eq!(checked(&mut s, &id, "id", NOW + 2 * HOUR), None);
+    for defect in 0..DEFECTS.len() as u64 {
+        let forged = s
+            .perform(
+                NOW,
+                "forge",
+                "users",
+                &args(&[("token", Val::Text(id.clone()))]),
+                &mut Always(defect),
+            )
+            .unwrap();
+        assert_eq!(
+            checked(&mut s, &token(&forged, "token"), "id", NOW),
+            None,
+            "{:?}",
+            forged.departures
+        );
+    }
+}

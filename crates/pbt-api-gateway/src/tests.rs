@@ -476,3 +476,126 @@ fn a_deleted_connection_is_closed_and_an_idle_one_too() {
         )]
     );
 }
+
+/// A REST API whose proxy route is behind a Cognito authorizer of `cognito.users`.
+fn authorized() -> Box<dyn Instance> {
+    ApiGateway::new()
+        .create(
+            &At {
+                host: "execute-api.test".into(),
+                port: 80,
+                secure: false,
+            },
+            &[],
+            &[
+                resource("rest_api", "graphql", vec![]),
+                resource(
+                    "authorizer",
+                    "users",
+                    vec![
+                        ("api", t("graphql")),
+                        ("type", t("cognito_user_pools")),
+                        ("user_pool", t("cognito.users")),
+                        ("header", t("Authorization")),
+                    ],
+                ),
+                resource(
+                    "route",
+                    "proxy",
+                    vec![
+                        ("api", t("graphql")),
+                        ("key", t("ANY /{proxy+}")),
+                        ("function", t("api")),
+                        ("authorizer", t("users")),
+                    ],
+                ),
+                resource(
+                    "gateway_response",
+                    "cors",
+                    vec![
+                        ("api", t("graphql")),
+                        ("type", t("DEFAULT_4XX")),
+                        ("headers", object(&[("Access-Control-Allow-Origin", "*")])),
+                    ],
+                ),
+            ],
+        )
+        .unwrap()
+}
+
+#[test]
+fn an_authorizer_passes_the_pool_s_claims_on_as_text() {
+    let mut s = authorized();
+    let mut r = request("POST", "/graphql", "{}");
+    r.headers.push(("Authorization".into(), "a-token".into()));
+    let Handled::Call {
+        dependency,
+        resource,
+        operation,
+        fields,
+    } = s.handle(NOW, 1, "", &r, &mut WellBehaved)
+    else {
+        panic!("no call")
+    };
+    assert_eq!(
+        (dependency.as_str(), resource.as_str(), operation.as_str()),
+        ("cognito", "users", "check")
+    );
+    assert_eq!(fields[0], ("token".into(), t("a-token")));
+    let claims = Val::Object(
+        [
+            ("email_verified".to_string(), Val::Bool(true)),
+            ("exp".to_string(), Val::Int(1_893_456_000)),
+            ("cognito:username".to_string(), t("ada")),
+            (
+                "cognito:groups".to_string(),
+                Val::List(vec![t("a"), t("b")]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let (function, event) = invoked(s.called(
+        NOW,
+        1,
+        Ok(vec![
+            ("accepted".into(), Val::Bool(true)),
+            ("claims".into(), claims),
+        ]),
+        &mut WellBehaved,
+    ));
+    assert_eq!(function, "api");
+    let claims = &event["requestContext"]["authorizer"]["claims"];
+    assert_eq!(claims["email_verified"], "true");
+    assert_eq!(claims["exp"], "Tue Jan 01 00:00:00 UTC 2030");
+    assert_eq!(claims["cognito:username"], "ada");
+    assert_eq!(claims["cognito:groups"], "a,b");
+}
+
+#[test]
+fn an_authorizer_refuses_a_missing_or_rejected_token_with_the_4xx_headers() {
+    let mut s = authorized();
+    let a = answered(s.handle(
+        NOW,
+        1,
+        "",
+        &request("POST", "/graphql", "{}"),
+        &mut WellBehaved,
+    ));
+    assert_eq!(a.status, 401);
+    assert_eq!(body_of(&a), json!({"message": "Unauthorized"}));
+    assert_eq!(header(&a, "Access-Control-Allow-Origin"), Some("*"));
+
+    let mut r = request("POST", "/graphql", "{}");
+    r.headers.push(("Authorization".into(), "forged".into()));
+    assert!(matches!(
+        s.handle(NOW, 2, "", &r, &mut WellBehaved),
+        Handled::Call { .. }
+    ));
+    let refused = vec![
+        ("accepted".into(), Val::Bool(false)),
+        ("claims".into(), Val::Object(Default::default())),
+    ];
+    let a = answered(s.called(NOW, 2, Ok(refused), &mut WellBehaved));
+    assert_eq!(a.status, 401);
+}

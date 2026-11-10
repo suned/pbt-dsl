@@ -15,7 +15,10 @@
 //! client receives is posted through the Management API, which the API serves at its own address, or, on a
 //! route with `respond`, the function's result.
 //!
-//! Authorizers and HTTP APIs come later, in ADR 0048's order of work.
+//! A REST API's route may be behind a Cognito authorizer, which asks an imitated user pool to check each
+//! token, a call between imitations, and passes the token's claims on to the function as text.
+//!
+//! HTTP APIs come later, in ADR 0048's order of work.
 
 mod routes;
 mod websocket;
@@ -126,6 +129,28 @@ impl ApiGateway {
                                 Some(Val::Duration(MAXIMUM_TIMEOUT)),
                             ),
                             setting("respond", Type::Bool, Some(Val::Bool(false))),
+                            setting("authorizer", Type::Resource(&["authorizer"]), None),
+                        ],
+                        "nothing",
+                        false,
+                    ),
+                    kind(
+                        "authorizer",
+                        vec![
+                            required("api", Type::Resource(&["rest_api"])),
+                            required("type", Type::Text),
+                            required(
+                                "user_pool",
+                                Type::Reference {
+                                    imitation: "cognito",
+                                    kind: "user_pool",
+                                },
+                            ),
+                            setting(
+                                "header",
+                                Type::Text,
+                                Some(Val::Text("Authorization".into())),
+                            ),
                         ],
                         "nothing",
                         false,
@@ -223,6 +248,27 @@ impl Imitation for ApiGateway {
             };
             apis.insert(r.name.clone(), Api { stage, kind });
         }
+        let mut authorizers: BTreeMap<String, Authorizer> = BTreeMap::new();
+        for r in resources.iter().filter(|r| r.kind == "authorizer") {
+            let what = format!("the authorizer `{}`", r.name);
+            let kind = text(&r.settings, "type").expect("a required setting");
+            if kind != "cognito_user_pools" {
+                return Err(format!(
+                    "{what}'s `type` is \"cognito_user_pools\" on a REST API; \"{kind}\" is not one the imitation has"
+                ));
+            }
+            let pool = text(&r.settings, "user_pool").expect("a required setting");
+            let (dependency, pool) = pool.split_once('.').expect("checked: a reference");
+            authorizers.insert(
+                r.name.clone(),
+                Authorizer {
+                    api: text(&r.settings, "api").expect("a required setting"),
+                    dependency: dependency.to_string(),
+                    pool: pool.to_string(),
+                    header: text(&r.settings, "header").unwrap_or_else(|| "Authorization".into()),
+                },
+            );
+        }
         let mut routes: Vec<Route> = Vec::new();
         for r in resources.iter().filter(|r| r.kind == "route") {
             let what = format!("the route `{}`", r.name);
@@ -299,6 +345,15 @@ impl Imitation for ApiGateway {
                     "{what}'s `respond` sends the function's result to the client, which `{key}` has no WebSocket for"
                 ));
             }
+            let authorizer = text(&r.settings, "authorizer");
+            if let Some(a) = &authorizer
+                && authorizers[a].api != api
+            {
+                return Err(format!(
+                    "{what} is on `{api}`, and its authorizer `{a}` is on `{}`; a route's authorizer is its own API's",
+                    authorizers[a].api
+                ));
+            }
             routes.push(Route {
                 name: r.name.clone(),
                 api,
@@ -306,6 +361,7 @@ impl Imitation for ApiGateway {
                 target,
                 timeout,
                 respond,
+                authorizer,
             });
         }
         let mut responses: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
@@ -336,6 +392,7 @@ impl Imitation for ApiGateway {
         Ok(Box::new(State {
             account,
             apis,
+            authorizers,
             routes,
             responses,
             requests: 0,
@@ -389,6 +446,17 @@ struct Route {
     timeout: i64,
     /// On a WebSocket API, whether the function's result is sent to the client.
     respond: bool,
+    /// The authorizer a request must pass first, on a REST API.
+    authorizer: Option<String>,
+}
+
+/// A Cognito authorizer: the user pool whose ID tokens it accepts, and the header it takes them from.
+#[derive(Debug, Clone)]
+struct Authorizer {
+    api: String,
+    dependency: String,
+    pool: String,
+    header: String,
 }
 
 /// What waits for the function a route invoked.
@@ -396,6 +464,14 @@ struct Route {
 enum Pending {
     /// A REST API's request.
     Rest { api: String, request_id: String },
+    /// A REST API's request, for its authorizer's user pool to check the token.
+    Authorize {
+        api: String,
+        request_id: String,
+        route: Box<Route>,
+        params: routes::Parameters,
+        request: Box<Request>,
+    },
     /// A WebSocket's upgrade, for `$connect`.
     Connect { connection: String },
     /// A message, for its route.
@@ -412,6 +488,7 @@ enum Pending {
 struct State {
     account: String,
     apis: BTreeMap<String, Api>,
+    authorizers: BTreeMap<String, Authorizer>,
     routes: Vec<Route>,
     /// The headers of each gateway response, by API and type.
     responses: BTreeMap<(String, String), Vec<(String, String)>>,
@@ -498,6 +575,57 @@ impl State {
             };
         };
         let route = route.clone();
+        if let Some(name) = &route.authorizer {
+            let a = &self.authorizers[name];
+            let Some(token) = request.header(&a.header).filter(|t| !t.is_empty()) else {
+                return self.unauthorized(api, &request_id);
+            };
+            let call = Handled::Call {
+                dependency: a.dependency.clone(),
+                resource: a.pool.clone(),
+                operation: "check".into(),
+                fields: vec![
+                    ("token".into(), Val::Text(token.to_string())),
+                    ("token_use".into(), Val::Text("id".into())),
+                ],
+            };
+            self.pending.insert(
+                id,
+                Pending::Authorize {
+                    api: api.to_string(),
+                    request_id,
+                    route: Box::new(route),
+                    params,
+                    request: Box::new(request.clone()),
+                },
+            );
+            return call;
+        }
+        self.dispatch(now, id, api, &route, &params, request, request_id, None)
+    }
+
+    /// The authorizer's refusal: `401` `{"message": "Unauthorized"}`, and the function is not invoked.
+    fn unauthorized(&self, api: &str, request_id: &str) -> Handled {
+        Handled::Answer {
+            answer: self.gateway_answer(api, "UNAUTHORIZED", 401, "Unauthorized", request_id),
+            poll: false,
+        }
+    }
+
+    /// What a REST API's route does with a request that may reach it: a mock's answer, or its function
+    /// invoked, with the authorizer's claims, each as text.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &mut self,
+        now: i64,
+        id: RequestId,
+        api: &str,
+        route: &Route,
+        params: &routes::Parameters,
+        request: &Request,
+        request_id: String,
+        claims: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Handled {
         match &route.target {
             Target::Mock { status, headers } => {
                 let mut headers = headers.clone();
@@ -524,14 +652,14 @@ impl State {
                     headers: &request.headers,
                     body: &request.body,
                     resource: &resource.to_string(),
-                    path_parameters: &params,
+                    path_parameters: params,
                     stage: &stage,
                     request_id: &request_id,
                     api_id: api,
                     account: &self.account,
                     domain,
                     now_ms: now,
-                    claims: None,
+                    claims: claims.as_ref(),
                 });
                 self.pending.insert(
                     id,
@@ -602,6 +730,11 @@ impl Instance for State {
                 request_id,
             } => return self.answered(&connection, respond, &request_id, invoked),
             Pending::Disconnect => return Handled::Done,
+            Pending::Authorize { .. } => {
+                return Handled::Unsupported(format!(
+                    "an invocation for request {id}, which waits for its authorizer"
+                ));
+            }
         };
         let failed = |s: &State| {
             s.gateway_answer(
@@ -642,6 +775,55 @@ impl Instance for State {
         Handled::Answer {
             answer,
             poll: false,
+        }
+    }
+
+    fn called(
+        &mut self,
+        now: i64,
+        id: RequestId,
+        result: Result<Vec<(String, Val)>, String>,
+        _c: &mut dyn Chooser,
+    ) -> Handled {
+        let Some(Pending::Authorize {
+            api,
+            request_id,
+            route,
+            params,
+            request,
+        }) = self.pending.remove(&id)
+        else {
+            return Handled::Unsupported(format!(
+                "a call for request {id}, which nothing asked for"
+            ));
+        };
+        let fields = match result {
+            Ok(fields) => fields,
+            Err(why) => {
+                return Handled::Unsupported(format!(
+                    "the authorizer's user pool refused to check a token: {why}"
+                ));
+            }
+        };
+        let field = |n: &str| fields.iter().find(|(k, _)| k == n).map(|(_, v)| v);
+        match (field("accepted"), field("claims")) {
+            (Some(Val::Bool(true)), Some(Val::Object(claims))) => {
+                let claims = claims
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::from(claim_text(k, v))))
+                    .collect();
+                self.dispatch(
+                    now,
+                    id,
+                    &api,
+                    &route,
+                    &params,
+                    &request,
+                    request_id,
+                    Some(claims),
+                )
+            }
+            _ => self.unauthorized(&api, &request_id),
         }
     }
 
@@ -720,6 +902,48 @@ impl Instance for State {
     fn observations(&mut self) -> Vec<Observed> {
         Vec::new()
     }
+}
+
+/// A claim as a REST API's Cognito authorizer passes it on: as text, `true` as `"true"`, a list joined
+/// with commas, and `exp` and `iat` as Java writes a date, as API Gateway does.
+fn claim_text(name: &str, v: &Val) -> String {
+    match (name, v) {
+        ("exp" | "iat", Val::Int(secs)) => java_date(*secs),
+        (_, Val::Text(t)) => t.clone(),
+        (_, Val::List(items)) => items
+            .iter()
+            .map(|i| claim_text("", i))
+            .collect::<Vec<_>>()
+            .join(","),
+        (_, other) => other.to_json().to_string(),
+    }
+}
+
+/// `secs` since the Unix epoch as Java's `Date.toString` writes it in UTC: `Tue Jan 01 00:00:00 UTC 2030`.
+fn java_date(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{} {} {day:02} {:02}:{:02}:{:02} UTC {year}",
+        DAYS[days.rem_euclid(7) as usize],
+        MONTHS[(month - 1) as usize],
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 /// What the tests read of an answer.

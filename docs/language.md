@@ -1125,6 +1125,19 @@ dependency gateway {
     headers = {"Access-Control-Allow-Origin": "*"}
   }
 
+  authorizer users {
+    api = public
+    type = "cognito_user_pools"
+    user_pool = cognito.users
+  }
+
+  route me {
+    api = public
+    key = "GET /me"
+    function = echo
+    authorizer = users
+  }
+
   websocket_api ws
 
   route connect {
@@ -1146,7 +1159,8 @@ dependency gateway {
 | Settings | `region` (`"eu-west-1"`), `account` (`"000000000000"`) |
 | Resource `rest_api` | an entry point; `stage` (`"default"`) |
 | Resource `websocket_api` | an entry point; `stage` (`"default"`); `route_selection`, a field of a message's JSON body, `"$request.body.<field>"` (`"$request.body.action"`) |
-| Resource `route` | `api`, a `rest_api` or `websocket_api` of the dependency (required); `key` (required): on a REST API `"<METHOD> <path>"` with `ANY`, `{<name>}` and a last `{<name>+}`, on a WebSocket API `"$connect"`, `"$disconnect"`, `"$default"` or a value of the route selection expression; either `function`, a service on `lambda`, which it invokes through a Lambda proxy integration, or, on a REST API, `mock_status`, which it answers itself, with `response_headers` and no body; `timeout` (`29s`, between `50ms` and `29s`); `respond` (`false`), on a WebSocket API's message route, whether the function's result is sent to the client |
+| Resource `route` | `api`, a `rest_api` or `websocket_api` of the dependency (required); `key` (required): on a REST API `"<METHOD> <path>"` with `ANY`, `{<name>}` and a last `{<name>+}`, on a WebSocket API `"$connect"`, `"$disconnect"`, `"$default"` or a value of the route selection expression; either `function`, a service on `lambda`, which it invokes through a Lambda proxy integration, or, on a REST API, `mock_status`, which it answers itself, with `response_headers` and no body; `timeout` (`29s`, between `50ms` and `29s`); `respond` (`false`), on a WebSocket API's message route, whether the function's result is sent to the client; `authorizer`, an authorizer of the route's REST API, which a request passes first |
+| Resource `authorizer` | `api`, a `rest_api` (required); `type`, `"cognito_user_pools"` (required); `user_pool`, a pool of an imitated Cognito, as `cognito.users` (required); `header`, where the token is (`"Authorization"`) |
 | Resource `gateway_response` | `api`, a `rest_api` (required); `type`, one of `"DEFAULT_4XX"`, `"DEFAULT_5XX"`, `"MISSING_AUTHENTICATION_TOKEN"`, `"UNAUTHORIZED"`, `"INTEGRATION_TIMEOUT"` and `"INTEGRATION_FAILURE"` (required); `headers`, added to the gateway's own answers of that type, or of that class for a `DEFAULT_` type |
 | Choice points | `disconnect`, when a client goes away or a function deletes its connection: `$disconnect` invoked, or not; and through each function, its platform's own |
 
@@ -1169,6 +1183,14 @@ response that is not a JSON object with an integer `statusCode` and a text `body
 or timeout; `504` `{"message": "Endpoint request timed out"}` when the route's timeout passes first, while
 the function goes on until its own.
 
+A route with an `authorizer` takes the token from its header, as it is, and the gateway asks the user pool
+to check it, as `do cognito check` does, with `token_use` `"id"`. A request without one, or with one the
+pool does not accept, is answered `401` `{"message": "Unauthorized"}`, with the headers of the API's
+`UNAUTHORIZED` or `DEFAULT_4XX` gateway response, and the function is not invoked. A token it accepts gives
+its claims in `requestContext.authorizer.claims`, each as text: `true` as `"true"`, a list such as
+`cognito:groups` joined with commas, and `exp` and `iat` as Java writes a date, `Tue Jan 01 00:00:00 UTC
+2030`.
+
 A WebSocket API holds each client's WebSocket. A subscription opened `to gateway.ws` upgrades to one, and
 the gateway invokes `$connect` with the upgrade's headers and query; the upgrade is accepted, with the
 headers the function's response gives, such as the `Sec-WebSocket-Protocol` it chose, when its `statusCode`
@@ -1189,8 +1211,8 @@ closes, after 10 minutes without a message or 2 hours open on the service's cloc
 128 KB, ends the connection, and `$disconnect` is invoked with `disconnectStatusCode` and
 `disconnectReason`, or not: that is the `disconnect` choice, 0 being invoked, which the step that
 disconnects draws, and which a report shows as `(no $disconnect)` on its line. The step ends once every
-invocation the gateway made is done. Authorizers and HTTP APIs come in later steps of ADR 0048; API
-Gateway's control plane is outside what is imitated.
+invocation the gateway made is done. HTTP APIs come in a later step of ADR 0048, and a WebSocket API has no
+Cognito authorizer, as on AWS; API Gateway's control plane is outside what is imitated.
 
 ### Cognito
 
@@ -1225,6 +1247,7 @@ dependency cognito {
 | `do cognito refresh to <dependency>.<client> with token <text>` | the app uses a refresh token; the same result fields, with no new refresh token, as Cognito gives none |
 | `do cognito sign_out to <dependency>.<pool> with token <text>` | the user of an access token signs out everywhere: their refresh tokens stop working, but tokens already issued verify until they expire |
 | `do cognito forge from <dependency>.<pool> with token <text>` | result field `token`: a token the pool issued, with one defect the test case chooses (below) |
+| `do cognito check to <dependency>.<pool> with token <text>[, token_use <text>]` | result fields `accepted` and `claims`: whether the pool accepts the token as one of its `token_use` tokens (`"id"`), signed with its keys, issued by it to one of its clients and not expired, as an API Gateway authorizer asks it |
 | `expect cognito create_user to <dependency>.<pool> [with username <text>, attributes <object>, groups <list>]` | the service created a user (`AdminCreateUser`); `attributes` are those it gave, as text |
 | `expect cognito update_user to <dependency>.<pool> [with username <text>, attributes <object>]` | the service changed a user's attributes (`AdminUpdateUserAttributes`): those it gave |
 | `expect cognito delete_user to <dependency>.<pool> [with username <text>]` | the service deleted a user (`AdminDeleteUser`) |
@@ -1256,7 +1279,7 @@ created with a temporary password must choose another before signing in; a user 
 `sub`; errors are Cognito's, such as `NotAuthorizedException` for a wrong password or an unknown user, and
 `UsernameExistsException`. `GetUser` and `GlobalSignOut` refuse an access token whose user has signed out
 since it was issued. Any other operation, `USER_SRP_AUTH`, and custom authentication with the pool's
-triggers are outside what is imitated, and so is the check API Gateway's authorizer makes.
+triggers are outside what is imitated.
 
 ## Infrastructure run from an image
 

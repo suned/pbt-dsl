@@ -185,6 +185,19 @@ impl Cognito {
                         vec![field("token", Type::Text, true)],
                         vec![field("token", Type::Text, true)],
                     ),
+                    // What an authorizer of another imitation asks (ADR 0048, 0049).
+                    operation(
+                        "check",
+                        "to",
+                        vec![
+                            field("token", Type::Text, true),
+                            field("token_use", Type::Text, false),
+                        ],
+                        vec![
+                            field("accepted", Type::Bool, true),
+                            field("claims", Type::Json, true),
+                        ],
+                    ),
                 ],
                 observations: vec![
                     observation(
@@ -794,6 +807,44 @@ impl State {
         })
     }
 
+    /// Whether pool `pool` accepts `token` as one of its tokens of `token_use` (`"id"` unless given), and its
+    /// claims if it does: one of its keys signed it, its issuer is the pool's, it has not expired by `now`,
+    /// and it was issued to one of the pool's clients. Nothing about the user is looked up, as an
+    /// authorizer looks nothing up.
+    fn check(&self, pool: &str, args: &[(String, Val)], now: i64) -> Performed {
+        let refused = || {
+            results(vec![
+                ("accepted", Val::Bool(false)),
+                ("claims", Val::Object(BTreeMap::new())),
+            ])
+        };
+        let token = arg_text(args, "token").unwrap_or_default();
+        let wanted = arg_text(args, "token_use").unwrap_or_else(|| "id".into());
+        let Some((parsed, _)) = self.issued_by(pool, &token) else {
+            return refused();
+        };
+        let claim = |n: &str| parsed.claim(n).cloned().unwrap_or(Json::Null);
+        let unexpired = claim("exp")
+            .as_i64()
+            .is_some_and(|e| e > now.div_euclid(1000));
+        let used = claim("token_use").as_str() == Some(wanted.as_str());
+        let client = match wanted.as_str() {
+            "access" => claim("client_id"),
+            _ => claim("aud"),
+        };
+        let ours = self
+            .clients
+            .values()
+            .any(|c| c.pool == pool && client.as_str() == Some(c.id.as_str()));
+        if !(unexpired && used && ours) {
+            return refused();
+        }
+        results(vec![
+            ("accepted", Val::Bool(true)),
+            ("claims", Val::from_json(&parsed.claims)),
+        ])
+    }
+
     /// The keys served at an issuer's path, `/<pool id>/.well-known/…`: a declared pool's, or another
     /// pool's that `forge` signs with.
     fn served_pool(&self, id: &str) -> bool {
@@ -955,7 +1006,7 @@ impl Instance for State {
             )));
         };
         let wants = match operation {
-            "create_user" | "sign_out" | "forge" => "user_pool",
+            "create_user" | "sign_out" | "forge" | "check" => "user_pool",
             "sign_in" | "refresh" => "client",
             other => {
                 return Err(Refusal::Mistake(format!(
@@ -982,6 +1033,7 @@ impl Instance for State {
             "sign_in" => self.sign_in(resource, args, now),
             "refresh" => self.refresh(resource, args, now),
             "sign_out" => self.sign_out(resource, args, now),
+            "check" => Ok(self.check(resource, args, now)),
             _ => self.forge(resource, args, now, c),
         }
     }

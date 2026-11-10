@@ -172,7 +172,7 @@ crates/
   pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037)
   pbt-sqs/           Amazon SQS, imitated against that interface only
   pbt-eventbridge/   Amazon EventBridge, imitated against that interface only: rules, patterns and targets (ADR 0047)
-  pbt-api-gateway/   Amazon API Gateway in front of Lambda functions, imitated: REST APIs, routes, mocks and gateway responses, WebSocket APIs and the Management API (ADR 0048)
+  pbt-api-gateway/   Amazon API Gateway in front of Lambda functions, imitated: REST APIs, routes, mocks, gateway responses and Cognito authorizers, WebSocket APIs and the Management API (ADR 0048)
   pbt-cognito/       Amazon Cognito user pools, imitated against that interface only: users, sign-in, tokens and forged ones (ADR 0049)
   pbt-tls/           the run's certificate authority, and TLS for imitations at an https:// address (ADR 0049)
   pbt-runner/        runs the SUT as a plain process, without isolation

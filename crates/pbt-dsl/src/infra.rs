@@ -17,7 +17,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -327,6 +327,7 @@ impl Infra {
     ) -> io::Result<Infra> {
         let mut hosts = Vec::new();
         let invoker = Arc::new(Invoker::default());
+        let peers: Peers = Arc::new(OnceLock::new());
         for (i, d) in dependencies.iter().enumerate() {
             let instance = create(d).map_err(io::Error::other)?;
             let bind = || -> io::Result<(TcpListener, SocketAddr)> {
@@ -361,6 +362,7 @@ impl Infra {
                 tls: tls.clone(),
                 shared: Arc::clone(&shared),
                 invoker: Arc::clone(&invoker),
+                peers: Arc::clone(&peers),
                 stop: Arc::clone(&stop),
             };
             let own = serving(listener, None, Client::Service);
@@ -382,6 +384,13 @@ impl Infra {
                 stop,
             });
         }
+        let _ = peers.set(
+            dependencies
+                .iter()
+                .zip(&hosts)
+                .map(|(d, h)| (d.name.clone(), Arc::clone(&h.shared)))
+                .collect(),
+        );
         Ok(Infra {
             hosts,
             invoker,
@@ -739,6 +748,10 @@ pub fn entry_points(d: &DependencyDef) -> Vec<String> {
         .collect()
 }
 
+/// Every imitation's state, by its dependency's name, for the calls between them (ADR 0048), once all
+/// have started.
+type Peers = Arc<OnceLock<Vec<(String, Arc<Shared>)>>>;
+
 /// One listener of an imitation: its own address, or one of its entry points for one kind of client.
 struct Serving {
     listener: TcpListener,
@@ -747,6 +760,7 @@ struct Serving {
     tls: Option<pbt_tls::Server>,
     shared: Arc<Shared>,
     invoker: Arc<Invoker>,
+    peers: Peers,
     stop: Arc<AtomicBool>,
 }
 
@@ -757,6 +771,7 @@ struct Reached {
     client: Client,
     shared: Arc<Shared>,
     invoker: Arc<Invoker>,
+    peers: Peers,
     stop: Arc<AtomicBool>,
 }
 
@@ -768,6 +783,7 @@ fn accept(serving: Serving) {
         tls,
         shared,
         invoker,
+        peers,
         stop,
     } = serving;
     let reached = Reached {
@@ -775,6 +791,7 @@ fn accept(serving: Serving) {
         client,
         shared: Arc::clone(&shared),
         invoker,
+        peers,
         stop: Arc::clone(&stop),
     };
     while !stop.load(Ordering::SeqCst) {
@@ -852,33 +869,56 @@ fn invocations<'a>(
     mut handled: Handled,
 ) -> (MutexGuard<'a, Inner>, Handled) {
     let shared = &*reached.shared;
-    while let Handled::Invoke {
-        function,
-        payload,
-        wait,
-    } = handled
-    {
-        inner.busy += 1;
-        drop(inner);
-        let (tx, rx) = mpsc::channel();
-        {
-            let (reached, function) = (reached.clone(), function.clone());
-            thread::spawn(move || {
-                let invoked = reached.invoker.invoke(&function, &payload);
-                let _ = tx.send(invoked);
-                let mut inner = reached.shared.inner.lock().expect("imitation");
+    loop {
+        match handled {
+            Handled::Invoke {
+                function,
+                payload,
+                wait,
+            } => {
+                inner.busy += 1;
+                drop(inner);
+                let (tx, rx) = mpsc::channel();
+                {
+                    let (reached, function) = (reached.clone(), function.clone());
+                    thread::spawn(move || {
+                        let invoked = reached.invoker.invoke(&function, &payload);
+                        let _ = tx.send(invoked);
+                        let mut inner = reached.shared.inner.lock().expect("imitation");
+                        inner.busy -= 1;
+                        inner.last_activity = Instant::now();
+                        reached.shared.changed.notify_all();
+                    });
+                }
+                let invoked = rx
+                    .recv_timeout(Duration::from_millis(wait.max(0) as u64))
+                    .unwrap_or(Invoked::Late);
+                inner = shared.inner.lock().expect("imitation");
+                let now = inner.now;
+                let (instance, mut c) = inner.parts();
+                handled = instance.resume(now, id, invoked, &mut c);
+            }
+            Handled::Call {
+                dependency,
+                resource,
+                operation,
+                fields,
+            } => {
+                // The imitation's own state is let go of first, so that two imitations may call each other.
+                inner.busy += 1;
+                drop(inner);
+                let result = call(reached, &dependency, &resource, &operation, &fields);
+                inner = shared.inner.lock().expect("imitation");
                 inner.busy -= 1;
-                inner.last_activity = Instant::now();
-                reached.shared.changed.notify_all();
-            });
+                let now = inner.now;
+                let (instance, mut c) = inner.parts();
+                handled = instance.called(now, id, result, &mut c);
+            }
+            other => {
+                handled = other;
+                break;
+            }
         }
-        let invoked = rx
-            .recv_timeout(Duration::from_millis(wait.max(0) as u64))
-            .unwrap_or(Invoked::Late);
-        inner = shared.inner.lock().expect("imitation");
-        let now = inner.now;
-        let (instance, mut c) = inner.parts();
-        handled = instance.resume(now, id, invoked, &mut c);
         inner.send();
         shared.changed.notify_all();
     }
@@ -967,7 +1007,7 @@ fn serve(mut stream: impl Connection, secure: bool, reached: &Reached) -> io::Re
                     drop(inner);
                     return write(&mut stream, &not_imitated(&what));
                 }
-                Handled::Invoke { .. } => unreachable!("invoked above"),
+                Handled::Invoke { .. } | Handled::Call { .. } => unreachable!("done above"),
             }
         }
         match held.recv() {
@@ -976,6 +1016,37 @@ fn serve(mut stream: impl Connection, secure: bool, reached: &Reached) -> io::Re
             Err(_) => Ok(()),
         }
     }
+}
+
+/// Performs an operation of another imitation for one that asked for it while handling a request
+/// (ADR 0048): its result fields, or why it was refused.
+fn call(
+    reached: &Reached,
+    dependency: &str,
+    resource: &str,
+    operation: &str,
+    fields: &[(String, Val)],
+) -> Result<Vec<(String, Val)>, String> {
+    let target = reached
+        .peers
+        .get()
+        .and_then(|peers| peers.iter().find(|(name, _)| name == dependency))
+        .map(|(_, shared)| Arc::clone(shared))
+        .ok_or_else(|| format!("`{dependency}` is not a dependency"))?;
+    let mut inner = target.inner.lock().expect("imitation");
+    let now = inner.now;
+    let (instance, mut c) = inner.parts();
+    let performed = instance.perform(now, operation, resource, fields, &mut c);
+    let result = match performed {
+        Ok(mut performed) => {
+            route(&mut inner, std::mem::take(&mut performed.answers));
+            Ok(performed.results)
+        }
+        Err(Refusal::Mistake(why) | Refusal::Refused(why)) => Err(why),
+    };
+    inner.send();
+    target.changed.notify_all();
+    result
 }
 
 /// The answer to a request outside what the imitation implements (ADR 0037).
