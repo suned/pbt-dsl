@@ -759,8 +759,13 @@ impl Spec {
                 .dependencies
                 .iter()
                 .map(|d| {
+                    // An imitation with entry points names hosts under its own, one for each (ADR 0048).
+                    let mut names = vec![d.host.clone()];
+                    if !infra::entry_points(d).is_empty() {
+                        names.push(format!("*.{}", d.host));
+                    }
                     d.tls
-                        .then(|| authority.server(std::slice::from_ref(&d.host)))
+                        .then(|| authority.server(&names))
                         .transpose()
                         .map_err(|e| format!("a certificate for `{}`: {e}", d.name))
                 })

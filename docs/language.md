@@ -955,7 +955,10 @@ action placement(m from one of placed_order) {
 - **Entry points.** Some kinds of resource are entry points, such as a gateway's APIs (ADR 0048): a
   request line reaches one as `to <dependency>.<resource>`, and `{<dependency>.<resource>}` in another
   service's `command` or `env` stands for its address: in a VM, the resource's name under the host after
-  `at`, at its port (`public.execute-api.test:80`); without isolation, a host port of its own.
+  `at`, at its port (`public.execute-api.test:80`); without isolation, a host port of its own. An
+  imitation at an `https://` address serves its entry points over TLS too, with a certificate for
+  `*.<host>` as well as its host, so that a function reaches `"https://{gateway.ws}"`; the
+  specification's own request lines reach it in plain HTTP.
 - **`{<dependency>}`** in `command` and `env` stands for the address the service reaches it at: in a VM,
   the one after `at`, as `<host>:<port>`, whose connections the VM's network passes to the imitation;
   without isolation, the host port the imitation listens on. An imitation runs on the host, so

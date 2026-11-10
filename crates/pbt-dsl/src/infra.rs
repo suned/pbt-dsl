@@ -355,11 +355,12 @@ impl Infra {
             });
             let stop = Arc::new(AtomicBool::new(false));
             let tls = tls.get(i).cloned().flatten();
+            // The specification's own request lines are plain HTTP, whatever the address (ADR 0048).
             let serving = |listener, entry: Option<String>, client| Serving {
                 listener,
                 entry,
                 client,
-                tls: tls.clone(),
+                tls: tls.clone().filter(|_| client == Client::Service),
                 shared: Arc::clone(&shared),
                 invoker: Arc::clone(&invoker),
                 peers: Arc::clone(&peers),
