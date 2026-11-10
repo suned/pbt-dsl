@@ -706,3 +706,70 @@ fn a_check_accepts_the_pool_s_own_tokens_with_their_claims_and_no_forged_one() {
         );
     }
 }
+
+#[test]
+fn each_password_flow_is_allowed_on_its_own() {
+    let client = |name: &str, flows: &[&str]| {
+        resource(
+            "client",
+            name,
+            vec![
+                ("pool", Val::Text("users".into())),
+                (
+                    "auth_flows",
+                    Val::List(flows.iter().map(|f| Val::Text(f.to_string())).collect()),
+                ),
+            ],
+        )
+    };
+    let mut s = Cognito::new()
+        .create(
+            &at(),
+            &[],
+            &[
+                resource(
+                    "user_pool",
+                    "users",
+                    vec![("id", Val::Text("eu-west-1_notices".into()))],
+                ),
+                client("app", &["user_password"]),
+                client("backend", &["admin_user_password"]),
+            ],
+        )
+        .unwrap();
+    create_ada(&mut s);
+    let sign_in = |s: &mut Box<dyn Instance>, op: &str, flow: &str, client: &str| {
+        call(
+            s,
+            NOW,
+            op,
+            json!({"AuthFlow": flow, "ClientId": client, "UserPoolId": "eu-west-1_notices",
+                   "AuthParameters": {"USERNAME": "ada", "PASSWORD": "notices-1"}}),
+        )
+    };
+    let (_, refused) = sign_in(
+        &mut s,
+        "AdminInitiateAuth",
+        "ADMIN_USER_PASSWORD_AUTH",
+        "app",
+    );
+    assert_eq!(
+        (refused["__type"].as_str(), refused["message"].as_str()),
+        (
+            Some("InvalidParameterException"),
+            Some("ADMIN_USER_PASSWORD_AUTH flow not enabled for this client")
+        )
+    );
+    assert_eq!(
+        sign_in(&mut s, "InitiateAuth", "USER_PASSWORD_AUTH", "backend").0,
+        400
+    );
+    assert_eq!(
+        sign_in(&mut s, "InitiateAuth", "USER_PASSWORD_AUTH", "app").0,
+        200
+    );
+    assert_eq!(
+        sign_in(&mut s, "AdminInitiateAuth", "ADMIN_NO_SRP_AUTH", "backend").0,
+        200
+    );
+}

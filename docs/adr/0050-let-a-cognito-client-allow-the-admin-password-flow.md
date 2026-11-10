@@ -1,6 +1,6 @@
 # 0050. Let a Cognito client allow the admin password flow
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-10
 - **Deciders:** project owner
 - **Related:** [0049](0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md)

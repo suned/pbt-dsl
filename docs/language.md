@@ -1244,7 +1244,7 @@ dependency cognito {
 |---|---|
 | Settings | `region` (`"eu-west-1"`), `account` (`"000000000000"`) |
 | Resource `user_pool` | `id` (`"<region>_<name>"`): `<region>_` and letters and digits |
-| Resource `client` | `pool`, a user pool of the dependency (required); `id` (the resource's name); `auth_flows`, among `"user_password"`, `"custom_auth"` and `"refresh_token"` (all three); `id_token_validity` and `access_token_validity` (`1h`), `refresh_token_validity` (`720h`) |
+| Resource `client` | `pool`, a user pool of the dependency (required); `id` (the resource's name); `auth_flows`, among `"user_password"`, `"admin_user_password"`, `"custom_auth"` and `"refresh_token"` (all four; [ADR 0050](adr/0050-let-a-cognito-client-allow-the-admin-password-flow.md)); `id_token_validity` and `access_token_validity` (`1h`), `refresh_token_validity` (`720h`) |
 | `do cognito create_user to <dependency>.<pool> with username <text>[, password <text>][, attributes <object>][, groups <list>]` | an administrator creates a user with a permanent password; result fields `created`, false when the username is taken, and `sub` |
 | `do cognito sign_in to <dependency>.<client> with username <text>, password <text>` | the app signs a user in with `USER_PASSWORD_AUTH`; result fields `signed_in`, `id_token`, `access_token` and `refresh_token` (`null` unless signed in), and `challenges` |
 | `do cognito refresh to <dependency>.<client> with token <text>` | the app uses a refresh token; the same result fields, with no new refresh token, as Cognito gives none |
@@ -1274,7 +1274,9 @@ clock. The report names it on the step's line, such as `forge (forged: alg none)
 
 Services reach Cognito's API at the same address, over AWS JSON 1.1 with any credentials, as an AWS SDK
 does with no endpoint configured: `InitiateAuth` and `AdminInitiateAuth` with a password
-(`USER_PASSWORD_AUTH`, `ADMIN_USER_PASSWORD_AUTH`, which a client allows with `"user_password"`) or a
+(`USER_PASSWORD_AUTH`, which a client allows with `"user_password"`, and `ADMIN_USER_PASSWORD_AUTH` or
+`ADMIN_NO_SRP_AUTH`, which it allows with `"admin_user_password"`; a flow it does not allow is refused with
+`InvalidParameterException`) or a
 refresh token, `RespondToAuthChallenge` and `AdminRespondToAuthChallenge` for `NEW_PASSWORD_REQUIRED`,
 `AdminCreateUser`, `AdminGetUser`, `AdminUpdateUserAttributes`, `AdminDeleteUser`, `AdminSetUserPassword`,
 `AdminAddUserToGroup`, `GetUser`, `GlobalSignOut`, `AdminUserGlobalSignOut` and `RevokeToken`. A user

@@ -35,7 +35,12 @@ impl Default for Cognito {
 }
 
 /// The flows a client may allow, as a specification writes them.
-const FLOWS: [&str; 3] = ["user_password", "custom_auth", "refresh_token"];
+const FLOWS: [&str; 4] = [
+    "user_password",
+    "admin_user_password",
+    "custom_auth",
+    "refresh_token",
+];
 
 /// The defects a forged token has, by the value of the choice point `defect`, as the report names them.
 const DEFECTS: [&str; 6] = [
@@ -300,7 +305,7 @@ impl Imitation for Cognito {
                     .map(|f| match f {
                         Val::Text(t) if FLOWS.contains(&t.as_str()) => Ok(t.clone()),
                         other => Err(format!(
-                            "the client `{}`'s `auth_flows` are among \"user_password\", \"custom_auth\" and \"refresh_token\"; {} is not one",
+                            "the client `{}`'s `auth_flows` are among \"user_password\", \"admin_user_password\", \"custom_auth\" and \"refresh_token\"; {} is not one",
                             r.name,
                             other.to_json()
                         )),

@@ -348,11 +348,16 @@ impl State {
         let auth = params.get("AuthParameters").unwrap_or(&empty);
         let allows = |f: &str| self.clients[&client].flows.iter().any(|x| x == f);
         match flow {
-            // The admin password flow is allowed with the password flow (ADR 0049's `auth_flows`).
+            // Each password flow is allowed on its own (ADR 0050).
             "USER_PASSWORD_AUTH" | "ADMIN_USER_PASSWORD_AUTH" | "ADMIN_NO_SRP_AUTH"
                 if (flow == "USER_PASSWORD_AUTH") != admin =>
             {
-                if !allows("user_password") {
+                let needs = if admin {
+                    "admin_user_password"
+                } else {
+                    "user_password"
+                };
+                if !allows(needs) {
                     return Err(invalid(format!("{flow} flow not enabled for this client")));
                 }
                 let username = text(auth, "USERNAME")?.to_string();
