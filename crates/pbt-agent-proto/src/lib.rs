@@ -17,6 +17,10 @@ pub const fn forward_port(port: u16) -> u32 {
 /// Where the agent serves a Lambda function's program the Runtime API (ADR 0044): `AWS_LAMBDA_RUNTIME_API`.
 pub const RUNTIME_API: &str = "127.0.0.1:9001";
 
+/// Where `Trust` writes the certificate of the run's authority in the root (ADR 0049), which
+/// `NODE_EXTRA_CA_CERTS` names.
+pub const TRUSTED_CERTIFICATE: &str = "/pbt/ca.pem";
+
 /// The directory a SUT may write to. Its changes are reported by `FileEffects`.
 pub const WORK_DIR: &str = "/work";
 
@@ -77,6 +81,12 @@ pub enum Request {
     /// Sent once for each port a service declares (ADR 0041).
     Forward {
         port: u16,
+    },
+    /// Adds `certificate`, an authority's in PEM, to each system bundle of trusted authorities the
+    /// prepared root has, and writes it to `TRUSTED_CERTIFICATE` (ADR 0049). Sent after `PrepareRoot`, before
+    /// anything starts.
+    Trust {
+        certificate: String,
     },
     /// Writes every file system's changes to its disk, so that a saved VM and its disks agree.
     Sync,

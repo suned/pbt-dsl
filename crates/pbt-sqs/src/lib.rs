@@ -782,10 +782,11 @@ impl State {
         Ok(json!({"Successful": successful, "Failed": failed}))
     }
 
+    /// `origin` is where the service reached the imitation, `<scheme>://<host>`.
     fn call(
         &mut self,
         id: RequestId,
-        host: &str,
+        origin: &str,
         operation: &str,
         params: &Json,
     ) -> Result<Handled, Failure> {
@@ -806,7 +807,7 @@ impl State {
                         message: "The specified queue does not exist.".into(),
                     });
                 }
-                ok(json!({"QueueUrl": format!("http://{host}/{}/{name}", self.account)}))
+                ok(json!({"QueueUrl": format!("{origin}/{}/{name}", self.account)}))
             }
             "SendMessage" => {
                 let queue = self.queue_of(params)?;
@@ -962,7 +963,8 @@ impl Instance for State {
                 }
             }
         };
-        match self.call(id, host, operation, &params) {
+        let scheme = if request.secure { "https" } else { "http" };
+        match self.call(id, &format!("{scheme}://{host}"), operation, &params) {
             Ok(h) => h,
             Err(f) if f.status == 0 => {
                 Handled::Unsupported(format!("{operation} with {}", f.message))
@@ -1179,6 +1181,7 @@ mod tests {
             path: "/".into(),
             headers: vec![("X-Amz-Target".into(), format!("AmazonSQS.{op}"))],
             body: params.to_string().into_bytes(),
+            secure: false,
         };
         s.handle(0, id, "sqs.test:80", &request, &mut WellBehaved)
     }

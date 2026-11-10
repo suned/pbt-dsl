@@ -81,6 +81,14 @@ pub fn sut_factory<'a>(
         )));
     }
     if options.no_isolation
+        && let Some(d) = spec.dependencies().iter().find(|d| d.tls)
+    {
+        return Err(SetupError::Spec(format!(
+            "`{}` is at https://{}, which needs a VM: without one the name is the real host's, and the trust store the developer's; run it without --no-isolation (ADR 0049)",
+            d.name, d.host
+        )));
+    }
+    if options.no_isolation
         && let Some(run) = spec.runs().first()
     {
         return Err(SetupError::Spec(format!(
@@ -424,12 +432,16 @@ fn vms<'a>(
             format!("{}:{}", run.host, run.port),
         );
     }
+    let trust = spec
+        .trusted_certificate()
+        .map_err(|e| setup(format!("the run's certificate authority: {e}")))?;
     let place = VmPlace {
         vmm: &vmm,
         guest: &guest,
         vms: &vms,
         cache: &cache,
         dir,
+        trust,
     };
 
     // The dependencies run from their images start first, then their setups run, and then the services
@@ -466,6 +478,7 @@ fn vms<'a>(
             )));
         }
         let mut env = merged_env(&image.env, service.env(&names));
+        trust_node(&mut env, &place, &service.env(&names));
         let cwd = service.workdir.clone().unwrap_or(image.working_dir.clone());
         // A function is started with Lambda's variables, and served the Runtime API by the guest agent
         // (ADR 0044).
@@ -497,6 +510,7 @@ fn vms<'a>(
             ready_timeout: service.ready_timeout,
             memory_limit: service.memory_limit,
             function: function.as_ref().map(|f| f.arn()),
+            trust: place.trust.clone(),
         };
         images.push(pinned);
         prepared.push((
@@ -881,6 +895,21 @@ pub(crate) struct VmPlace<'b> {
     pub vms: &'b Path,
     pub cache: &'b Path,
     pub dir: &'b Path,
+    /// The certificate of the run's authority, in PEM, for every VM's trust store, when an imitation is
+    /// served over TLS (ADR 0049).
+    pub trust: Option<String>,
+}
+
+/// Node reads a bundle of its own rather than the system's, and adds the certificates `NODE_EXTRA_CA_CERTS`
+/// names: the authority's, wherever the agent wrote it, unless the specification sets the variable itself
+/// (ADR 0049).
+pub(crate) fn trust_node(env: &mut Vec<String>, place: &VmPlace, set: &[(String, String)]) {
+    const NODE: &str = "NODE_EXTRA_CA_CERTS";
+    if place.trust.is_none() || set.iter().any(|(n, _)| n == NODE) {
+        return;
+    }
+    env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != NODE);
+    env.push(format!("{NODE}={}", pbt_agent_proto::TRUSTED_CERTIFICATE));
 }
 
 /// An image prepared for a VM: what the image says about how to start, the VM's configuration with a fresh

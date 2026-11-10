@@ -53,6 +53,9 @@ pub struct Start {
     /// For a Lambda function, its ARN: the agent serves the program the Runtime API, and the program is
     /// ready once it first asks for an invocation (ADR 0044). A function has no `ports`.
     pub function: Option<String>,
+    /// The certificate of the run's authority, in PEM, added to the image's trust store before anything
+    /// starts, when an imitation is served over TLS (ADR 0049).
+    pub trust: Option<String>,
 }
 
 /// What a program run to completion with `Vm::run_once` did.
@@ -160,6 +163,7 @@ impl Vm {
         vm.control("start")?;
         vm.wait_for_agent(Duration::from_secs(10))?;
         vm.prepare_root(config)?;
+        vm.trust(run)?;
         let dir = Path::new(read).parent().unwrap_or(Path::new("/"));
         let mkdir = Request::Run {
             argv: vec!["mkdir".into(), "-p".into(), dir.display().to_string()],
@@ -223,9 +227,20 @@ impl Vm {
         Ok(())
     }
 
+    /// Adds the authority `start` names to the root's trust store (ADR 0049).
+    fn trust(&mut self, start: &Start) -> io::Result<()> {
+        match &start.trust {
+            Some(certificate) => expect_done(self.agent().request(&Request::Trust {
+                certificate: certificate.clone(),
+            })?),
+            None => Ok(()),
+        }
+    }
+
     fn start_sut(&mut self, config: &VmConfig, start: &Start) -> io::Result<()> {
         let vm = self;
         vm.prepare_root(config)?;
+        vm.trust(start)?;
         let ready_timeout_ms = start.ready_timeout.as_millis() as u64;
         let request = match &start.function {
             Some(arn) => Request::StartFunction {

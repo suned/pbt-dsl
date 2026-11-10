@@ -1,0 +1,11 @@
+[package]
+name = "pbt-tls"
+description = "A certificate authority of the run's own, and TLS for the imitations served at an https:// address (ADR 0049)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# ring rather than aws-lc-rs, rustls's default, which needs cmake and a C toolchain to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

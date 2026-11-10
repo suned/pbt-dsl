@@ -74,9 +74,11 @@ impl SetupDef {
 pub struct DependencyDef {
     pub name: String,
     pub imitation: String,
-    /// Where the service reaches it in a VM: the host name and the port after `imitate … on`.
+    /// Where the service reaches it in a VM: the host name and the port after `imitate … at`.
     pub host: String,
     pub port: u16,
+    /// Whether it is served over TLS, at an `https://` address (ADR 0049).
+    pub tls: bool,
     /// Its settings, with the defaults for those not given.
     pub settings: Vec<(String, pbt_imitation::Val)>,
     pub resources: Vec<pbt_imitation::Resource>,
@@ -3596,7 +3598,7 @@ impl Checker {
             return None;
         };
         let decl = imitation.declaration();
-        let (host, port) = self.dependency_at(&d.at, "\"sqs.test:80\"")?;
+        let (host, port, tls) = self.dependency_at(&d.at, "\"sqs.test:80\"", true)?;
         let mut lines = Vec::new();
         let mut resources = Vec::new();
         // Settings that name another resource of this dependency, checked once all of them are known.
@@ -3693,6 +3695,7 @@ impl Checker {
             imitation: decl.name.to_string(),
             host,
             port,
+            tls,
             settings,
             resources,
         })
@@ -3713,27 +3716,59 @@ impl Checker {
         }
     }
 
-    /// The host and port after a dependency's `at`, a literal `"<host>:<port>"`.
-    fn dependency_at(&mut self, at: &Expr, example: &str) -> Option<(String, u16)> {
-        let parsed = match &at.kind {
+    /// The host and port after a dependency's `at`, a literal `"<host>:<port>"`, and for an imitation
+    /// (`tls`), `"https://<host>[:<port>]"`, served over TLS (ADR 0049): whether it is.
+    fn dependency_at(
+        &mut self,
+        at: &Expr,
+        example: &str,
+        tls: bool,
+    ) -> Option<(String, u16, bool)> {
+        let text = match &at.kind {
             ExprKind::Str(parts) => match parts.as_slice() {
-                [StrPart::Lit(s)] => s.rsplit_once(':').and_then(|(h, p)| {
-                    let port = p.parse::<u16>().ok().filter(|p| *p > 0)?;
-                    (!h.is_empty()).then(|| (h.to_string(), port))
-                }),
+                [StrPart::Lit(s)] => Some(s.as_str()),
                 _ => None,
             },
             _ => None,
         };
-        if parsed.is_none() {
-            self.error(
-                at.span.clone(),
-                format!(
-                    "the service reaches a dependency at `\"<host>:<port>\"`, such as `{example}`"
-                ),
-            );
+        let host_port = |s: &str, default: Option<u16>| {
+            let (h, p) = match s.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p > 0)?),
+                None => (s, default?),
+            };
+            (!h.is_empty() && !h.contains('/')).then(|| (h.to_string(), p))
+        };
+        let parsed = text.and_then(|s| match s.strip_prefix("https://") {
+            Some(rest) => host_port(rest.strip_suffix('/').unwrap_or(rest), Some(443))
+                .map(|(h, p)| (h, p, true)),
+            None => host_port(s, None).map(|(h, p)| (h, p, false)),
+        });
+        match parsed {
+            Some((_, _, true)) if !tls => {
+                self.error(
+                    at.span.clone(),
+                    format!(
+                        "a dependency run from its image is reached at `\"<host>:<port>\"`, such as `{example}`; only an imitation is served at an `https://` address (ADR 0049)"
+                    ),
+                );
+                None
+            }
+            Some(p) => Some(p),
+            None => {
+                let https = if tls {
+                    " or `\"https://<host>\"`, served over TLS"
+                } else {
+                    ""
+                };
+                self.error(
+                    at.span.clone(),
+                    format!(
+                        "the service reaches a dependency at `\"<host>:<port>\"`{https}, such as `{example}`"
+                    ),
+                );
+                None
+            }
         }
-        parsed
     }
 
     /// Checks a dependency run from its own image (ADR 0045): the image, the address, the entries that say
@@ -3751,7 +3786,9 @@ impl Checker {
         if image.as_deref() == Some("") {
             self.error(d.name.span.clone(), "the image cannot be empty");
         }
-        let at = self.dependency_at(&d.at, "\"dynamodb.test:8000\"");
+        let at = self
+            .dependency_at(&d.at, "\"dynamodb.test:8000\"", false)
+            .map(|(host, port, _)| (host, port));
         let mut config = ServiceConfig::new(&name.name);
         self.runs_entries(entries, &mut config, "dependency");
         let setup = setup.map(|s| {

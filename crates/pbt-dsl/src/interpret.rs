@@ -36,6 +36,21 @@ pub struct Spec {
     /// The outputs of the run dependencies' setups, by `<dependency>.<output>`, once they have run
     /// (ADR 0045). The same for the whole run.
     outputs: std::sync::OnceLock<BTreeMap<String, Value>>,
+    /// The run's certificate authority, and the server of each dependency at an `https://` address, by its
+    /// index (ADR 0049), made when first needed. The same for the whole run, and for every copy.
+    tls: std::sync::Arc<std::sync::OnceLock<Result<Tls, String>>>,
+}
+
+/// The run's certificate authority, and what it signed.
+struct Tls {
+    authority: pbt_tls::Authority,
+    servers: Vec<Option<pbt_tls::Server>>,
+}
+
+impl std::fmt::Debug for Tls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tls")
+    }
 }
 
 /// One action with its drawn arguments: what a test case is made of.
@@ -374,6 +389,8 @@ pub struct InfraStep {
     pub observed: Vec<(usize, pbt_imitation::Observed)>,
     /// Requests outside what an imitation implements, by the dependency's index.
     pub unsupported: Vec<(usize, String)>,
+    /// Why each TLS handshake that failed did, by the dependency's index (ADR 0049).
+    pub handshakes: Vec<(usize, String)>,
     /// Whether the service was done within the time the framework waited, and how long that was.
     pub settled: Result<(), Duration>,
     /// What the `any` slots of an operation bound.
@@ -466,6 +483,7 @@ impl Spec {
         let spec = Spec {
             program,
             outputs: std::sync::OnceLock::new(),
+            tls: Default::default(),
         };
         spec.initial_invariants()
             .map_err(|d| diag::render(name, src, &[d]))?;
@@ -643,7 +661,46 @@ impl Spec {
         if self.program.dependencies.is_empty() {
             return Ok(None);
         }
-        Infra::start(&self.program.dependencies, self.initial_routing()).map(Some)
+        let servers = match self.tls()? {
+            Some(tls) => tls.servers.clone(),
+            None => Vec::new(),
+        };
+        Infra::start(&self.program.dependencies, self.initial_routing(), &servers).map(Some)
+    }
+
+    /// Whether a dependency is at an `https://` address, and is served over TLS (ADR 0049).
+    pub fn uses_tls(&self) -> bool {
+        self.program.dependencies.iter().any(|d| d.tls)
+    }
+
+    /// The certificate of the run's authority, in PEM, for the trust store of every VM, when a dependency
+    /// is served over TLS (ADR 0049).
+    pub fn trusted_certificate(&self) -> std::io::Result<Option<String>> {
+        Ok(self.tls()?.map(|t| t.authority.pem()))
+    }
+
+    fn tls(&self) -> std::io::Result<Option<&Tls>> {
+        if !self.uses_tls() {
+            return Ok(None);
+        }
+        let made = self.tls.get_or_init(|| {
+            let authority = pbt_tls::Authority::new().map_err(|e| e.to_string())?;
+            let servers = self
+                .program
+                .dependencies
+                .iter()
+                .map(|d| {
+                    d.tls
+                        .then(|| authority.server(std::slice::from_ref(&d.host)))
+                        .transpose()
+                        .map_err(|e| format!("a certificate for `{}`: {e}", d.name))
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Tls { authority, servers })
+        });
+        made.as_ref()
+            .map(Some)
+            .map_err(|e| std::io::Error::other(e.clone()))
     }
 
     /// Where the service reaches each dependency without isolation: where its imitation listens.
@@ -3674,6 +3731,7 @@ impl Spec {
             snapshot,
             observed: infra.observations(),
             unsupported: infra.unsupported(),
+            handshakes: infra.handshakes(),
             settled,
             binds,
             results,
@@ -3927,6 +3985,18 @@ impl Spec {
             (Some(op), Some(_)) => format!("{} {} on {}", op.dependency, op.operation, op.resource),
             _ => action.name.clone(),
         };
+        if let Some((i, why)) = step.handshakes.first() {
+            let d = &deps[*i];
+            return Err(Violation {
+                kind: Kind::Imitation,
+                check: format!("{} imitation", d.name),
+                expected: format!(
+                    "the service reaches `{}` at https://{}:{} over TLS, trusting the run's certificate authority, as the system's trust store and NODE_EXTRA_CA_CERTS give it (ADR 0049)",
+                    d.name, d.host, d.port
+                ),
+                observed: format!("a TLS handshake failed: {why}"),
+            });
+        }
         if let Some((i, what)) = step.unsupported.first() {
             return Err(Violation {
                 kind: Kind::Imitation,

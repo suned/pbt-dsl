@@ -257,6 +257,9 @@ pub struct Request {
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Whether it came over TLS, to an imitation at an `https://` address (ADR 0049), which the addresses
+    /// it gives back keep.
+    pub secure: bool,
 }
 
 impl Request {

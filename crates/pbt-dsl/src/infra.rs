@@ -222,14 +222,21 @@ struct Inner {
     last_activity: Instant,
     /// Requests outside what the imitation implements, for the report (ADR 0037).
     unsupported: Vec<String>,
+    /// Why each TLS handshake that failed did, for an imitation served over TLS (ADR 0049).
+    handshakes: Vec<String>,
 }
 
 impl Infra {
     /// Starts each dependency's imitation, listening on a free port of 127.0.0.1, with the asynchronous
-    /// invocation queues of the functions targets name (ADR 0047).
-    pub fn start(dependencies: &[DependencyDef], routing: Routing) -> io::Result<Infra> {
+    /// invocation queues of the functions targets name (ADR 0047). `tls` has, by the dependency's index,
+    /// the server of each one at an `https://` address (ADR 0049).
+    pub fn start(
+        dependencies: &[DependencyDef],
+        routing: Routing,
+        tls: &[Option<pbt_tls::Server>],
+    ) -> io::Result<Infra> {
         let mut hosts = Vec::new();
-        for d in dependencies {
+        for (i, d) in dependencies.iter().enumerate() {
             let instance = create(d).map_err(io::Error::other)?;
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             listener.set_nonblocking(true)?;
@@ -243,12 +250,14 @@ impl Infra {
                     busy: 0,
                     last_activity: Instant::now(),
                     unsupported: Vec::new(),
+                    handshakes: Vec::new(),
                 }),
                 changed: Condvar::new(),
             });
             let stop = Arc::new(AtomicBool::new(false));
             let (s, st) = (Arc::clone(&shared), Arc::clone(&stop));
-            thread::spawn(move || accept(listener, s, st));
+            let tls = tls.get(i).cloned().flatten();
+            thread::spawn(move || accept(listener, tls, s, st));
             hosts.push(Host { shared, addr, stop });
         }
         Ok(Infra {
@@ -480,6 +489,16 @@ impl Infra {
         out
     }
 
+    /// Why each TLS handshake that failed since the last call did, by the imitation's index.
+    pub fn handshakes(&self) -> Vec<(usize, String)> {
+        let mut out = Vec::new();
+        for (i, h) in self.hosts.iter().enumerate() {
+            let mut inner = h.shared.inner.lock().expect("imitation");
+            out.extend(inner.handshakes.drain(..).map(|u| (i, u)));
+        }
+        out
+    }
+
     /// The requests outside what the imitations implement since the last call, by the imitation's index.
     pub fn unsupported(&self) -> Vec<(usize, String)> {
         let mut out = Vec::new();
@@ -516,13 +535,37 @@ fn route(inner: &mut Inner, answers: Vec<(u64, Answer)>) {
     }
 }
 
-fn accept(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+fn accept(
+    listener: TcpListener,
+    tls: Option<pbt_tls::Server>,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+) {
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let shared = Arc::clone(&shared);
+                let tls = tls.clone();
                 thread::spawn(move || {
-                    let _ = serve(stream, &shared);
+                    if stream.set_nonblocking(false).is_err() {
+                        return;
+                    }
+                    let Some(tls) = tls else {
+                        let _ = serve(stream, false, &shared);
+                        return;
+                    };
+                    match tls.accept(stream) {
+                        Ok(stream) => {
+                            let _ = serve(stream, true, &shared);
+                        }
+                        // Closed before it began, as a client that only checks it can connect does.
+                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                        Err(e) => {
+                            let mut inner = shared.inner.lock().expect("imitation");
+                            inner.last_activity = Instant::now();
+                            inner.handshakes.push(e.to_string());
+                        }
+                    }
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -533,10 +576,27 @@ fn accept(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
     }
 }
 
+/// A connection to an imitation: plain, or TLS once the handshake is done (ADR 0049).
+trait Connection: Read + Write {
+    /// Closes the writing side once the answer is written.
+    fn close(&mut self) -> io::Result<()>;
+}
+
+impl Connection for TcpStream {
+    fn close(&mut self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Write)
+    }
+}
+
+impl Connection for pbt_tls::TlsStream {
+    fn close(&mut self) -> io::Result<()> {
+        pbt_tls::TlsStream::close(self)
+    }
+}
+
 /// Reads one request on a connection and answers it. Every answer closes its connection
 /// (`Connection: close`), as the framework's own requests do.
-fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
-    stream.set_nonblocking(false)?;
+fn serve(mut stream: impl Connection, secure: bool, shared: &Shared) -> io::Result<()> {
     let mut buf = Vec::new();
     {
         let end = loop {
@@ -557,6 +617,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             path: parsed.path,
             headers: parsed.headers,
             body: parsed.body,
+            secure,
         };
         let host = request.header("Host").unwrap_or_default().to_string();
         let held: Receiver<Answer>;
@@ -607,7 +668,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
     }
 }
 
-fn write(stream: &mut TcpStream, answer: &Answer) -> io::Result<()> {
+fn write(stream: &mut impl Connection, answer: &Answer) -> io::Result<()> {
     let bytes = pbt_http::encode_response(
         answer.status,
         reason(answer.status),
@@ -616,7 +677,7 @@ fn write(stream: &mut TcpStream, answer: &Answer) -> io::Result<()> {
     );
     stream.write_all(&bytes)?;
     stream.flush()?;
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.close();
     Ok(())
 }
 

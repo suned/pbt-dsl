@@ -945,6 +945,7 @@ mod tests {
                 path: "/".into(),
                 headers: vec![("X-Amz-Target".into(), "AWSEvents.PutEvents".into())],
                 body: body.to_string().into_bytes(),
+                secure: false,
             },
             &mut WellBehaved,
         )

@@ -900,6 +900,27 @@ fn fulfilment_first_lines(from: &str, to: &str) -> Vec<String> {
         .collect()
 }
 
+/// An imitation at an `https://` address is served over TLS, on port 443 unless the address gives one
+/// (ADR 0049).
+#[test]
+fn an_imitation_may_be_at_an_https_address() {
+    for (at, port) in [
+        ("https://sqs.eu-west-1.amazonaws.com", 443),
+        ("https://sqs.eu-west-1.amazonaws.com/", 443),
+        ("https://sqs.test:8443", 8443),
+    ] {
+        let src = FULFILMENT.replacen("\"sqs.test:80\"", &format!("\"{at}\""), 1);
+        let spec = Spec::parse("fulfilment.pbt", &src).unwrap();
+        let d = &spec.dependencies()[0];
+        assert!(d.tls, "{at}");
+        assert_eq!(d.port, port, "{at}");
+        assert!(spec.uses_tls());
+    }
+    let spec = Spec::parse("fulfilment.pbt", FULFILMENT).unwrap();
+    assert!(!spec.dependencies()[0].tls);
+    assert!(!spec.uses_tls());
+}
+
 #[test]
 fn dependency_mistakes() {
     Spec::parse("fulfilment.pbt", FULFILMENT).unwrap();
@@ -913,7 +934,17 @@ fn dependency_mistakes() {
         (
             "imitate sqs at \"sqs.test:80\"",
             "imitate sqs at \"sqs.test\"",
-            "fulfilment.pbt:23:18: error: the service reaches a dependency at `\"<host>:<port>\"`, such as `\"sqs.test:80\"`",
+            "fulfilment.pbt:23:18: error: the service reaches a dependency at `\"<host>:<port>\"` or `\"https://<host>\"`, served over TLS, such as `\"sqs.test:80\"`",
+        ),
+        (
+            "imitate sqs at \"sqs.test:80\"",
+            "imitate sqs at \"http://sqs.test:80\"",
+            "fulfilment.pbt:23:18: error: the service reaches a dependency at `\"<host>:<port>\"` or `\"https://<host>\"`, served over TLS, such as `\"sqs.test:80\"`",
+        ),
+        (
+            "imitate sqs at \"sqs.test:80\"",
+            "imitate sqs at \"https://sqs.test/queues\"",
+            "fulfilment.pbt:23:18: error: the service reaches a dependency at `\"<host>:<port>\"` or `\"https://<host>\"`, served over TLS, such as `\"sqs.test:80\"`",
         ),
         (
             "    visibility_timeout = 30s",
@@ -1217,6 +1248,11 @@ fn run_dependency_mistakes() {
             "at \"dynamodb.test:8000\"",
             "at \"dynamodb.test\"",
             "notes.pbt:24:106: error: the service reaches a dependency at `\"<host>:<port>\"`, such as `\"dynamodb.test:8000\"`",
+        ),
+        (
+            "at \"dynamodb.test:8000\"",
+            "at \"https://dynamodb.test\"",
+            "notes.pbt:24:106: error: a dependency run from its image is reached at `\"<host>:<port>\"`, such as `\"dynamodb.test:8000\"`; only an imitation is served at an `https://` address (ADR 0049)",
         ),
         (
             "  command = [\"java\"",

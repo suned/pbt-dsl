@@ -934,10 +934,21 @@ action placement(m from one of placed_order) {
   resources, `<kind> <name> { <setting> = <value> … }`, or `<kind> <name>` for one without settings; each
   value is a literal of the setting's type.
   `pbt check` reports a kind or a setting the imitation does not have.
+- **`at "https://<host>[:<port>]"`**, on port 443 unless it gives one, serves the imitation over TLS
+  (ADR 0049), so that a service reaches it at the address it would use against the real infrastructure,
+  such as `"https://sqs.eu-west-1.amazonaws.com"`, without a change. The framework makes a certificate
+  authority for each run, and a certificate for the host, valid from 2000 to 2100 whatever the clock says.
+  Before anything in a VM starts, the authority's certificate is added to each system bundle the image has
+  (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`), which
+  Go, OpenSSL, curl and Python read, and written to `/pbt/ca.pem`, which `NODE_EXTRA_CA_CERTS` names
+  unless the service's `env` sets it. Runtimes with stores of their own, such as the JVM's, are not given
+  it. A TLS handshake the service refuses is reported as a failure of the imitation's. Without isolation
+  the name would be the real host's, so such a specification needs VMs. A dependency run from its image is
+  reached at `"<host>:<port>"` only.
 - **`{<dependency>}`** in `command` and `env` stands for the address the service reaches it at: in a VM,
-  the one after `at`, whose connections the VM's network passes to the imitation; without isolation, the
-  host port the imitation listens on. An imitation runs on the host, so `pbt run --no-isolation` runs a
-  specification with one.
+  the one after `at`, as `<host>:<port>`, whose connections the VM's network passes to the imitation;
+  without isolation, the host port the imitation listens on. An imitation runs on the host, so
+  `pbt run --no-isolation` runs a specification with one, unless it is at an `https://` address.
 - **`do <imitation> <operation> … to|from <dependency>.<resource> [with <field> <value>, …]`** is an
   action's stimulus. The operation, its head, its fields and the word before the resource are the
   imitation's: `to` a destination, `from` a source. A value in the head is an argument, or `new <name>` for

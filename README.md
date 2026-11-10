@@ -172,6 +172,7 @@ crates/
   pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037)
   pbt-sqs/           Amazon SQS, imitated against that interface only
   pbt-eventbridge/   Amazon EventBridge, imitated against that interface only: rules, patterns and targets (ADR 0047)
+  pbt-tls/           the run's certificate authority, and TLS for imitations at an https:// address (ADR 0049)
   pbt-runner/        runs the SUT as a plain process, without isolation
   pbt-lambda/        the AWS Lambda platform: execution environments, function URLs and event sources (ADR 0043)
   pbt-lambda-runtime/ the Lambda Runtime API, served on the host and by the guest agent in a VM (ADR 0044)
