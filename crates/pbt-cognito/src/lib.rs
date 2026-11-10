@@ -812,7 +812,8 @@ impl State {
         })
     }
 
-    /// Whether pool `pool` accepts `token` as one of its tokens of `token_use` (`"id"` unless given), and its
+    /// Whether pool `pool` accepts `token` as one of its tokens of `token_use` (`"id"` unless given, or
+    /// `"any"` for either), and its
     /// claims if it does: one of its keys signed it, its issuer is the pool's, it has not expired by `now`,
     /// and it was issued to one of the pool's clients. Nothing about the user is looked up, as an
     /// authorizer looks nothing up.
@@ -832,9 +833,12 @@ impl State {
         let unexpired = claim("exp")
             .as_i64()
             .is_some_and(|e| e > now.div_euclid(1000));
-        let used = claim("token_use").as_str() == Some(wanted.as_str());
-        let client = match wanted.as_str() {
-            "access" => claim("client_id"),
+        // `any` is a JWT authorizer's: an ID token or an access token, by its own `token_use`.
+        let token_use = claim("token_use");
+        let used = token_use.as_str() == Some(wanted.as_str())
+            || (wanted == "any" && matches!(token_use.as_str(), Some("id" | "access")));
+        let client = match token_use.as_str() {
+            Some("access") => claim("client_id"),
             _ => claim("aud"),
         };
         let ours = self

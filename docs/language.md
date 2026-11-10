@@ -1161,9 +1161,10 @@ dependency gateway {
 |---|---|
 | Settings | `region` (`"eu-west-1"`), `account` (`"000000000000"`) |
 | Resource `rest_api` | an entry point; `stage` (`"default"`) |
+| Resource `http_api` | an entry point; `stage` (`"$default"`) |
 | Resource `websocket_api` | an entry point; `stage` (`"default"`); `route_selection`, a field of a message's JSON body, `"$request.body.<field>"` (`"$request.body.action"`) |
-| Resource `route` | `api`, a `rest_api` or `websocket_api` of the dependency (required); `key` (required): on a REST API `"<METHOD> <path>"` with `ANY`, `{<name>}` and a last `{<name>+}`, on a WebSocket API `"$connect"`, `"$disconnect"`, `"$default"` or a value of the route selection expression; either `function`, a service on `lambda`, which it invokes through a Lambda proxy integration, or, on a REST API, `mock_status`, which it answers itself, with `response_headers` and no body; `timeout` (`29s`, between `50ms` and `29s`); `respond` (`false`), on a WebSocket API's message route, whether the function's result is sent to the client; `authorizer`, an authorizer of the route's REST API, which a request passes first |
-| Resource `authorizer` | `api`, a `rest_api` (required); `type`, `"cognito_user_pools"` (required); `user_pool`, a pool of an imitated Cognito, as `cognito.users` (required); `header`, where the token is (`"Authorization"`) |
+| Resource `route` | `api`, a `rest_api`, `http_api` or `websocket_api` of the dependency (required); `key` (required): on a REST or HTTP API `"<METHOD> <path>"` with `ANY`, `{<name>}` and a last `{<name>+}`, and on an HTTP API also `"$default"`, which takes what no other route does; on a WebSocket API `"$connect"`, `"$disconnect"`, `"$default"` or a value of the route selection expression; either `function`, a service on `lambda`, which it invokes through a Lambda proxy integration, or, on a REST API, `mock_status`, which it answers itself, with `response_headers` and no body; `timeout` (`29s`, between `50ms` and `29s`, or `30s` on an HTTP API); `respond` (`false`), on a WebSocket API's message route, whether the function's result is sent to the client; `authorizer`, an authorizer of the route's REST or HTTP API, which a request passes first |
+| Resource `authorizer` | `api`, a `rest_api` or `http_api` (required); `type`, `"cognito_user_pools"` on a REST API and `"jwt"` on an HTTP API (required); `user_pool`, a pool of an imitated Cognito, as `cognito.users` (required); `header`, where the token is (`"Authorization"`) |
 | Resource `gateway_response` | `api`, a `rest_api` (required); `type`, one of `"DEFAULT_4XX"`, `"DEFAULT_5XX"`, `"MISSING_AUTHENTICATION_TOKEN"`, `"UNAUTHORIZED"`, `"INTEGRATION_TIMEOUT"` and `"INTEGRATION_FAILURE"` (required); `headers`, added to the gateway's own answers of that type, or of that class for a `DEFAULT_` type |
 | Choice points | `disconnect`, when a client goes away or a function deletes its connection: `$disconnect` invoked, or not; and through each function, its platform's own |
 
@@ -1194,6 +1195,17 @@ its claims in `requestContext.authorizer.claims`, each as text: `true` as `"true
 `cognito:groups` joined with commas, and `exp` and `iat` as Java writes a date, `Tue Jan 01 00:00:00 UTC
 2030`.
 
+An HTTP API invokes its function with payload format 2.0, as a function URL does, with `routeKey` and
+`requestContext.routeKey` the route's key, `pathParameters`, and its `stage` and `apiId`, and reads the
+response as a function URL's is read: a response that is JSON without a `statusCode` is answered `200`
+with the JSON as its body. It answers on its own, as `{"message": …}`: `404` `Not Found` for a path no
+route takes, `500` `Internal Server Error` for a response it cannot read or a function error, and `503`
+`Service Unavailable` past the route's timeout. A `jwt` authorizer takes the token from its header, with or
+without `Bearer `, and accepts an ID token or an access token the pool accepts, as `do cognito check` does
+with `token_use` `"any"`; it refuses others with `401` `{"message": "Unauthorized"}`. A token it accepts
+gives its claims in `requestContext.authorizer.jwt.claims`, each as text, a number as it is written and a
+list as `[a b]`, and an access token's `scope` in `requestContext.authorizer.jwt.scopes`.
+
 A WebSocket API holds each client's WebSocket. A subscription opened `to gateway.ws` upgrades to one, and
 the gateway invokes `$connect` with the upgrade's headers and query; the upgrade is accepted, with the
 headers the function's response gives, such as the `Sec-WebSocket-Protocol` it chose, when its `statusCode`
@@ -1214,8 +1226,8 @@ closes, after 10 minutes without a message or 2 hours open on the service's cloc
 128 KB, ends the connection, and `$disconnect` is invoked with `disconnectStatusCode` and
 `disconnectReason`, or not: that is the `disconnect` choice, 0 being invoked, which the step that
 disconnects draws, and which a report shows as `(no $disconnect)` on its line. The step ends once every
-invocation the gateway made is done. HTTP APIs come in a later step of ADR 0048, and a WebSocket API has no
-Cognito authorizer, as on AWS; API Gateway's control plane is outside what is imitated.
+invocation the gateway made is done. A WebSocket API has no Cognito authorizer, as on AWS, and API
+Gateway's control plane is outside what is imitated.
 
 ### Cognito
 

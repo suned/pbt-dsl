@@ -86,12 +86,15 @@ fn rest_api() {
 #[ignore]
 fn cognito_authorizer() {
     passes(run("authorizer", as_written, "correct", 15));
-    let report = run("authorizer", as_written, "claim-types", 40);
+    let report = run("authorizer", as_written, "claim-types", 200);
     let RunResult::Failed(f) = &report.result else {
         panic!("not caught: {:?}", report.result);
     };
-    assert_eq!(f.violation.check, "follow", "{f:#?}");
-    assert_eq!(actions(&report), ["register", "sign_in", "follow"]);
+    assert!(
+        ["follow", "follow_over_http"].contains(&f.violation.check.as_str()),
+        "{f:#?}"
+    );
+    assert_eq!(actions(&report)[..2], ["register", "sign_in"], "{f:#?}");
 }
 
 #[test]

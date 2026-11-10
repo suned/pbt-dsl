@@ -599,3 +599,176 @@ fn an_authorizer_refuses_a_missing_or_rejected_token_with_the_4xx_headers() {
     let a = answered(s.called(NOW, 2, Ok(refused), &mut WellBehaved));
     assert_eq!(a.status, 401);
 }
+
+/// An HTTP API with `GET /users/{id}` behind a JWT authorizer, and `$default` without one.
+fn http_gateway() -> Box<dyn Instance> {
+    let route = |name, key: &str, extra: Vec<(&'static str, Val)>| {
+        let mut settings = vec![("api", t("http")), ("key", t(key)), ("function", t("api"))];
+        settings.extend(extra);
+        resource("route", name, settings)
+    };
+    ApiGateway::new()
+        .create(
+            &At {
+                host: "execute-api.test".into(),
+                port: 80,
+                secure: false,
+            },
+            &[],
+            &[
+                resource("http_api", "http", vec![("stage", t("$default"))]),
+                resource(
+                    "authorizer",
+                    "users",
+                    vec![
+                        ("api", t("http")),
+                        ("type", t("jwt")),
+                        ("user_pool", t("cognito.users")),
+                        ("header", t("Authorization")),
+                    ],
+                ),
+                route("user", "GET /users/{id}", vec![("authorizer", t("users"))]),
+                route("rest", "$default", vec![]),
+            ],
+        )
+        .unwrap()
+}
+
+fn http_request(method: &str, path: &str) -> Request {
+    let mut r = request(method, path, "");
+    r.entry = Some("http".into());
+    r
+}
+
+#[test]
+fn an_http_api_passes_payload_2_0_with_its_route_and_jwt_claims() {
+    let mut s = http_gateway();
+    let mut r = http_request("GET", "/users/7");
+    r.headers
+        .push(("Authorization".into(), "Bearer a-token".into()));
+    let Handled::Call { fields, .. } = s.handle(NOW, 1, "", &r, &mut WellBehaved) else {
+        panic!("no call")
+    };
+    assert_eq!(fields[0], ("token".into(), t("a-token")));
+    assert_eq!(fields[1], ("token_use".into(), t("any")));
+    let claims = Val::Object(
+        [
+            ("token_use".to_string(), t("access")),
+            ("scope".to_string(), t("openid profile")),
+            ("exp".to_string(), Val::Int(1_893_456_000)),
+            (
+                "cognito:groups".to_string(),
+                Val::List(vec![t("a"), t("b")]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let (_, event) = invoked(s.called(
+        NOW,
+        1,
+        Ok(vec![
+            ("accepted".into(), Val::Bool(true)),
+            ("claims".into(), claims),
+        ]),
+        &mut WellBehaved,
+    ));
+    assert_eq!(event["version"], "2.0");
+    assert_eq!(event["routeKey"], "GET /users/{id}");
+    assert_eq!(event["pathParameters"]["id"], "7");
+    let jwt = &event["requestContext"]["authorizer"]["jwt"];
+    assert_eq!(jwt["claims"]["exp"], "1893456000");
+    assert_eq!(jwt["claims"]["cognito:groups"], "[a b]");
+    assert_eq!(jwt["scopes"], json!(["openid", "profile"]));
+
+    // `$default` takes what no other route does; a response without a status is the function URL's 200.
+    let (_, event) = invoked(s.handle(NOW, 2, "", &http_request("POST", "/x"), &mut WellBehaved));
+    assert_eq!(event["routeKey"], "$default");
+    let a = answered(s.resume(
+        NOW,
+        2,
+        Invoked::Response(br#"{"ok": true}"#.to_vec()),
+        &mut WellBehaved,
+    ));
+    assert_eq!((a.status, body_of(&a)), (200, json!({"ok": true})));
+}
+
+#[test]
+fn an_http_api_answers_its_own_failures() {
+    let mut s = http_gateway();
+    let a = answered(s.handle(
+        NOW,
+        1,
+        "",
+        &http_request("GET", "/users/7"),
+        &mut WellBehaved,
+    ));
+    assert_eq!(
+        (a.status, body_of(&a)),
+        (401, json!({"message": "Unauthorized"}))
+    );
+    invoked(s.handle(NOW, 2, "", &http_request("GET", "/"), &mut WellBehaved));
+    let a = answered(s.resume(NOW, 2, Invoked::Error(b"{}".to_vec()), &mut WellBehaved));
+    assert_eq!(
+        (a.status, body_of(&a)),
+        (500, json!({"message": "Internal Server Error"}))
+    );
+    invoked(s.handle(NOW, 3, "", &http_request("GET", "/"), &mut WellBehaved));
+    let a = answered(s.resume(NOW, 3, Invoked::Late, &mut WellBehaved));
+    assert_eq!(a.status, 503);
+
+    let mut s = ApiGateway::new()
+        .create(
+            &At {
+                host: "execute-api.test".into(),
+                port: 80,
+                secure: false,
+            },
+            &[],
+            &[
+                resource("http_api", "http", vec![]),
+                resource(
+                    "route",
+                    "health",
+                    vec![
+                        ("api", t("http")),
+                        ("key", t("GET /health")),
+                        ("function", t("api")),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+    let a = answered(s.handle(NOW, 1, "", &http_request("GET", "/other"), &mut WellBehaved));
+    assert_eq!(
+        (a.status, body_of(&a)),
+        (404, json!({"message": "Not Found"}))
+    );
+}
+
+#[test]
+fn an_authorizer_s_type_is_its_api_s() {
+    let e = ApiGateway::new()
+        .create(
+            &At {
+                host: "execute-api.test".into(),
+                port: 80,
+                secure: false,
+            },
+            &[],
+            &[
+                resource("http_api", "http", vec![]),
+                resource(
+                    "authorizer",
+                    "users",
+                    vec![
+                        ("api", t("http")),
+                        ("type", t("cognito_user_pools")),
+                        ("user_pool", t("cognito.users")),
+                    ],
+                ),
+            ],
+        )
+        .unwrap_err();
+    assert!(e.contains("\"jwt\" on an HTTP API"), "{e}");
+}

@@ -1,6 +1,6 @@
-// A function behind an API Gateway REST API with a Cognito authorizer (ADR 0048): the gateway checks each
-// token against the user pool, refuses those the pool would not accept, and passes the claims of the
-// others on to the function, each as text.
+// A function behind an API Gateway REST API with a Cognito authorizer, and an HTTP API with a JWT authorizer
+// (ADR 0048): the gateway checks each token against the user pool, refuses those the pool would not accept,
+// and passes the claims of the others on to the function, each as text.
 service follows {
   image = "node:22-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914"
   layer "." at "/var/task"
@@ -47,6 +47,21 @@ dependency gateway {
     api = public
     type = "DEFAULT_4XX"
     headers = {"Access-Control-Allow-Origin": "*"}
+  }
+
+  http_api http
+
+  authorizer bearers {
+    api = http
+    type = "jwt"
+    user_pool = cognito.users
+  }
+
+  route follow {
+    api = http
+    key = "POST /follow"
+    function = follows
+    authorizer = bearers
   }
 }
 
@@ -105,4 +120,24 @@ action follow_forged(token from one of forged, topic from topics) {
 action follow_anonymously(topic from topics) {
   do http POST "/follow" to gateway.public with body {"topic": topic}
   expect response with status 401, body {"message": "Unauthorized"}
+}
+
+// The HTTP API takes the token after `Bearer `.
+action follow_over_http(token from one of tokens, topic from topics) {
+  do http POST "/follow" to gateway.http with headers {"Authorization": "Bearer {token}"}, body {"topic": topic}
+  when users[tokens[token]] = "false" -> expect response with status 403, body {"error": "forbidden"}
+  otherwise                           -> {
+    expect response with status 200, body {"follow": topic, "user": tokens[token]}
+  }
+}
+
+action follow_forged_over_http(token from one of forged, topic from topics) {
+  do http POST "/follow" to gateway.http with headers {"Authorization": "Bearer {token}"}, body {"topic": topic}
+  expect response with status 401, body {"message": "Unauthorized"}
+}
+
+// An HTTP API answers a path no route takes with 404.
+action unrouted(topic from topics) {
+  do http POST "/unfollow" to gateway.http with body {"topic": topic}
+  expect response with status 404, body {"message": "Not Found"}
 }

@@ -18,7 +18,9 @@
 //! A REST API's route may be behind a Cognito authorizer, which asks an imitated user pool to check each
 //! token, a call between imitations, and passes the token's claims on to the function as text.
 //!
-//! HTTP APIs come later, in ADR 0048's order of work.
+//! An HTTP API invokes its function with payload format 2.0, as a function URL does, with the route's key
+//! and parameters and, behind a JWT authorizer, the claims of a token the user pool accepts, and answers on
+//! its own with `404`, `500` and `503`.
 
 mod routes;
 mod websocket;
@@ -46,6 +48,9 @@ impl Default for ApiGateway {
 
 /// A route's longest wait for its function, which is also the default: API Gateway's integration timeout.
 const MAXIMUM_TIMEOUT: i64 = 29_000;
+
+/// An HTTP API's longest integration timeout.
+const HTTP_MAXIMUM_TIMEOUT: i64 = 30_000;
 
 /// The kinds of answer a gateway response changes, as API Gateway names them.
 const RESPONSE_TYPES: [&str; 6] = [
@@ -116,9 +121,22 @@ impl ApiGateway {
                         true,
                     ),
                     kind(
+                        "http_api",
+                        vec![setting(
+                            "stage",
+                            Type::Text,
+                            Some(Val::Text("$default".into())),
+                        )],
+                        "nothing",
+                        true,
+                    ),
+                    kind(
                         "route",
                         vec![
-                            required("api", Type::Resource(&["rest_api", "websocket_api"])),
+                            required(
+                                "api",
+                                Type::Resource(&["rest_api", "websocket_api", "http_api"]),
+                            ),
                             required("key", Type::Text),
                             setting("function", Type::Function, None),
                             setting("mock_status", Type::Integer, None),
@@ -137,7 +155,7 @@ impl ApiGateway {
                     kind(
                         "authorizer",
                         vec![
-                            required("api", Type::Resource(&["rest_api"])),
+                            required("api", Type::Resource(&["rest_api", "http_api"])),
                             required("type", Type::Text),
                             required(
                                 "user_pool",
@@ -229,6 +247,7 @@ impl Imitation for ApiGateway {
             let stage = text(&r.settings, "stage").unwrap_or_else(|| "default".into());
             let kind = match r.kind.as_str() {
                 "rest_api" => ApiKind::Rest,
+                "http_api" => ApiKind::Http,
                 "websocket_api" => {
                     let expression = text(&r.settings, "route_selection")
                         .unwrap_or_else(|| "$request.body.action".into());
@@ -252,9 +271,16 @@ impl Imitation for ApiGateway {
         for r in resources.iter().filter(|r| r.kind == "authorizer") {
             let what = format!("the authorizer `{}`", r.name);
             let kind = text(&r.settings, "type").expect("a required setting");
-            if kind != "cognito_user_pools" {
+            let api = text(&r.settings, "api").expect("a required setting");
+            let jwt = matches!(apis[&api].kind, ApiKind::Http);
+            let (wants, on) = if jwt {
+                ("jwt", "an HTTP API")
+            } else {
+                ("cognito_user_pools", "a REST API")
+            };
+            if kind != wants {
                 return Err(format!(
-                    "{what}'s `type` is \"cognito_user_pools\" on a REST API; \"{kind}\" is not one the imitation has"
+                    "{what}'s `type` is \"{wants}\" on {on}; \"{kind}\" is not one the imitation has there"
                 ));
             }
             let pool = text(&r.settings, "user_pool").expect("a required setting");
@@ -262,7 +288,8 @@ impl Imitation for ApiGateway {
             authorizers.insert(
                 r.name.clone(),
                 Authorizer {
-                    api: text(&r.settings, "api").expect("a required setting"),
+                    api,
+                    jwt,
                     dependency: dependency.to_string(),
                     pool: pool.to_string(),
                     header: text(&r.settings, "header").unwrap_or_else(|| "Authorization".into()),
@@ -275,7 +302,10 @@ impl Imitation for ApiGateway {
             let api = text(&r.settings, "api").expect("a required setting");
             let key = text(&r.settings, "key").expect("a required setting");
             let websocket = matches!(apis[&api].kind, ApiKind::WebSocket { .. });
-            let parsed = if websocket {
+            let http = matches!(apis[&api].kind, ApiKind::Http);
+            let parsed = if http && key == "$default" {
+                RouteKey::CatchAll
+            } else if websocket {
                 if key.is_empty() {
                     return Err(format!(
                         "{what}'s `key` is \"$connect\", \"$disconnect\", \"$default\" or a value of the API's route selection expression"
@@ -304,9 +334,9 @@ impl Imitation for ApiGateway {
                     }
                     Target::Function(f)
                 }
-                (None, Some(_)) if websocket => {
+                (None, Some(_)) if websocket || http => {
                     return Err(format!(
-                        "{what} is on a WebSocket API, whose routes invoke a `function`; the imitation has no mock routes there"
+                        "{what} is on a WebSocket or HTTP API, whose routes invoke a `function`; API Gateway has no mock routes there"
                     ));
                 }
                 (None, Some(Val::Int(status))) if (100..600).contains(status) => Target::Mock {
@@ -329,15 +359,20 @@ impl Imitation for ApiGateway {
                 Some(Val::Duration(d)) => *d,
                 _ => MAXIMUM_TIMEOUT,
             };
-            if !(50..=MAXIMUM_TIMEOUT).contains(&timeout) {
+            let (most, limit) = if http {
+                (HTTP_MAXIMUM_TIMEOUT, "30s")
+            } else {
+                (MAXIMUM_TIMEOUT, "29s")
+            };
+            if !(50..=most).contains(&timeout) {
                 return Err(format!(
-                    "{what}'s `timeout` is between 50ms and 29s, API Gateway's limits"
+                    "{what}'s `timeout` is between 50ms and {limit}, API Gateway's limits"
                 ));
             }
             let respond = get(&r.settings, "respond") == Some(&Val::Bool(true));
             if respond && !websocket {
                 return Err(format!(
-                    "{what}'s `respond` is a WebSocket API's: a REST API's route always answers its client"
+                    "{what}'s `respond` is a WebSocket API's: a REST or HTTP API's route always answers its client"
                 ));
             }
             if respond && matches!(key.as_str(), "$connect" | "$disconnect") {
@@ -414,17 +449,20 @@ struct Api {
 #[derive(Debug, Clone)]
 enum ApiKind {
     Rest,
+    Http,
     /// The path of the field of a message's JSON body whose value is the key of the route it takes.
     WebSocket {
         selection: Vec<String>,
     },
 }
 
-/// A route's key: a method and a path on a REST API, the key itself on a WebSocket API.
+/// A route's key: a method and a path on a REST or HTTP API, the key itself on a WebSocket API, and an
+/// HTTP API's `$default`, which takes what no other route does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RouteKey {
     Rest(Method, Path),
     WebSocket(String),
+    CatchAll,
 }
 
 #[derive(Debug, Clone)]
@@ -450,10 +488,12 @@ struct Route {
     authorizer: Option<String>,
 }
 
-/// A Cognito authorizer: the user pool whose ID tokens it accepts, and the header it takes them from.
+/// A Cognito authorizer, or a JWT authorizer on an HTTP API: the user pool whose tokens it accepts, and the
+/// header it takes them from.
 #[derive(Debug, Clone)]
 struct Authorizer {
     api: String,
+    jwt: bool,
     dependency: String,
     pool: String,
     header: String,
@@ -464,6 +504,8 @@ struct Authorizer {
 enum Pending {
     /// A REST API's request.
     Rest { api: String, request_id: String },
+    /// An HTTP API's request.
+    Http { request_id: String },
     /// A REST API's request, for its authorizer's user pool to check the token.
     Authorize {
         api: String,
@@ -554,15 +596,28 @@ impl State {
     fn rest(&mut self, now: i64, id: RequestId, api: &str, request: &Request) -> Handled {
         let request_id = self.request_id();
         let path = request.path.split('?').next().unwrap_or_default();
-        let Some((route, params)) = routes::choose(
-            self.routes.iter().filter(|r| r.api == api),
+        let http = matches!(self.apis[api].kind, ApiKind::Http);
+        let chosen = routes::choose(
+            self.routes
+                .iter()
+                .filter(|r| r.api == api && matches!(r.key, RouteKey::Rest(..))),
             |r| match &r.key {
                 RouteKey::Rest(method, path) => (method, path),
-                RouteKey::WebSocket(_) => unreachable!("a REST API's route"),
+                _ => unreachable!("a route with a method and a path"),
             },
             &request.method,
             path,
-        ) else {
+        )
+        .or_else(|| {
+            self.routes
+                .iter()
+                .find(|r| r.api == api && r.key == RouteKey::CatchAll)
+                .map(|r| (r, Vec::new()))
+        });
+        let Some((route, params)) = chosen else {
+            if http {
+                return http_answer(404, "Not Found", &request_id);
+            }
             return Handled::Answer {
                 answer: self.gateway_answer(
                     api,
@@ -577,16 +632,25 @@ impl State {
         let route = route.clone();
         if let Some(name) = &route.authorizer {
             let a = &self.authorizers[name];
-            let Some(token) = request.header(&a.header).filter(|t| !t.is_empty()) else {
+            // A JWT authorizer takes the token with or without `Bearer `.
+            let token = request.header(&a.header).map(|t| match a.jwt {
+                true => t
+                    .strip_prefix("Bearer ")
+                    .or_else(|| t.strip_prefix("bearer "))
+                    .unwrap_or(t),
+                false => t,
+            });
+            let Some(token) = token.filter(|t| !t.is_empty()) else {
                 return self.unauthorized(api, &request_id);
             };
+            let token_use = if a.jwt { "any" } else { "id" };
             let call = Handled::Call {
                 dependency: a.dependency.clone(),
                 resource: a.pool.clone(),
                 operation: "check".into(),
                 fields: vec![
                     ("token".into(), Val::Text(token.to_string())),
-                    ("token_use".into(), Val::Text("id".into())),
+                    ("token_use".into(), Val::Text(token_use.into())),
                 ],
             };
             self.pending.insert(
@@ -606,14 +670,17 @@ impl State {
 
     /// The authorizer's refusal: `401` `{"message": "Unauthorized"}`, and the function is not invoked.
     fn unauthorized(&self, api: &str, request_id: &str) -> Handled {
+        if matches!(self.apis[api].kind, ApiKind::Http) {
+            return http_answer(401, "Unauthorized", request_id);
+        }
         Handled::Answer {
             answer: self.gateway_answer(api, "UNAUTHORIZED", 401, "Unauthorized", request_id),
             poll: false,
         }
     }
 
-    /// What a REST API's route does with a request that may reach it: a mock's answer, or its function
-    /// invoked, with the authorizer's claims, each as text.
+    /// What a REST or HTTP API's route does with a request that may reach it: a mock's answer, or its
+    /// function invoked, with the authorizer's claims, each as text.
     #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &mut self,
@@ -624,8 +691,12 @@ impl State {
         params: &routes::Parameters,
         request: &Request,
         request_id: String,
-        claims: Option<serde_json::Map<String, serde_json::Value>>,
+        claims: Option<Claims>,
     ) -> Handled {
+        if matches!(self.apis[api].kind, ApiKind::Http) {
+            return self.http(now, id, api, route, params, request, request_id, claims);
+        }
+        let claims = claims.map(|c| c.text);
         match &route.target {
             Target::Mock { status, headers } => {
                 let mut headers = headers.clone();
@@ -678,6 +749,103 @@ impl State {
     }
 }
 
+impl State {
+    /// An HTTP API's route invokes its function with payload format 2.0.
+    #[allow(clippy::too_many_arguments)]
+    fn http(
+        &mut self,
+        now: i64,
+        id: RequestId,
+        api: &str,
+        route: &Route,
+        params: &routes::Parameters,
+        request: &Request,
+        request_id: String,
+        claims: Option<Claims>,
+    ) -> Handled {
+        let Target::Function(function) = &route.target else {
+            unreachable!("an HTTP API's route invokes a function")
+        };
+        let host = request.header("Host").unwrap_or_default();
+        let domain = host.rsplit_once(':').map_or(host, |(h, _)| h);
+        let route_key = match &route.key {
+            RouteKey::Rest(Method::Any, path) => format!("ANY {path}"),
+            RouteKey::Rest(Method::Named(m), path) => format!("{m} {path}"),
+            _ => "$default".to_string(),
+        };
+        let stage = self.apis[api].stage.clone();
+        let jwt = claims.as_ref().map(|c| (&c.jwt, c.scopes.clone()));
+        let event = pbt_lambda::http_api::event(&pbt_lambda::http_api::HttpRequest {
+            method: &request.method,
+            path: &request.path,
+            headers: &request.headers,
+            body: &request.body,
+            route_key: &route_key,
+            path_parameters: params,
+            stage: &stage,
+            request_id: &request_id,
+            api_id: api,
+            account: &self.account,
+            domain,
+            now_ms: now,
+            jwt,
+        });
+        self.pending.insert(id, Pending::Http { request_id });
+        Handled::Invoke {
+            function: function.clone(),
+            payload: event.to_string().into_bytes(),
+            wait: route.timeout,
+        }
+    }
+}
+
+/// An authorizer's claims of a token, as each kind of API passes them on.
+#[derive(Debug, Clone)]
+struct Claims {
+    /// As a REST API's Cognito authorizer writes them.
+    text: serde_json::Map<String, serde_json::Value>,
+    /// As an HTTP API's JWT authorizer writes them, with the access token's scopes.
+    jwt: serde_json::Map<String, serde_json::Value>,
+    scopes: Option<Vec<String>>,
+}
+
+impl Claims {
+    fn of(claims: &BTreeMap<String, Val>) -> Claims {
+        let scopes = match (claims.get("token_use"), claims.get("scope")) {
+            (Some(Val::Text(u)), Some(Val::Text(s))) if u == "access" => {
+                Some(s.split_whitespace().map(str::to_string).collect())
+            }
+            _ => None,
+        };
+        Claims {
+            text: claims
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::from(claim_text(k, v))))
+                .collect(),
+            jwt: claims
+                .iter()
+                .map(|(k, v)| (k.clone(), serde_json::Value::from(jwt_claim_text(v))))
+                .collect(),
+            scopes,
+        }
+    }
+}
+
+/// An HTTP API's own answer: a JSON message, with its request id.
+fn http_answer(status: u16, message: &str, request_id: &str) -> Handled {
+    Handled::Answer {
+        answer: Answer {
+            status,
+            headers: vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("apigw-requestid".to_string(), request_id.to_string()),
+            ],
+            body: json!({"message": message}).to_string().into_bytes(),
+        },
+        poll: false,
+    }
+}
+
 impl Instance for State {
     fn clone_box(&self) -> Box<dyn Instance> {
         Box::new(self.clone())
@@ -695,7 +863,7 @@ impl Instance for State {
             Some(api) if self.apis.contains_key(api) => {
                 let api = api.clone();
                 match self.apis[&api].kind {
-                    ApiKind::Rest => self.rest(now, id, &api, request),
+                    ApiKind::Rest | ApiKind::Http => self.rest(now, id, &api, request),
                     ApiKind::WebSocket { .. } => self.websocket(now, id, &api, request),
                 }
             }
@@ -730,6 +898,26 @@ impl Instance for State {
                 request_id,
             } => return self.answered(&connection, respond, &request_id, invoked),
             Pending::Disconnect => return Handled::Done,
+            Pending::Http { request_id } => {
+                return match invoked {
+                    Invoked::Response(raw) => match pbt_lambda::http_api::response(&raw) {
+                        Some((status, mut headers, body)) => {
+                            headers.push(("apigw-requestid".into(), request_id));
+                            Handled::Answer {
+                                answer: Answer {
+                                    status,
+                                    headers,
+                                    body,
+                                },
+                                poll: false,
+                            }
+                        }
+                        None => http_answer(500, "Internal Server Error", &request_id),
+                    },
+                    Invoked::Error(_) => http_answer(500, "Internal Server Error", &request_id),
+                    Invoked::Late => http_answer(503, "Service Unavailable", &request_id),
+                };
+            }
             Pending::Authorize { .. } => {
                 return Handled::Unsupported(format!(
                     "an invocation for request {id}, which waits for its authorizer"
@@ -808,10 +996,7 @@ impl Instance for State {
         let field = |n: &str| fields.iter().find(|(k, _)| k == n).map(|(_, v)| v);
         match (field("accepted"), field("claims")) {
             (Some(Val::Bool(true)), Some(Val::Object(claims))) => {
-                let claims = claims
-                    .iter()
-                    .map(|(k, v)| (k.clone(), serde_json::Value::from(claim_text(k, v))))
-                    .collect();
+                let claims = Claims::of(claims);
                 self.dispatch(
                     now,
                     id,
@@ -916,6 +1101,23 @@ fn claim_text(name: &str, v: &Val) -> String {
             .collect::<Vec<_>>()
             .join(","),
         (_, other) => other.to_json().to_string(),
+    }
+}
+
+/// A claim as an HTTP API's JWT authorizer passes it on: as text, a number as it is written, and a list
+/// in brackets, its items apart by spaces.
+fn jwt_claim_text(v: &Val) -> String {
+    match v {
+        Val::Text(t) => t.clone(),
+        Val::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(jwt_claim_text)
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        other => other.to_json().to_string(),
     }
 }
 

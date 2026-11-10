@@ -688,6 +688,8 @@ fn a_check_accepts_the_pool_s_own_tokens_with_their_claims_and_no_forged_one() {
     assert_eq!(checked(&mut s, &id, "access", NOW), None);
     assert!(checked(&mut s, &token(&signed_in, "access_token"), "access", NOW).is_some());
     assert_eq!(checked(&mut s, &id, "id", NOW + 2 * HOUR), None);
+    assert!(checked(&mut s, &id, "any", NOW).is_some());
+    assert!(checked(&mut s, &token(&signed_in, "access_token"), "any", NOW).is_some());
     for defect in 0..DEFECTS.len() as u64 {
         let forged = s
             .perform(
