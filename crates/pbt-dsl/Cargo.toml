@@ -20,6 +20,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 # Tests whether text is a value of `text matching /…/` (ADR 0028).
 regex = "1"
 apollo-compiler = "1"
+# SHA-1, which a WebSocket server's answer to an upgrade needs (RFC 6455).
+ring = "0.17"
 
 [dev-dependencies]
 proptest = "1"

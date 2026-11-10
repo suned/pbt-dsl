@@ -834,6 +834,16 @@ fn subscription_mistakes() {
             "rooms.pbt:164:20: error: `do graphql close` ends a subscription, but this is text",
         ),
         (
+            "  do graphql close s\n",
+            "  do graphql disconnect s\n  expect response with data null\n",
+            "rooms.pbt:165:3: error: `do graphql disconnect` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+        ),
+        (
+            "action unsubscribe(s from subscriptions) {\n  do graphql close s",
+            "action unsubscribe(s from room_ids) {\n  do graphql disconnect s",
+            "rooms.pbt:164:25: error: `do graphql disconnect` ends a subscription, but this is text",
+        ),
+        (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with dta {"messageChanged": {"id": id, "text": body}}"#,
             "rooms.pbt:103:43: error: `dta` is not a field of an event; its fields are `data` and `errors`",

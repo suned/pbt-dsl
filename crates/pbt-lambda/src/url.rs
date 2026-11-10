@@ -284,7 +284,7 @@ fn is_text(content_type: &str) -> bool {
         || t.ends_with("+xml")
 }
 
-pub(crate) fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

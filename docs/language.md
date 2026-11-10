@@ -692,11 +692,17 @@ action unsubscribe(s from subscriptions) {
   response, so the action has only effect lines and `afterwards` lines. The subscription's connection stays
   open, so that anything the service still sends on it is seen. Closing a subscription that has ended does
   nothing.
+- **`do graphql disconnect <handle>`** takes its place too, as a client that goes away: it closes the
+  subscription's WebSocket, with the close code `1001` and without `complete`, and nothing more is read
+  from it. A service on `server` sees its socket close; behind an imitated gateway, what follows is the
+  gateway's (see [API Gateway](#api-gateway))
+  ([ADR 0048](adr/0048-imitate-api-gateway-in-front-of-lambda-functions.md)).
 - **On the wire**: each subscription has a connection of its own: an HTTP upgrade to a WebSocket with the
   subprotocol `graphql-transport-ws`, with the request's `headers`, then `connection_init` with `init`,
   then, once the service acknowledges the connection, `subscribe` with the document and `variables`. A
   `ping` is answered with a `pong`. An upgrade the service refuses, or a WebSocket it closes, ends the
-  subscription with one error that says so, with the HTTP status or the close code as its `code`.
+  subscription with one error that says so, with the HTTP status or the close code as its `code`. A
+  `connection_ack` that has not come by the opening's `within` refuses it, with one error that says so.
 - **Shrinking.** When the step that opened a subscription is deleted, its handle never enters the state,
   so later lines do not expect its events and an action that would draw it is not chosen.
 
@@ -1118,6 +1124,20 @@ dependency gateway {
     type = "DEFAULT_4XX"
     headers = {"Access-Control-Allow-Origin": "*"}
   }
+
+  websocket_api ws
+
+  route connect {
+    api = ws
+    key = "$connect"
+    function = socket
+  }
+
+  route messages {
+    api = ws
+    key = "$default"
+    function = socket
+  }
 }
 ```
 
@@ -1125,8 +1145,10 @@ dependency gateway {
 |---|---|
 | Settings | `region` (`"eu-west-1"`), `account` (`"000000000000"`) |
 | Resource `rest_api` | an entry point; `stage` (`"default"`) |
-| Resource `route` | `api`, a `rest_api` of the dependency (required); `key`, `"<METHOD> <path>"` with `ANY`, `{<name>}` and a last `{<name>+}` (required); either `function`, a service on `lambda`, which it invokes through a Lambda proxy integration, or `mock_status`, which it answers itself, with `response_headers` and no body; `timeout` (`29s`, between `50ms` and `29s`) |
-| Resource `gateway_response` | `api` (required); `type`, one of `"DEFAULT_4XX"`, `"DEFAULT_5XX"`, `"MISSING_AUTHENTICATION_TOKEN"`, `"UNAUTHORIZED"`, `"INTEGRATION_TIMEOUT"` and `"INTEGRATION_FAILURE"` (required); `headers`, added to the gateway's own answers of that type, or of that class for a `DEFAULT_` type |
+| Resource `websocket_api` | an entry point; `stage` (`"default"`); `route_selection`, a field of a message's JSON body, `"$request.body.<field>"` (`"$request.body.action"`) |
+| Resource `route` | `api`, a `rest_api` or `websocket_api` of the dependency (required); `key` (required): on a REST API `"<METHOD> <path>"` with `ANY`, `{<name>}` and a last `{<name>+}`, on a WebSocket API `"$connect"`, `"$disconnect"`, `"$default"` or a value of the route selection expression; either `function`, a service on `lambda`, which it invokes through a Lambda proxy integration, or, on a REST API, `mock_status`, which it answers itself, with `response_headers` and no body; `timeout` (`29s`, between `50ms` and `29s`); `respond` (`false`), on a WebSocket API's message route, whether the function's result is sent to the client |
+| Resource `gateway_response` | `api`, a `rest_api` (required); `type`, one of `"DEFAULT_4XX"`, `"DEFAULT_5XX"`, `"MISSING_AUTHENTICATION_TOKEN"`, `"UNAUTHORIZED"`, `"INTEGRATION_TIMEOUT"` and `"INTEGRATION_FAILURE"` (required); `headers`, added to the gateway's own answers of that type, or of that class for a `DEFAULT_` type |
+| Choice points | `disconnect`, when a client goes away or a function deletes its connection: `$disconnect` invoked, or not; and through each function, its platform's own |
 
 A request line's path is the path on the API's own domain, without the stage, as a client sees it behind a
 custom domain. The route a request takes follows API Gateway's precedence: the most specific path, a
@@ -1145,8 +1167,30 @@ gateway answers on its own, with the headers of the API's gateway responses: `40
 Authentication Token"}` for a path no route takes; `502` `{"message": "Internal server error"}` for a
 response that is not a JSON object with an integer `statusCode` and a text `body`, and for a function error
 or timeout; `504` `{"message": "Endpoint request timed out"}` when the route's timeout passes first, while
-the function goes on until its own. Authorizers, WebSocket APIs with the Management API, and HTTP APIs come
-in later steps of ADR 0048; API Gateway's control plane is outside what is imitated.
+the function goes on until its own.
+
+A WebSocket API holds each client's WebSocket. A subscription opened `to gateway.ws` upgrades to one, and
+the gateway invokes `$connect` with the upgrade's headers and query; the upgrade is accepted, with the
+headers the function's response gives, such as the `Sec-WebSocket-Protocol` it chose, when its `statusCode`
+is `2xx` or it gives none, and refused with its status otherwise, `502` on a function error and `504` past
+the route's timeout. Each message invokes the route whose key is the value of the route selection
+expression's field, or `$default`, with `requestContext`'s `routeKey`, `eventType`, `connectionId`,
+`messageId`, `domainName`, `stage`, `apiId`, `requestId` and `connectedAt`, `body` and `isBase64Encoded`;
+a message no route takes is answered `{"message": "Forbidden", …}`. The function's result is sent to the
+client only on a route with `respond`; a function error or timeout always is, as
+`{"message": "Internal server error", "connectionId": …, "requestId": …}`. A client receives what any
+function posts through the **Management API**, at the API's own address (`"http://{gateway.ws}"`), on
+`/@connections/<id>` with or without the stage before it: `POST` sends its body as one message, `GET`
+describes the connection, and `DELETE` closes it. A connection that is not open answers `410` with
+`x-amzn-ErrorType: GoneException`. Credentials are not checked.
+
+A client that goes away, with `do graphql disconnect`, a connection a function deletes, and one the gateway
+closes, after 10 minutes without a message or 2 hours open on the service's clock, or for a message over
+128 KB, ends the connection, and `$disconnect` is invoked with `disconnectStatusCode` and
+`disconnectReason`, or not: that is the `disconnect` choice, 0 being invoked, which the step that
+disconnects draws, and which a report shows as `(no $disconnect)` on its line. The step ends once every
+invocation the gateway made is done. Authorizers and HTTP APIs come in later steps of ADR 0048; API
+Gateway's control plane is outside what is imitated.
 
 ### Cognito
 

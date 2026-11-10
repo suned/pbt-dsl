@@ -9,15 +9,23 @@
 //! response it cannot read and `504` past a route's timeout, carries the headers of the API's gateway
 //! responses.
 //!
-//! REST APIs come first, in ADR 0048's order of work; authorizers, WebSocket APIs and HTTP APIs come after.
+//! A WebSocket API holds each client's WebSocket as a session: it invokes its `$connect` route before it
+//! accepts the upgrade, the route its route selection expression picks for each message, and its
+//! `$disconnect` route when the connection ends, unless the `disconnect` choice leaves that out. What a
+//! client receives is posted through the Management API, which the API serves at its own address, or, on a
+//! route with `respond`, the function's result.
+//!
+//! Authorizers and HTTP APIs come later, in ADR 0048's order of work.
 
 mod routes;
+mod websocket;
 
 use std::collections::BTreeMap;
 
 use pbt_imitation::{
-    Answer, At, Chooser, Declaration, Handled, Imitation, Instance, Invoked, Observed, Performed,
-    Refusal, Request, RequestId, Resource, ResourceKind, Setting, StateType, Type, Val,
+    Answer, At, ChoicePoint, Chooser, Declaration, Ending, Handled, Imitation, Incoming, Instance,
+    Invoked, Observed, Outgoing, Performed, Refusal, Request, RequestId, Resource, ResourceKind,
+    SessionId, Setting, StateType, Type, Val,
 };
 use serde_json::json;
 
@@ -92,9 +100,22 @@ impl ApiGateway {
                         true,
                     ),
                     kind(
+                        "websocket_api",
+                        vec![
+                            setting("stage", Type::Text, Some(Val::Text("default".into()))),
+                            setting(
+                                "route_selection",
+                                Type::Text,
+                                Some(Val::Text("$request.body.action".into())),
+                            ),
+                        ],
+                        "nothing",
+                        true,
+                    ),
+                    kind(
                         "route",
                         vec![
-                            required("api", Type::Resource("rest_api")),
+                            required("api", Type::Resource(&["rest_api", "websocket_api"])),
                             required("key", Type::Text),
                             setting("function", Type::Function, None),
                             setting("mock_status", Type::Integer, None),
@@ -104,6 +125,7 @@ impl ApiGateway {
                                 Type::Duration,
                                 Some(Val::Duration(MAXIMUM_TIMEOUT)),
                             ),
+                            setting("respond", Type::Bool, Some(Val::Bool(false))),
                         ],
                         "nothing",
                         false,
@@ -111,7 +133,7 @@ impl ApiGateway {
                     kind(
                         "gateway_response",
                         vec![
-                            required("api", Type::Resource("rest_api")),
+                            required("api", Type::Resource(&["rest_api"])),
                             required("type", Type::Text),
                             setting("headers", Type::Json, None),
                         ],
@@ -121,7 +143,10 @@ impl ApiGateway {
                 ],
                 operations: Vec::new(),
                 observations: Vec::new(),
-                choice_points: Vec::new(),
+                choice_points: vec![ChoicePoint {
+                    name: pbt_imitation::DISCONNECT,
+                    description: "when a client closes its WebSocket or a function deletes its connection: 0 invokes `$disconnect`, 1 leaves it out, as API Gateway may",
+                }],
             },
         }
     }
@@ -174,28 +199,48 @@ impl Imitation for ApiGateway {
         resources: &[Resource],
     ) -> Result<Box<dyn Instance>, String> {
         let account = text(settings, "account").unwrap_or_else(|| "000000000000".into());
-        let apis: BTreeMap<String, Api> = resources
-            .iter()
-            .filter(|r| r.kind == "rest_api")
-            .map(|r| {
-                (
-                    r.name.clone(),
-                    Api {
-                        stage: text(&r.settings, "stage").unwrap_or_else(|| "default".into()),
-                    },
-                )
-            })
-            .collect();
+        let mut apis: BTreeMap<String, Api> = BTreeMap::new();
+        for r in resources {
+            let stage = text(&r.settings, "stage").unwrap_or_else(|| "default".into());
+            let kind = match r.kind.as_str() {
+                "rest_api" => ApiKind::Rest,
+                "websocket_api" => {
+                    let expression = text(&r.settings, "route_selection")
+                        .unwrap_or_else(|| "$request.body.action".into());
+                    let selection = expression
+                        .strip_prefix("$request.body.")
+                        .filter(|p| !p.is_empty())
+                        .map(|p| p.split('.').map(str::to_string).collect())
+                        .ok_or_else(|| {
+                            format!(
+                                "the WebSocket API `{}`'s `route_selection` is a field of a message's JSON body, such as \"$request.body.action\"; \"{expression}\" is not one the imitation reads",
+                                r.name
+                            )
+                        })?;
+                    ApiKind::WebSocket { selection }
+                }
+                _ => continue,
+            };
+            apis.insert(r.name.clone(), Api { stage, kind });
+        }
         let mut routes: Vec<Route> = Vec::new();
         for r in resources.iter().filter(|r| r.kind == "route") {
             let what = format!("the route `{}`", r.name);
             let api = text(&r.settings, "api").expect("a required setting");
             let key = text(&r.settings, "key").expect("a required setting");
-            let (method, path) = routes::parse_key(&key).map_err(|e| format!("{what}: {e}"))?;
-            if let Some(other) = routes
-                .iter()
-                .find(|o| o.api == api && o.method == method && o.path == path)
-            {
+            let websocket = matches!(apis[&api].kind, ApiKind::WebSocket { .. });
+            let parsed = if websocket {
+                if key.is_empty() {
+                    return Err(format!(
+                        "{what}'s `key` is \"$connect\", \"$disconnect\", \"$default\" or a value of the API's route selection expression"
+                    ));
+                }
+                RouteKey::WebSocket(key.clone())
+            } else {
+                let (method, path) = routes::parse_key(&key).map_err(|e| format!("{what}: {e}"))?;
+                RouteKey::Rest(method, path)
+            };
+            if let Some(other) = routes.iter().find(|o| o.api == api && o.key == parsed) {
                 return Err(format!(
                     "{what} and the route `{}` have the same key, \"{key}\", in `{api}`",
                     other.name
@@ -212,6 +257,11 @@ impl Imitation for ApiGateway {
                         ));
                     }
                     Target::Function(f)
+                }
+                (None, Some(_)) if websocket => {
+                    return Err(format!(
+                        "{what} is on a WebSocket API, whose routes invoke a `function`; the imitation has no mock routes there"
+                    ));
                 }
                 (None, Some(Val::Int(status))) if (100..600).contains(status) => Target::Mock {
                     status: *status as u16,
@@ -238,13 +288,24 @@ impl Imitation for ApiGateway {
                     "{what}'s `timeout` is between 50ms and 29s, API Gateway's limits"
                 ));
             }
+            let respond = get(&r.settings, "respond") == Some(&Val::Bool(true));
+            if respond && !websocket {
+                return Err(format!(
+                    "{what}'s `respond` is a WebSocket API's: a REST API's route always answers its client"
+                ));
+            }
+            if respond && matches!(key.as_str(), "$connect" | "$disconnect") {
+                return Err(format!(
+                    "{what}'s `respond` sends the function's result to the client, which `{key}` has no WebSocket for"
+                ));
+            }
             routes.push(Route {
                 name: r.name.clone(),
                 api,
-                method,
-                path,
+                key: parsed,
                 target,
                 timeout,
+                respond,
             });
         }
         let mut responses: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
@@ -279,6 +340,10 @@ impl Imitation for ApiGateway {
             responses,
             requests: 0,
             pending: BTreeMap::new(),
+            connections: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            connections_made: 0,
+            outgoing: Vec::new(),
         }))
     }
 }
@@ -286,6 +351,23 @@ impl Imitation for ApiGateway {
 #[derive(Debug, Clone)]
 struct Api {
     stage: String,
+    kind: ApiKind,
+}
+
+#[derive(Debug, Clone)]
+enum ApiKind {
+    Rest,
+    /// The path of the field of a message's JSON body whose value is the key of the route it takes.
+    WebSocket {
+        selection: Vec<String>,
+    },
+}
+
+/// A route's key: a method and a path on a REST API, the key itself on a WebSocket API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RouteKey {
+    Rest(Method, Path),
+    WebSocket(String),
 }
 
 #[derive(Debug, Clone)]
@@ -301,18 +383,29 @@ enum Target {
 struct Route {
     name: String,
     api: String,
-    method: Method,
-    path: Path,
+    key: RouteKey,
     target: Target,
     /// How long the gateway waits for the function, in milliseconds.
     timeout: i64,
+    /// On a WebSocket API, whether the function's result is sent to the client.
+    respond: bool,
 }
 
-/// A request waiting for the function its route invoked.
+/// What waits for the function a route invoked.
 #[derive(Debug, Clone)]
-struct Pending {
-    api: String,
-    request_id: String,
+enum Pending {
+    /// A REST API's request.
+    Rest { api: String, request_id: String },
+    /// A WebSocket's upgrade, for `$connect`.
+    Connect { connection: String },
+    /// A message, for its route.
+    Message {
+        connection: String,
+        respond: bool,
+        request_id: String,
+    },
+    /// A connection's end, for `$disconnect`.
+    Disconnect,
 }
 
 #[derive(Debug, Clone)]
@@ -325,6 +418,14 @@ struct State {
     /// How many requests the gateway has taken, which makes each one's id.
     requests: u64,
     pending: BTreeMap<RequestId, Pending>,
+    /// The WebSocket APIs' connections, by id, while they are open or closing.
+    connections: BTreeMap<String, websocket::Connection>,
+    /// The connection of each session the framework holds.
+    sessions: BTreeMap<SessionId, String>,
+    /// How many connections the gateway has made, which makes each one's id.
+    connections_made: u64,
+    /// What the gateway sends on its sessions, until the framework takes it.
+    outgoing: Vec<(SessionId, Outgoing)>,
 }
 
 impl State {
@@ -378,7 +479,10 @@ impl State {
         let path = request.path.split('?').next().unwrap_or_default();
         let Some((route, params)) = routes::choose(
             self.routes.iter().filter(|r| r.api == api),
-            |r| (&r.method, &r.path),
+            |r| match &r.key {
+                RouteKey::Rest(method, path) => (method, path),
+                RouteKey::WebSocket(_) => unreachable!("a REST API's route"),
+            },
             &request.method,
             path,
         ) else {
@@ -411,12 +515,15 @@ impl State {
                 let host = request.header("Host").unwrap_or_default();
                 let domain = host.rsplit_once(':').map_or(host, |(h, _)| h);
                 let stage = self.apis[api].stage.clone();
+                let RouteKey::Rest(_, resource) = &route.key else {
+                    unreachable!("a REST API's route")
+                };
                 let event = pbt_lambda::rest::event(&pbt_lambda::rest::RestRequest {
                     method: &request.method,
                     path: &request.path,
                     headers: &request.headers,
                     body: &request.body,
-                    resource: &route.path.to_string(),
+                    resource: &resource.to_string(),
                     path_parameters: &params,
                     stage: &stage,
                     request_id: &request_id,
@@ -428,7 +535,7 @@ impl State {
                 });
                 self.pending.insert(
                     id,
-                    Pending {
+                    Pending::Rest {
                         api: api.to_string(),
                         request_id,
                     },
@@ -459,7 +566,10 @@ impl Instance for State {
         match &request.entry {
             Some(api) if self.apis.contains_key(api) => {
                 let api = api.clone();
-                self.rest(now, id, &api, request)
+                match self.apis[&api].kind {
+                    ApiKind::Rest => self.rest(now, id, &api, request),
+                    ApiKind::WebSocket { .. } => self.websocket(now, id, &api, request),
+                }
             }
             Some(other) => {
                 Handled::Unsupported(format!("a request to `{other}`, which is not an API"))
@@ -473,7 +583,7 @@ impl Instance for State {
 
     fn resume(
         &mut self,
-        _now: i64,
+        now: i64,
         id: RequestId,
         invoked: Invoked,
         _c: &mut dyn Chooser,
@@ -483,13 +593,23 @@ impl Instance for State {
                 "an invocation for request {id}, which nothing asked for"
             ));
         };
+        let (api, request_id) = match p {
+            Pending::Rest { api, request_id } => (api, request_id),
+            Pending::Connect { connection } => return self.connected(now, id, connection, invoked),
+            Pending::Message {
+                connection,
+                respond,
+                request_id,
+            } => return self.answered(&connection, respond, &request_id, invoked),
+            Pending::Disconnect => return Handled::Done,
+        };
         let failed = |s: &State| {
             s.gateway_answer(
-                &p.api,
+                &api,
                 "DEFAULT_5XX",
                 502,
                 "Internal server error",
-                &p.request_id,
+                &request_id,
             )
         };
         let answer = match invoked {
@@ -501,7 +621,7 @@ impl Instance for State {
                     {
                         headers.push(("Content-Type".into(), "application/json".into()));
                     }
-                    headers.push(("x-amzn-RequestId".into(), p.request_id.clone()));
+                    headers.push(("x-amzn-RequestId".into(), request_id.clone()));
                     Answer {
                         status,
                         headers,
@@ -512,11 +632,11 @@ impl Instance for State {
             },
             Invoked::Error(_) => failed(self),
             Invoked::Late => self.gateway_answer(
-                &p.api,
+                &api,
                 "INTEGRATION_TIMEOUT",
                 504,
                 "Endpoint request timed out",
-                &p.request_id,
+                &request_id,
             ),
         };
         Handled::Answer {
@@ -525,7 +645,34 @@ impl Instance for State {
         }
     }
 
+    fn message(
+        &mut self,
+        now: i64,
+        id: RequestId,
+        session: SessionId,
+        message: Incoming,
+        _c: &mut dyn Chooser,
+    ) -> Handled {
+        self.on_message(now, id, session, message)
+    }
+
+    fn ended(
+        &mut self,
+        now: i64,
+        id: RequestId,
+        session: SessionId,
+        ending: Ending,
+        c: &mut dyn Chooser,
+    ) -> Handled {
+        self.on_end(now, id, session, ending, c)
+    }
+
+    fn outgoing(&mut self) -> Vec<(SessionId, Outgoing)> {
+        std::mem::take(&mut self.outgoing)
+    }
+
     fn abandon(&mut self, id: RequestId) {
+        self.abandoned(id);
         self.pending.remove(&id);
     }
 
@@ -550,12 +697,16 @@ impl Instance for State {
         Vec::new()
     }
 
-    fn advance(&mut self, _now: i64, _c: &mut dyn Chooser) -> Vec<(RequestId, Answer)> {
+    fn advance(&mut self, now: i64, _c: &mut dyn Chooser) -> Vec<(RequestId, Answer)> {
+        self.expire(now);
         Vec::new()
     }
 
     fn next_deadline(&self) -> Option<i64> {
-        None
+        self.connections
+            .values()
+            .filter_map(websocket::Connection::deadline)
+            .min()
     }
 
     fn idle(&self) -> bool {

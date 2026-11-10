@@ -1,5 +1,5 @@
 use super::*;
-use pbt_imitation::{Client, WellBehaved};
+use pbt_imitation::{Client, Ending, Incoming, Outgoing, WellBehaved};
 
 const NOW: i64 = 1_893_456_000_000;
 
@@ -259,4 +259,220 @@ fn the_control_plane_is_not_imitated() {
         s.handle(NOW, 0, "", &r, &mut WellBehaved),
         Handled::Unsupported(_)
     ));
+}
+
+/// `notices`' WebSocket API: `socket` behind `$connect`, `$disconnect` and `$default`, and `echo` behind
+/// the `echo` action, with its result sent back.
+fn websocket_gateway() -> Box<dyn Instance> {
+    let route = |name, key: &str, function: &str, extra: Vec<(&'static str, Val)>| {
+        let mut settings = vec![("api", t("ws")), ("key", t(key)), ("function", t(function))];
+        settings.extend(extra);
+        resource("route", name, settings)
+    };
+    ApiGateway::new()
+        .create(
+            &At {
+                host: "execute-api.test".into(),
+                port: 80,
+                secure: false,
+            },
+            &[],
+            &[
+                resource("websocket_api", "ws", vec![]),
+                route("connect", "$connect", "socket", vec![]),
+                route("disconnect", "$disconnect", "socket", vec![]),
+                route("messages", "$default", "socket", vec![]),
+                route("echo", "echo", "echo", vec![("respond", Val::Bool(true))]),
+            ],
+        )
+        .unwrap()
+}
+
+fn upgrade() -> Request {
+    let mut r = request("GET", "/", "");
+    r.entry = Some("ws".into());
+    r.headers = vec![
+        ("Host".into(), "ws.execute-api.test".into()),
+        ("Upgrade".into(), "websocket".into()),
+        (
+            "Sec-WebSocket-Protocol".into(),
+            "graphql-transport-ws".into(),
+        ),
+    ];
+    r
+}
+
+fn invoked(h: Handled) -> (String, serde_json::Value) {
+    let Handled::Invoke {
+        function, payload, ..
+    } = h
+    else {
+        panic!("not invoked: {h:?}")
+    };
+    (function, serde_json::from_slice(&payload).unwrap())
+}
+
+/// A gateway with one open connection, session 1, and its id.
+fn connected() -> (Box<dyn Instance>, String) {
+    let mut s = websocket_gateway();
+    let (function, event) = invoked(s.handle(NOW, 1, "", &upgrade(), &mut WellBehaved));
+    assert_eq!(function, "socket");
+    assert_eq!(event["requestContext"]["eventType"], "CONNECT");
+    let connection = event["requestContext"]["connectionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let accepted = s.resume(
+        NOW,
+        1,
+        Invoked::Response(
+            br#"{"statusCode": 200, "headers": {"Sec-WebSocket-Protocol": "graphql-transport-ws"}}"#
+                .to_vec(),
+        ),
+        &mut WellBehaved,
+    );
+    assert_eq!(
+        accepted,
+        Handled::Upgrade {
+            headers: vec![(
+                "Sec-WebSocket-Protocol".into(),
+                "graphql-transport-ws".into()
+            )]
+        }
+    );
+    (s, connection)
+}
+
+fn post(s: &mut Box<dyn Instance>, connection: &str, body: &str) -> u16 {
+    let mut r = request("POST", &format!("/default/@connections/{connection}"), body);
+    r.entry = Some("ws".into());
+    r.client = Client::Service;
+    answered(s.handle(NOW, 9, "", &r, &mut WellBehaved)).status
+}
+
+#[test]
+fn a_function_s_result_reaches_the_client_only_through_a_post_or_a_route_response() {
+    let (mut s, connection) = connected();
+    let (function, event) = invoked(s.message(
+        NOW,
+        2,
+        1,
+        Incoming::Text(r#"{"type": "connection_init"}"#.into()),
+        &mut WellBehaved,
+    ));
+    assert_eq!(function, "socket");
+    assert_eq!(event["requestContext"]["routeKey"], "$default");
+    assert_eq!(event["body"], r#"{"type": "connection_init"}"#);
+    let result = br#"{"type": "connection_ack"}"#.to_vec();
+    assert_eq!(
+        s.resume(NOW, 2, Invoked::Response(result), &mut WellBehaved),
+        Handled::Done
+    );
+    assert!(s.outgoing().is_empty());
+
+    assert_eq!(
+        post(&mut s, &connection, r#"{"type":"connection_ack"}"#),
+        200
+    );
+    assert_eq!(
+        s.outgoing(),
+        [(1, Outgoing::Text(r#"{"type":"connection_ack"}"#.into()))]
+    );
+
+    let (function, event) = invoked(s.message(
+        NOW,
+        3,
+        1,
+        Incoming::Text(r#"{"action": "echo"}"#.into()),
+        &mut WellBehaved,
+    ));
+    assert_eq!(function, "echo");
+    assert_eq!(event["requestContext"]["routeKey"], "echo");
+    s.resume(
+        NOW,
+        3,
+        Invoked::Response(br#"{"statusCode": 200, "body": "hi"}"#.to_vec()),
+        &mut WellBehaved,
+    );
+    assert_eq!(s.outgoing(), [(1, Outgoing::Text("hi".into()))]);
+}
+
+#[test]
+fn a_refused_connect_refuses_the_upgrade() {
+    let mut s = websocket_gateway();
+    invoked(s.handle(NOW, 1, "", &upgrade(), &mut WellBehaved));
+    let a = answered(s.resume(
+        NOW,
+        1,
+        Invoked::Response(br#"{"statusCode": 401}"#.to_vec()),
+        &mut WellBehaved,
+    ));
+    assert_eq!(a.status, 401);
+}
+
+/// A chooser that leaves out `$disconnect`.
+struct LeaveOut;
+
+impl Chooser for LeaveOut {
+    fn choose(&mut self, point: &'static str, _max: u64) -> u64 {
+        u64::from(point == pbt_imitation::DISCONNECT)
+    }
+}
+
+#[test]
+fn a_client_that_goes_away_may_cause_no_disconnect_and_its_posts_are_gone() {
+    let (mut s, connection) = connected();
+    let (_, event) = invoked(s.ended(
+        NOW,
+        4,
+        1,
+        Ending::Client { code: Some(1000) },
+        &mut WellBehaved,
+    ));
+    assert_eq!(event["requestContext"]["eventType"], "DISCONNECT");
+    assert_eq!(event["requestContext"]["disconnectStatusCode"], 1000);
+    assert_eq!(post(&mut s, &connection, "{}"), 410);
+
+    let (mut s, connection) = connected();
+    assert_eq!(
+        s.ended(NOW, 4, 1, Ending::Client { code: None }, &mut LeaveOut),
+        Handled::Done
+    );
+    assert_eq!(post(&mut s, &connection, "{}"), 410);
+}
+
+#[test]
+fn a_deleted_connection_is_closed_and_an_idle_one_too() {
+    let (mut s, connection) = connected();
+    let mut r = request("DELETE", &format!("/@connections/{connection}"), "");
+    r.entry = Some("ws".into());
+    assert_eq!(
+        answered(s.handle(NOW, 9, "", &r, &mut WellBehaved)).status,
+        204
+    );
+    assert_eq!(
+        s.outgoing(),
+        [(
+            1,
+            Outgoing::Close {
+                code: 1000,
+                reason: String::new()
+            }
+        )]
+    );
+    assert_eq!(post(&mut s, &connection, "{}"), 410);
+
+    let (mut s, _) = connected();
+    assert_eq!(s.next_deadline(), Some(NOW + 10 * 60 * 1000));
+    s.advance(NOW + 10 * 60 * 1000, &mut WellBehaved);
+    assert_eq!(
+        s.outgoing(),
+        [(
+            1,
+            Outgoing::Close {
+                code: 1001,
+                reason: "Going away".into()
+            }
+        )]
+    );
 }

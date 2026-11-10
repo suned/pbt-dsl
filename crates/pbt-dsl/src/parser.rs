@@ -904,11 +904,15 @@ impl<'a> Parser<'a> {
     /// What follows `do`: the one thing pbt does in an action (ADR 0039).
     fn stimulus(&mut self) -> Result<StmtKind> {
         // `clock` follows `do` only here, so it stays usable as a name.
-        if self.is_word("close") {
-            return Err(Diagnostic::new(
-                self.peek().span.clone(),
-                "a subscription is closed by its protocol, as in `do graphql close s` (ADR 0040)",
-            ));
+        for word in ["close", "disconnect"] {
+            if self.is_word(word) {
+                return Err(Diagnostic::new(
+                    self.peek().span.clone(),
+                    format!(
+                        "a subscription is ended by its protocol, as in `do graphql {word} s` (ADR 0040)"
+                    ),
+                ));
+            }
         }
         if self.eat_word("clock") {
             self.expect_word("advance")?;
@@ -930,9 +934,14 @@ impl<'a> Parser<'a> {
                 ),
             ));
         };
-        // `close` follows a protocol with sessions only here, so it stays usable as a name (ADR 0034).
-        if adapter.declaration().session.is_some() && self.eat_word("close") {
-            return Ok(StmtKind::Close(protocol, self.expr()?));
+        // `close` and `disconnect` follow a protocol with sessions only here, so they stay usable as names
+        // (ADR 0034, 0048).
+        if adapter.declaration().session.is_some() {
+            for closing in [Closing::Close, Closing::Disconnect] {
+                if self.eat_word(closing.word()) {
+                    return Ok(StmtKind::Close(protocol, self.expr()?, closing));
+                }
+            }
         }
         let head = self.head(adapter.declaration())?;
         let example = self.port_example();
@@ -2016,6 +2025,7 @@ mod tests {
                 "named with its service",
             ),
             ("action a() { do close s }", "do graphql close s"),
+            ("action a() { do disconnect s }", "do graphql disconnect s"),
             ("expect response with status 200", "stands in an action"),
             (
                 "action a() { expect response with status 200 for each k in m }",

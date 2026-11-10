@@ -108,7 +108,7 @@ impl Cognito {
                         settings: vec![
                             Setting {
                                 name: "pool",
-                                ty: Type::Resource("user_pool"),
+                                ty: Type::Resource(&["user_pool"]),
                                 default: None,
                                 required: true,
                             },

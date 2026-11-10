@@ -511,6 +511,7 @@ impl Adapter for Graphql {
             upgrade: Some(upgrade),
             init: init_message.to_string(),
             subscribe: json!({"id": ID, "type": "subscribe", "payload": payload}).to_string(),
+            acknowledged: false,
             ended: false,
         })
     }
@@ -527,6 +528,8 @@ struct Subscription {
     upgrade: Option<Vec<u8>>,
     init: String,
     subscribe: String,
+    /// Whether the service has acknowledged the connection, and `subscribe` been sent.
+    acknowledged: bool,
     ended: bool,
 }
 
@@ -557,7 +560,11 @@ impl Subscription {
         let ours = m.get("id").and_then(Json::as_str) == Some(ID);
         let payload = m.get("payload").cloned().unwrap_or(Json::Null);
         match kind {
-            "connection_ack" => Some(Message::Send(self.socket.text(&self.subscribe))),
+            "connection_ack" if !self.acknowledged => {
+                self.acknowledged = true;
+                Some(Message::Send(self.socket.text(&self.subscribe)))
+            }
+            "connection_ack" => None,
             "ping" => Some(Message::Send(
                 self.socket.text(&json!({"type": "pong"}).to_string()),
             )),
@@ -627,6 +634,21 @@ impl Session for Subscription {
         }
         self.socket
             .text(&json!({"id": ID, "type": "complete"}).to_string())
+    }
+
+    fn disconnect(&mut self) -> Vec<u8> {
+        self.ended = true;
+        self.socket.close(1001, "")
+    }
+
+    fn expired(&mut self) -> Option<Message> {
+        if self.ended || self.acknowledged {
+            return None;
+        }
+        Some(self.end(error(
+            "the service did not acknowledge the connection: no `connection_ack` came",
+            None,
+        )))
     }
 
     fn opened(&self, handle: Value) -> Vec<(String, Value)> {
@@ -915,6 +937,29 @@ mod tests {
             s.opened(Value::Handle("subscription".into(), 0))[0].1,
             Value::Handle("subscription".into(), 0)
         );
+    }
+
+    #[test]
+    fn an_unacknowledged_connection_is_refused_and_a_disconnect_closes_the_websocket() {
+        let mut s = subscription();
+        s.start();
+        s.read(UPGRADED);
+        let Some(Message::End(end)) = s.expired() else {
+            panic!("the end")
+        };
+        assert!(
+            matches!(&end[0].1, Value::Text(t) if t.contains("connection_ack")),
+            "{end:?}"
+        );
+
+        let mut s = subscription();
+        s.start();
+        s.read(UPGRADED);
+        s.read(&from_service(json!({"type": "connection_ack"})));
+        assert_eq!(s.expired(), None);
+        let close = s.disconnect();
+        assert_eq!(close[0], 0x88);
+        assert!(s.close().is_empty());
     }
 
     #[test]

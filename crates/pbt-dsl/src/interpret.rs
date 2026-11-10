@@ -74,6 +74,9 @@ pub struct Call {
     /// `forged: alg none` (ADR 0049).
     pub chosen: Vec<u64>,
     pub departures: Vec<&'static str>,
+    /// For an action that disconnects a client from an imitation's entry point, the imitation's
+    /// `disconnect` choice (ADR 0048).
+    pub disconnect: u64,
 }
 
 /// A delivery an imitation chose when the step was drawn (ADR 0038): the choices it made, which it makes
@@ -689,6 +692,14 @@ impl Spec {
     }
 
     /// Whether `port`, `<dependency>.<resource>`, is an entry point of an imitated dependency (ADR 0048).
+    /// Whether an imitation declares the `disconnect` choice (ADR 0048).
+    fn has_disconnect_choice(&self) -> bool {
+        self.program
+            .dependencies
+            .iter()
+            .any(|d| declares_disconnect(&d.imitation))
+    }
+
     fn is_entry_point(&self, port: &str) -> bool {
         let Some((d, r)) = port.split_once('.') else {
             return false;
@@ -836,6 +847,7 @@ impl Spec {
             .unwrap_or_default();
         let codec = adapter.open(args, &settings);
         match sessions.open(
+            &req.port,
             stream,
             codec,
             &session.handle,
@@ -2331,6 +2343,16 @@ impl StateMachine for Spec {
                 self.is_function(service_of(&r.port)) || self.is_entry_point(&r.port)
             }) && c.draw(1) == 1;
         let routing = routing_choices;
+        // A client that goes away may cause no `$disconnect` (ADR 0048).
+        let mut departures = chosen.1;
+        let disconnect = if action.disconnects && self.has_disconnect_choice() {
+            c.draw(1)
+        } else {
+            0
+        };
+        if disconnect == 1 {
+            departures.push(pbt_imitation::DISCONNECT_DEPARTURE);
+        }
         Some(Call {
             action: action.name.clone(),
             args,
@@ -2340,7 +2362,8 @@ impl StateMachine for Spec {
             new_environment,
             routing,
             chosen: chosen.0,
-            departures: chosen.1,
+            departures,
+            disconnect,
         })
     }
 
@@ -3591,6 +3614,7 @@ impl Spec {
                     routing: Vec::new(),
                     chosen: Vec::new(),
                     departures: Vec::new(),
+                    disconnect: 0,
                 }
             })
             .collect();
@@ -4255,6 +4279,35 @@ impl Spec {
         } = ports;
         let mut start = Instant::now();
         let fields = match (&action.request, &action.close) {
+            (_, Some(h)) if action.disconnects => {
+                let handle = eval(h, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
+                // Behind an imitation's entry point, the imitation deals with the end within the step, with
+                // the choice drawn for it (ADR 0048).
+                let behind = sessions
+                    .port(&handle)
+                    .and_then(|p| p.split_once('.'))
+                    .filter(|_| infra.is_some())
+                    .and_then(|(d, _)| self.program.dependencies.iter().position(|x| x.name == d))
+                    .filter(|&d| {
+                        self.is_entry_point(sessions.port(&handle).expect("a session's port"))
+                            && declares_disconnect(&self.program.dependencies[d].imitation)
+                    });
+                match (behind, infra.as_ref()) {
+                    (Some(d), Some(infra)) => {
+                        infra.preset(d, pbt_imitation::DISCONNECT, call.disconnect);
+                        let before = infra.sessions_ended(d);
+                        if sessions.disconnect(&handle) {
+                            infra.await_ended(d, before, Instant::now() + IO_TIMEOUT);
+                        } else {
+                            infra.clear_preset(d);
+                        }
+                    }
+                    _ => {
+                        sessions.disconnect(&handle);
+                    }
+                }
+                Ok(Vec::new())
+            }
             (_, Some(h)) => {
                 let handle = eval(h, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
                 sessions.close(&handle);
@@ -4415,4 +4468,14 @@ impl Spec {
             platform: Vec::new(),
         }
     }
+}
+
+/// Whether the imitation `name` declares the `disconnect` choice (ADR 0048).
+fn declares_disconnect(name: &str) -> bool {
+    crate::imitation::imitation(name).is_some_and(|i| {
+        i.declaration()
+            .choice_points
+            .iter()
+            .any(|c| c.name == pbt_imitation::DISCONNECT)
+    })
 }

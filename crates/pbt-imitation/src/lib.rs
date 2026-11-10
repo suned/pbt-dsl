@@ -18,6 +18,12 @@
 //! imitation returns a `Forward` from `route`; the framework performs it on the target as an operation of
 //! the target's own. The target needs nothing for it: anything another producer can do to it, an imitation
 //! can do too.
+//!
+//! An imitation clients connect to, such as API Gateway (ADR 0048), declares entry points, may hold a
+//! request while the framework invokes a function through its platform (`Handled::Invoke`, then `resume`),
+//! and may accept a request's upgrade to a WebSocket, a session it holds (`Handled::Upgrade`). The framework
+//! then passes it each message (`message`) and the session's end (`ended`), and sends what it gives from
+//! `outgoing` after every call.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -111,9 +117,9 @@ pub enum Type {
     Handle,
     /// A JSON value, written in a specification as a literal, such as an EventBridge rule's pattern.
     Json,
-    /// Another resource of the same dependency, of the named kind, written by its name, such as the bus an
-    /// EventBridge rule is on (ADR 0047). Given to the imitation as the resource's name.
-    Resource(&'static str),
+    /// Another resource of the same dependency, of one of the named kinds, written by its name, such as the
+    /// bus an EventBridge rule is on (ADR 0047). Given to the imitation as the resource's name.
+    Resource(&'static [&'static str]),
     /// A resource of another dependency, of the named imitation and kind, written `<dependency>.<resource>`:
     /// where the imitation forwards to (ADR 0047). Given to the imitation as the text
     /// `<dependency>.<resource>`.
@@ -324,7 +330,54 @@ pub enum Handled {
         payload: Vec<u8>,
         wait: i64,
     },
+    /// Accept the request's upgrade to a WebSocket, a session the imitation holds (ADR 0048), answering
+    /// `101 Switching Protocols` with `headers` besides the upgrade's own. The session's id is the
+    /// request's.
+    Upgrade { headers: Vec<(String, String)> },
+    /// Nothing to answer: a message on a session, or its end, has been dealt with.
+    Done,
 }
+
+/// The framework's number for a session an imitation holds (ADR 0048): the id of the request that opened
+/// it.
+pub type SessionId = u64;
+
+/// A message a client sent on a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Incoming {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// Something the imitation sends on a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outgoing {
+    Text(String),
+    Binary(Vec<u8>),
+    /// Close the session, with a WebSocket close code and a reason. The framework then calls `ended`.
+    Close {
+        code: u16,
+        reason: String,
+    },
+}
+
+/// How a session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ending {
+    /// The client closed it, with the close code it gave, if any, or went away without one.
+    Client { code: Option<u16> },
+    /// The imitation closed it, with `Outgoing::Close`.
+    Imitation,
+}
+
+/// The choice point the framework draws, for an imitation that declares it, when the specification
+/// disconnects a client from one of the imitation's entry points (ADR 0048): the imitation's `ended`
+/// reads it from its chooser, where value 1 departs from what the infrastructure usually does, and a
+/// report names that departure `DISCONNECT_DEPARTURE`.
+pub const DISCONNECT: &str = "disconnect";
+
+/// What a report calls value 1 of `DISCONNECT`.
+pub const DISCONNECT_DEPARTURE: &str = "no $disconnect";
 
 /// How an invocation the imitation asked for ended (ADR 0048).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,6 +559,40 @@ pub trait Instance: Send + fmt::Debug {
         Handled::Unsupported(format!(
             "an invocation for request {id}, which nothing asked for"
         ))
+    }
+
+    /// A message a client sent on session `session` (ADR 0048), with a new id `id` for it: what to do with
+    /// it, as `handle` says, `Done` when there is nothing to answer.
+    fn message(
+        &mut self,
+        _now: i64,
+        _id: RequestId,
+        session: SessionId,
+        _message: Incoming,
+        _c: &mut dyn Chooser,
+    ) -> Handled {
+        Handled::Unsupported(format!(
+            "a message on session {session}, which nothing opened"
+        ))
+    }
+
+    /// Session `session` has ended (ADR 0048), with a new id `id` for what the imitation does about it, as
+    /// `handle` says. The framework calls it once for each session, unless the test case ends first.
+    fn ended(
+        &mut self,
+        _now: i64,
+        _id: RequestId,
+        _session: SessionId,
+        _ending: Ending,
+        _c: &mut dyn Chooser,
+    ) -> Handled {
+        Handled::Done
+    }
+
+    /// What the imitation sends on its sessions since the last call, in order (ADR 0048). The framework
+    /// calls it after every other call, and drops what it sends on a session that has ended.
+    fn outgoing(&mut self) -> Vec<(SessionId, Outgoing)> {
+        Vec::new()
     }
 
     /// Whether the operation `operation`, which delivers, can be performed on `resource` now: the

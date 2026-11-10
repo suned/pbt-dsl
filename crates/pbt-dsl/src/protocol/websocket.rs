@@ -1,5 +1,5 @@
 //! WebSocket (RFC 6455) as a codec beneath a session (ADR 0034): the upgrade from HTTP, and frames, from the
-//! client's side. It does no I/O: it is given the bytes read, says what they hold, and gives the bytes to
+//! client's side, and from the server's for an imitation that holds sessions (ADR 0048). It does no I/O: it is given the bytes read, says what they hold, and gives the bytes to
 //! send. A protocol carried by WebSocket, such as `graphql-transport-ws`, sends and reads text through it.
 //!
 //! The key of the upgrade and the mask of the frames the client sends are fixed rather than random, so that
@@ -40,9 +40,14 @@ enum State {
     Done,
 }
 
-/// One WebSocket, from the client's side.
+/// The GUID that a server's `Sec-WebSocket-Accept` hashes with the client's key.
+const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// One WebSocket, from the client's side or the server's.
 pub struct WebSocket {
     state: State,
+    /// Whether this is the server's side, which sends frames unmasked.
+    server: bool,
     /// Bytes read and not yet understood.
     buffer: Vec<u8>,
     /// The opcode and the payload so far of a message that came in fragments.
@@ -68,10 +73,21 @@ impl WebSocket {
         all.extend(headers.iter().cloned());
         let socket = WebSocket {
             state: State::Upgrading,
+            server: false,
             buffer: Vec::new(),
             fragments: None,
         };
         (socket, pbt_http::encode_upgrade(path, "websocket", &all))
+    }
+
+    /// The server's side of a WebSocket whose upgrade it has accepted.
+    pub fn accepted() -> WebSocket {
+        WebSocket {
+            state: State::Open,
+            server: true,
+            buffer: Vec::new(),
+            fragments: None,
+        }
     }
 
     /// What the bytes read hold, in order, given what was read before.
@@ -178,7 +194,7 @@ impl WebSocket {
                     String::from_utf8_lossy(payload.get(2..).unwrap_or_default()).into_owned();
                 return Some(Some(Frame::Close { code, reason }));
             }
-            9 => Some(Frame::Send(encode(10, &payload))),
+            9 => Some(Frame::Send(self.encode(10, &payload))),
             10 => None,
             other => Some(self.broken(&format!("a frame with the unknown opcode {other}"))),
         })
@@ -191,8 +207,65 @@ impl WebSocket {
 
     /// The bytes of a text message.
     pub fn text(&self, text: &str) -> Vec<u8> {
-        encode(1, text.as_bytes())
+        self.encode(1, text.as_bytes())
     }
+
+    /// The bytes of a binary message.
+    pub fn binary(&self, data: &[u8]) -> Vec<u8> {
+        self.encode(2, data)
+    }
+
+    /// The bytes of a close, with its code and reason.
+    pub fn close(&self, code: u16, reason: &str) -> Vec<u8> {
+        let mut payload = code.to_be_bytes().to_vec();
+        payload.extend_from_slice(reason.as_bytes());
+        self.encode(8, &payload)
+    }
+
+    /// A frame this side sends: final, and masked from the client.
+    fn encode(&self, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = if self.server { 0 } else { 0x80 };
+        let mut out = vec![0x80 | opcode];
+        match payload.len() {
+            n @ 0..=125 => out.push(mask | n as u8),
+            n @ 126..=0xffff => {
+                out.push(mask | 126);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                out.push(mask | 127);
+                out.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        if self.server {
+            out.extend_from_slice(payload);
+        } else {
+            out.extend_from_slice(&MASK);
+            out.extend(payload.iter().enumerate().map(|(i, b)| b ^ MASK[i % 4]));
+        }
+        out
+    }
+}
+
+/// The server's answer to an upgrade whose `Sec-WebSocket-Key` is `key`: `101 Switching Protocols`, with
+/// `headers` besides the upgrade's own.
+pub fn accept(key: &str, headers: &[(String, String)]) -> Vec<u8> {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("{key}{GUID}").as_bytes(),
+    );
+    let mut out = String::from(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+    );
+    out.push_str(&format!(
+        "Sec-WebSocket-Accept: {}\r\n",
+        pbt_lambda::base64::encode(digest.as_ref())
+    ));
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
 }
 
 /// A message, once all of it has been read.
@@ -205,25 +278,6 @@ fn message(opcode: u8, payload: Vec<u8>) -> Frame {
     } else {
         Frame::Binary(payload)
     }
-}
-
-/// A frame the client sends: final, masked.
-fn encode(opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x80 | opcode];
-    match payload.len() {
-        n @ 0..=125 => out.push(0x80 | n as u8),
-        n @ 126..=0xffff => {
-            out.push(0x80 | 126);
-            out.extend_from_slice(&(n as u16).to_be_bytes());
-        }
-        n => {
-            out.push(0x80 | 127);
-            out.extend_from_slice(&(n as u64).to_be_bytes());
-        }
-    }
-    out.extend_from_slice(&MASK);
-    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ MASK[i % 4]));
-    out
 }
 
 #[cfg(test)]
@@ -312,6 +366,28 @@ mod tests {
         assert_eq!(
             ws.read(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"),
             [Frame::Refused { status: 404 }]
+        );
+    }
+
+    #[test]
+    fn the_server_accepts_with_the_key_s_hash_and_sends_unmasked() {
+        // RFC 6455's own example.
+        let answer = String::from_utf8(accept("dGhlIHNhbXBsZSBub25jZQ==", &[])).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(answer.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        let mut server = WebSocket::accepted();
+        assert_eq!(server.text("hi"), [0x81, 0x02, b'h', b'i']);
+        let client = upgraded();
+        assert_eq!(
+            server.read(&client.text("hello")),
+            [Frame::Text("hello".into())]
+        );
+        assert_eq!(
+            server.read(&client.close(1000, "")),
+            [Frame::Close {
+                code: Some(1000),
+                reason: String::new()
+            }]
         );
     }
 

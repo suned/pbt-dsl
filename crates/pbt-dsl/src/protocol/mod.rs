@@ -263,6 +263,16 @@ pub trait Session: Send {
     /// The bytes that end the session from the client's side, as `close` does.
     fn close(&mut self) -> Vec<u8>;
 
+    /// The bytes that close the connection from the client's side without ending the session first, as
+    /// `disconnect` does (ADR 0048), after which nothing more is read.
+    fn disconnect(&mut self) -> Vec<u8>;
+
+    /// The opening's time is up: how the session ends if it could not have come into effect by now, such as
+    /// a WebSocket on which the service never acknowledged the connection (ADR 0034).
+    fn expired(&mut self) -> Option<Message> {
+        None
+    }
+
     /// The opening's response fields when the session came into effect, with `handle` for it.
     fn opened(&self, handle: Value) -> Vec<(String, Value)>;
 

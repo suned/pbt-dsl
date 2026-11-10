@@ -154,6 +154,11 @@ impl Write for Counted<'_> {
 pub struct TlsStream(StreamOwned<ServerConnection, TcpStream>);
 
 impl TlsStream {
+    /// How long a read waits, as `TcpStream::set_read_timeout`.
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.0.sock.set_read_timeout(timeout)
+    }
+
     /// Tells the client nothing more is coming, and closes the writing side, as a server does after its
     /// answer.
     pub fn close(&mut self) -> io::Result<()> {

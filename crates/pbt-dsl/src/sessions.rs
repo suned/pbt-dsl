@@ -45,11 +45,14 @@ pub struct Sessions {
     events: Arc<Mutex<Vec<Event>>>,
 }
 
-/// Bytes for the thread that holds a connection to send, and where it says it has sent them.
-type Outgoing = (Vec<u8>, Sender<()>);
+/// Bytes for the thread that holds a connection to send, where it says it has sent them, and whether the
+/// connection closes once they are sent.
+type Outgoing = (Vec<u8>, Sender<()>, bool);
 
 /// A connection held for a session, and the thread that reads it.
 struct Held {
+    /// The port the session was opened to, as a request names it.
+    port: String,
     codec: Arc<Mutex<Box<dyn Session>>>,
     send: Sender<Outgoing>,
     stop: Arc<AtomicBool>,
@@ -62,6 +65,7 @@ impl Sessions {
     /// belong to the action that opened it, or to the refusal.
     pub fn open(
         &mut self,
+        port: &str,
         mut stream: Box<dyn Stream>,
         mut codec: Box<dyn Session>,
         kind: &str,
@@ -77,6 +81,11 @@ impl Sessions {
         'reading: loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                if let Some(Message::End(end)) = codec.expired() {
+                    let events: Vec<Vec<(String, Value)>> =
+                        early.into_iter().map(|(f, _)| f).collect();
+                    return Opening::Refused(codec.refused(&events, &end));
+                }
                 break;
             }
             if let Err(e) = stream.set_timeout(Some(left)) {
@@ -142,6 +151,7 @@ impl Sessions {
             std::thread::spawn(move || hold(stream, codec, receive, stop, events, handle))
         };
         self.held.push(Held {
+            port: port.to_string(),
             codec,
             send,
             stop,
@@ -165,10 +175,35 @@ impl Sessions {
             return;
         }
         let (sent, done) = channel();
-        if held.send.send((bytes, sent)).is_ok() {
+        if held.send.send((bytes, sent, false)).is_ok() {
             // The thread sends within one poll, unless the connection has ended.
             let _ = done.recv_timeout(pbt_runner::IO_TIMEOUT);
         }
+    }
+
+    /// Closes a session's connection from the client's side, without ending the session first, as a client
+    /// that goes away does (ADR 0048). Whether the connection was still open.
+    pub fn disconnect(&mut self, handle: &Value) -> bool {
+        let Value::Handle(_, n) = handle else {
+            return false;
+        };
+        let Some(held) = self.held.get(*n as usize) else {
+            return false;
+        };
+        let bytes = held.codec.lock().expect("codec").disconnect();
+        let (sent, done) = channel();
+        if held.send.send((bytes, sent, true)).is_err() {
+            return false;
+        }
+        done.recv_timeout(pbt_runner::IO_TIMEOUT).is_ok()
+    }
+
+    /// The port a session was opened to, as a request names it.
+    pub fn port(&self, handle: &Value) -> Option<&str> {
+        let Value::Handle(_, n) = handle else {
+            return None;
+        };
+        self.held.get(*n as usize).map(|h| h.port.as_str())
     }
 
     /// Takes everything read on the sessions so far.
@@ -205,8 +240,14 @@ fn hold(
         return;
     }
     while !stop.load(Ordering::SeqCst) {
-        while let Ok((bytes, sent)) = receive.try_recv() {
+        while let Ok((bytes, sent, last)) = receive.try_recv() {
             if stream.write_all(&bytes).is_err() {
+                return;
+            }
+            if last {
+                // The connection closes as the thread lets go of it.
+                drop(stream);
+                let _ = sent.send(());
                 return;
             }
             let _ = sent.send(());

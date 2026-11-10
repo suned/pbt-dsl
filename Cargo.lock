@@ -937,6 +937,7 @@ dependencies = [
  "pbt-tls",
  "proptest",
  "regex",
+ "ring",
  "serde_json",
 ]
 

@@ -311,8 +311,10 @@ pub struct ActionDef {
     /// `None` for an action that only sets `now` (ADR 0020), or that closes a subscription.
     pub request: Option<RequestDef>,
     /// The handle after `do <protocol> close`, for an action that ends a subscription from the client's side
-    /// (ADR 0034, 0040).
+    /// (ADR 0034, 0040), or after `do <protocol> disconnect`, which closes its connection (ADR 0048).
     pub close: Option<Expr>,
+    /// Whether `close` disconnects, rather than ends the subscription first.
+    pub disconnects: bool,
     /// The operation of an imitated dependency the action performs (ADR 0038).
     pub operation: Option<OperationDef>,
     pub rules: Vec<Rule>,
@@ -2818,7 +2820,7 @@ impl Checker {
 
         let what = "an action";
         let mut request = None;
-        let mut close: Option<&Expr> = None;
+        let mut close: Option<(&Expr, Closing)> = None;
         let mut advance: Option<&Expr> = None;
         let mut stimulus_seen = false;
         let mut rules: Vec<RuleSource> = Vec::new();
@@ -2868,29 +2870,31 @@ impl Checker {
                     }
                     stimulus_seen = true;
                 }
-                StmtKind::Close(_, h) => {
+                StmtKind::Close(protocol, h, closing) => {
+                    let line = format!("`do {} {}`", protocol.name, closing.word());
                     if stimulus_seen {
                         self.error(span, format!("{what} has exactly one `do` line"));
                     } else if !rules.is_empty() || in_afterwards {
                         self.error(span, format!("the `do` line comes first in {what}"));
                     } else {
+                        let context = format!(
+                            "{line}, which names a subscription from the action's arguments"
+                        );
                         let request_scope = Scope {
                             params: &param_types,
                             bindings: None,
                             states: false,
-                            context: "`do graphql close`, which names a subscription from the action's arguments",
+                            context: &context,
                         };
                         let ty = self.infer(h, &request_scope);
                         if !self.unify(&ty, &Ty::Handle) {
                             let found = self.describe(&ty);
                             self.error(
                                 h.span.clone(),
-                                format!(
-                                    "`do graphql close` ends a subscription, but this is {found}"
-                                ),
+                                format!("{line} ends a subscription, but this is {found}"),
                             );
                         }
-                        close = Some(h);
+                        close = Some((h, *closing));
                     }
                     stimulus_seen = true;
                 }
@@ -3008,10 +3012,12 @@ impl Checker {
                 StmtKind::Request(_) | StmtKind::Close(..) | StmtKind::Operation(_)
             )
         });
-        let closes = body
-            .stmts
-            .iter()
-            .any(|s| matches!(s.kind, StmtKind::Close(..)));
+        let closes = body.stmts.iter().find_map(|s| match &s.kind {
+            StmtKind::Close(protocol, _, closing) => {
+                Some(format!("`do {} {}`", protocol.name, closing.word()))
+            }
+            _ => None,
+        });
         if !has_request && !outside_effects.is_empty() {
             self.error(
                 outside_effects[0].1.clone(),
@@ -3032,7 +3038,7 @@ impl Checker {
                 ),
             );
         }
-        if closes {
+        if let Some(line) = closes {
             // Closing gets no response, only effects (ADR 0034).
             if !rules.is_empty() {
                 let span = body
@@ -3047,7 +3053,9 @@ impl Checker {
                     .map_or(name.span.clone(), |s| s.span.clone());
                 self.error(
                     span,
-                    "`do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+                    format!(
+                        "{line} gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines"
+                    ),
                 );
             }
         } else if rules.is_empty() {
@@ -3373,7 +3381,8 @@ impl Checker {
                 name: name.name.clone(),
                 params: checked_params,
                 request: None,
-                close: close.cloned(),
+                close: close.map(|(h, _)| h.clone()),
+                disconnects: close.is_some_and(|(_, c)| c == Closing::Disconnect),
                 operation,
                 rules: vec![Rule {
                     when: None,
@@ -3400,6 +3409,7 @@ impl Checker {
             params: checked_params,
             request,
             close: None,
+            disconnects: false,
             operation,
             rules: checked_rules,
             updates: action_updates.into_iter().map(|(u, _)| u).collect(),
@@ -3518,6 +3528,7 @@ impl Checker {
             params,
             request: None,
             close: None,
+            disconnects: false,
             operation: None,
             rules: vec![Rule {
                 when: None,
@@ -3657,7 +3668,7 @@ impl Checker {
         let mut lines = Vec::new();
         let mut resources = Vec::new();
         // Settings that name another resource of this dependency, checked once all of them are known.
-        let mut internal: Vec<(&str, String, Span)> = Vec::new();
+        let mut internal: Vec<(&[&str], String, Span)> = Vec::new();
         for entry in entries {
             match entry {
                 BlockEntry::Setting(line) => lines.push(line),
@@ -3716,23 +3727,27 @@ impl Checker {
                 }
             }
         }
-        for (kind, named, span) in internal {
-            if !resources
-                .iter()
-                .any(|r: &pbt_imitation::Resource| r.kind == kind && r.name == named)
-            {
+        for (kinds, named, span) in internal {
+            if !resources.iter().any(|r: &pbt_imitation::Resource| {
+                kinds.contains(&r.kind.as_str()) && r.name == named
+            }) {
                 let known = protocol::names(
                     resources
                         .iter()
-                        .filter(|r| r.kind == kind)
+                        .filter(|r| kinds.contains(&r.kind.as_str()))
                         .map(|r| r.name.as_str()),
                 );
+                let kind = kinds.join(" or ");
+                let many = kinds
+                    .iter()
+                    .map(|k| plural(k))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
                 self.error(
                     span,
                     format!(
-                        "`{named}` is not a {kind} of `{}`; its {} are {known}",
+                        "`{named}` is not a {kind} of `{}`; its {many} are {known}",
                         name.name,
-                        plural(kind)
                     ),
                 );
                 return None;
@@ -3764,7 +3779,7 @@ impl Checker {
     /// Reports a dependency's name that `do` gives a meaning of its own.
     fn dependency_name(&mut self, name: &Ident) {
         if protocol::adapter(&name.name).is_some()
-            || ["close", "clock"].contains(&name.name.as_str())
+            || ["close", "disconnect", "clock"].contains(&name.name.as_str())
         {
             self.error(
                 name.span.clone(),
@@ -4014,7 +4029,9 @@ impl Checker {
                     Type::Function => {
                         "a service on `lambda`, by its name, such as `loyalty`".to_string()
                     }
-                    Type::Resource(kind) => format!("a {kind} of this dependency, by its name"),
+                    Type::Resource(kinds) => {
+                        format!("a {} of this dependency, by its name", kinds.join(" or "))
+                    }
                     _ => "text, without `{…}`".to_string(),
                 };
                 self.error(line.value.span.clone(), format!("`{key}` is {want}"));

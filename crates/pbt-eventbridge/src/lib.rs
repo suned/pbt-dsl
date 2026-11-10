@@ -93,7 +93,7 @@ impl EventBridge {
                     ResourceKind {
                         name: "rule",
                         settings: vec![
-                            required("bus", Type::Resource("bus")),
+                            required("bus", Type::Resource(&["bus"])),
                             required("pattern", Type::Json),
                         ],
                         state: EVENTS,
@@ -103,7 +103,7 @@ impl EventBridge {
                     ResourceKind {
                         name: "target",
                         settings: vec![
-                            required("rule", Type::Resource("rule")),
+                            required("rule", Type::Resource(&["rule"])),
                             setting(
                                 "queue",
                                 Type::Reference {

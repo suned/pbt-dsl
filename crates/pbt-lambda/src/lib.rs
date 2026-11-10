@@ -12,12 +12,14 @@
 //!
 //! `url` serves a function URL in front of the function: an HTTP listener that turns each request into an
 //! event in payload format 2.0 and the function's response back into HTTP. `rest` is payload format 1.0,
-//! which API Gateway's REST APIs send, for the gateway's imitation (ADR 0048).
+//! which API Gateway's REST APIs send, for the gateway's imitation (ADR 0048), and `websocket` the events
+//! of its WebSocket APIs.
 
-mod base64;
+pub mod base64;
 pub mod event_source;
 pub mod rest;
 pub mod url;
+pub mod websocket;
 
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};

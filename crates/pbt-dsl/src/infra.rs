@@ -4,26 +4,31 @@
 //! connection open while the imitation holds the request, until a later operation or a move of the clock
 //! answers it. The imitation's state is a value, which the model keeps a copy of after every step.
 //!
+//! An imitation may accept a request's upgrade to a WebSocket, a session it holds (ADR 0048). The framework
+//! then reads the session's frames, passes each message and the session's end to the imitation, and sends
+//! what the imitation sends on it.
+//!
 //! At the start of every step, each imitation routes what it holds for others (ADR 0047): the framework
 //! performs each forward on its target, a resource of another dependency or a function's asynchronous
 //! invocation queue, and remembers that what the target made of it has the handle of what was forwarded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pbt_imitation::{
-    Answer, Chooser, Client, Handled, Instance, Invoked, Observed, Performed, Refusal, Request,
-    Target, Val,
+    Answer, Chooser, Client, Ending, Handled, Incoming, Instance, Invoked, Observed, Outgoing,
+    Performed, Refusal, Request, SessionId, Target, Val,
 };
 
 use crate::asynchronous::Queue;
 use crate::check::DependencyDef;
+use crate::protocol::websocket::{self, Frame, WebSocket};
 
 /// What the framework keeps beside the imitations' states for routing between them (ADR 0047): for each
 /// thing a dependency made of a forward, by the dependency's index and its own handle, the handle of what
@@ -273,6 +278,42 @@ struct Inner {
     unsupported: Vec<String>,
     /// Why each TLS handshake that failed did, for an imitation served over TLS (ADR 0049).
     handshakes: Vec<String>,
+    /// Where to send what the imitation sends on each session it holds (ADR 0048).
+    sessions: BTreeMap<SessionId, Sender<Outgoing>>,
+    /// How many of its sessions have ended.
+    ended: u64,
+    /// Values drawn for the step at the imitation's choice points, which its next choices there take, in
+    /// order, and 0 once they run out (ADR 0048).
+    preset: BTreeMap<&'static str, VecDeque<u64>>,
+}
+
+impl Inner {
+    /// Sends what the imitation has sent on its sessions since the last call to each session's connection.
+    fn send(&mut self) {
+        for (session, out) in self.instance.outgoing() {
+            if let Some(tx) = self.sessions.get(&session) {
+                let _ = tx.send(out);
+            }
+        }
+    }
+
+    /// The imitation and a chooser that takes the values drawn for the step first.
+    fn parts(&mut self) -> (&mut dyn Instance, Preset<'_>) {
+        (&mut *self.instance, Preset(&mut self.preset))
+    }
+}
+
+/// A chooser that takes the values drawn for the step at each point, and 0 once they run out.
+struct Preset<'a>(&'a mut BTreeMap<&'static str, VecDeque<u64>>);
+
+impl Chooser for Preset<'_> {
+    fn choose(&mut self, point: &'static str, max: u64) -> u64 {
+        self.0
+            .get_mut(point)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or(0)
+            .min(max)
+    }
 }
 
 impl Infra {
@@ -305,6 +346,9 @@ impl Infra {
                     last_activity: Instant::now(),
                     unsupported: Vec::new(),
                     handshakes: Vec::new(),
+                    sessions: BTreeMap::new(),
+                    ended: 0,
+                    preset: BTreeMap::new(),
                 }),
                 changed: Condvar::new(),
             });
@@ -400,6 +444,7 @@ impl Infra {
             let now = inner.now;
             let answers = inner.instance.advance(now, &mut pbt_imitation::WellBehaved);
             route(&mut inner, answers);
+            inner.send();
             h.shared.changed.notify_all();
         }
     }
@@ -440,6 +485,9 @@ impl Infra {
                 guards[t].last_activity = Instant::now();
             }
             route(&mut guards[t], answers);
+        }
+        for g in &mut guards {
+            g.send();
         }
         drop(guards);
         for h in &self.hosts {
@@ -530,8 +578,50 @@ impl Infra {
             inner.last_activity = Instant::now();
         }
         route(&mut inner, std::mem::take(&mut performed.answers));
+        inner.send();
         h.shared.changed.notify_all();
         Ok(performed)
+    }
+
+    /// Makes `value` the next choice dependency `i` makes at `point`, as the step drew it (ADR 0048).
+    pub fn preset(&self, i: usize, point: &'static str, value: u64) {
+        let mut inner = self.hosts[i].shared.inner.lock().expect("imitation");
+        inner.preset.entry(point).or_default().push_back(value);
+    }
+
+    /// Forgets the choices drawn for dependency `i` that it has not made.
+    pub fn clear_preset(&self, i: usize) {
+        self.hosts[i]
+            .shared
+            .inner
+            .lock()
+            .expect("imitation")
+            .preset
+            .clear();
+    }
+
+    /// How many of dependency `i`'s sessions have ended.
+    pub fn sessions_ended(&self, i: usize) -> u64 {
+        self.hosts[i].shared.inner.lock().expect("imitation").ended
+    }
+
+    /// Waits until more than `before` of dependency `i`'s sessions have ended, or `deadline` passes, as
+    /// once a client has closed one: the imitation then has its end to deal with. Whether they had.
+    pub fn await_ended(&self, i: usize, before: u64, deadline: Instant) -> bool {
+        let shared = &self.hosts[i].shared;
+        let mut inner = shared.inner.lock().expect("imitation");
+        while inner.ended <= before {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            inner = shared
+                .changed
+                .wait_timeout(inner, left)
+                .expect("imitation")
+                .0;
+        }
+        true
     }
 
     /// Waits until the service is done with the step, or `deadline` passes: every imitation is idle, no
@@ -613,8 +703,11 @@ impl Drop for Infra {
     fn drop(&mut self) {
         for h in &self.hosts {
             h.stop.store(true, Ordering::SeqCst);
-            // Held connections close when their answer can no longer come.
-            h.shared.inner.lock().expect("imitation").held.clear();
+            // Held connections close when their answer can no longer come, and sessions when nothing more
+            // can be sent on them.
+            let mut inner = h.shared.inner.lock().expect("imitation");
+            inner.held.clear();
+            inner.sessions.clear();
         }
     }
 }
@@ -664,6 +757,7 @@ struct Reached {
     client: Client,
     shared: Arc<Shared>,
     invoker: Arc<Invoker>,
+    stop: Arc<AtomicBool>,
 }
 
 fn accept(serving: Serving) {
@@ -681,6 +775,7 @@ fn accept(serving: Serving) {
         client,
         shared: Arc::clone(&shared),
         invoker,
+        stop: Arc::clone(&stop),
     };
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -722,11 +817,18 @@ fn accept(serving: Serving) {
 trait Connection: Read + Write {
     /// Closes the writing side once the answer is written.
     fn close(&mut self) -> io::Result<()>;
+
+    /// How long a read waits.
+    fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
 }
 
 impl Connection for TcpStream {
     fn close(&mut self) -> io::Result<()> {
         self.shutdown(std::net::Shutdown::Write)
+    }
+
+    fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)
     }
 }
 
@@ -734,6 +836,53 @@ impl Connection for pbt_tls::TlsStream {
     fn close(&mut self) -> io::Result<()> {
         pbt_tls::TlsStream::close(self)
     }
+
+    fn set_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.set_read_timeout(timeout)
+    }
+}
+
+/// Runs the invocations `handled` asks for, one after another, while the request `id` is held, and gives
+/// what the imitation does in the end. An invocation counts as work until the function is done, even past
+/// the imitation's wait (ADR 0048).
+fn invocations<'a>(
+    reached: &'a Reached,
+    mut inner: MutexGuard<'a, Inner>,
+    id: u64,
+    mut handled: Handled,
+) -> (MutexGuard<'a, Inner>, Handled) {
+    let shared = &*reached.shared;
+    while let Handled::Invoke {
+        function,
+        payload,
+        wait,
+    } = handled
+    {
+        inner.busy += 1;
+        drop(inner);
+        let (tx, rx) = mpsc::channel();
+        {
+            let (reached, function) = (reached.clone(), function.clone());
+            thread::spawn(move || {
+                let invoked = reached.invoker.invoke(&function, &payload);
+                let _ = tx.send(invoked);
+                let mut inner = reached.shared.inner.lock().expect("imitation");
+                inner.busy -= 1;
+                inner.last_activity = Instant::now();
+                reached.shared.changed.notify_all();
+            });
+        }
+        let invoked = rx
+            .recv_timeout(Duration::from_millis(wait.max(0) as u64))
+            .unwrap_or(Invoked::Late);
+        inner = shared.inner.lock().expect("imitation");
+        let now = inner.now;
+        let (instance, mut c) = inner.parts();
+        handled = instance.resume(now, id, invoked, &mut c);
+        inner.send();
+        shared.changed.notify_all();
+    }
+    (inner, handled)
 }
 
 /// Reads one request on a connection and answers it. Every answer closes its connection
@@ -772,44 +921,12 @@ fn serve(mut stream: impl Connection, secure: bool, reached: &Reached) -> io::Re
             let id = inner.next_id;
             inner.next_id += 1;
             let now = inner.now;
-            let mut handled =
-                inner
-                    .instance
-                    .handle(now, id, &host, &request, &mut pbt_imitation::WellBehaved);
+            let (instance, mut c) = inner.parts();
+            let handled = instance.handle(now, id, &host, &request, &mut c);
+            inner.send();
             inner.busy -= 1;
             shared.changed.notify_all();
-            // An invocation holds the request until the function's outcome is known, or the imitation's wait
-            // is over, and counts as work until the function is done (ADR 0048).
-            while let Handled::Invoke {
-                function,
-                payload,
-                wait,
-            } = handled
-            {
-                inner.busy += 1;
-                drop(inner);
-                let (tx, rx) = mpsc::channel();
-                {
-                    let (reached, function) = (reached.clone(), function.clone());
-                    thread::spawn(move || {
-                        let invoked = reached.invoker.invoke(&function, &payload);
-                        let _ = tx.send(invoked);
-                        let mut inner = reached.shared.inner.lock().expect("imitation");
-                        inner.busy -= 1;
-                        inner.last_activity = Instant::now();
-                        reached.shared.changed.notify_all();
-                    });
-                }
-                let invoked = rx
-                    .recv_timeout(Duration::from_millis(wait.max(0) as u64))
-                    .unwrap_or(Invoked::Late);
-                inner = shared.inner.lock().expect("imitation");
-                let now = inner.now;
-                handled = inner
-                    .instance
-                    .resume(now, id, invoked, &mut pbt_imitation::WellBehaved);
-                shared.changed.notify_all();
-            }
+            let (mut inner, handled) = invocations(reached, inner, id, handled);
             match handled {
                 Handled::Answer { answer, poll } => {
                     if !poll {
@@ -822,18 +939,33 @@ fn serve(mut stream: impl Connection, secure: bool, reached: &Reached) -> io::Re
                     inner.last_activity = Instant::now();
                     inner.unsupported.push(what.clone());
                     drop(inner);
-                    let answer = Answer {
-                        status: 501,
-                        headers: vec![("Content-Type".into(), "text/plain".into())],
-                        body: format!("not imitated: {what}").into_bytes(),
-                    };
-                    return write(&mut stream, &answer);
+                    return write(&mut stream, &not_imitated(&what));
                 }
                 Handled::Held => {
                     let (tx, rx) = mpsc::channel();
                     inner.held.insert(id, tx);
                     inner.last_activity = Instant::now();
                     held = rx;
+                }
+                Handled::Upgrade { headers } => {
+                    let (tx, rx) = mpsc::channel();
+                    inner.sessions.insert(id, tx);
+                    inner.last_activity = Instant::now();
+                    drop(inner);
+                    let key = request.header("Sec-WebSocket-Key").unwrap_or_default();
+                    stream.write_all(&websocket::accept(key, &headers))?;
+                    stream.flush()?;
+                    hold(stream, id, rx, reached);
+                    return Ok(());
+                }
+                Handled::Done => {
+                    let what = format!(
+                        "{} {}, which the imitation left unanswered",
+                        request.method, request.path
+                    );
+                    inner.unsupported.push(what.clone());
+                    drop(inner);
+                    return write(&mut stream, &not_imitated(&what));
                 }
                 Handled::Invoke { .. } => unreachable!("invoked above"),
             }
@@ -844,6 +976,149 @@ fn serve(mut stream: impl Connection, secure: bool, reached: &Reached) -> io::Re
             Err(_) => Ok(()),
         }
     }
+}
+
+/// The answer to a request outside what the imitation implements (ADR 0037).
+fn not_imitated(what: &str) -> Answer {
+    Answer {
+        status: 501,
+        headers: vec![("Content-Type".into(), "text/plain".into())],
+        body: format!("not imitated: {what}").into_bytes(),
+    }
+}
+
+/// How long a read of a session waits before it looks for something to send.
+const POLL: Duration = Duration::from_millis(5);
+
+/// Holds session `session` on `stream` until it ends or the test case does (ADR 0048): passes each message
+/// the client sends to the imitation, sends what the imitation sends, and tells the imitation of the end.
+fn hold(
+    mut stream: impl Connection,
+    session: SessionId,
+    rx: Receiver<Outgoing>,
+    reached: &Reached,
+) {
+    let mut socket = WebSocket::accepted();
+    if stream.set_timeout(Some(POLL)).is_err() {
+        end(reached, session, Ending::Client { code: None });
+        return;
+    }
+    let mut buf = [0; 8192];
+    while !reached.stop.load(Ordering::SeqCst) {
+        loop {
+            let bytes = match rx.try_recv() {
+                Ok(Outgoing::Text(t)) => socket.text(&t),
+                Ok(Outgoing::Binary(b)) => socket.binary(&b),
+                Ok(Outgoing::Close { code, reason }) => {
+                    let _ = stream.write_all(&socket.close(code, &reason));
+                    let _ = stream.close();
+                    end(reached, session, Ending::Imitation);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                // The test case is over.
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            };
+            if stream.write_all(&bytes).is_err() {
+                end(reached, session, Ending::Client { code: None });
+                return;
+            }
+        }
+        let frames = match stream.read(&mut buf) {
+            Ok(0) => {
+                end(reached, session, Ending::Client { code: None });
+                return;
+            }
+            Ok(n) => socket.read(&buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                end(reached, session, Ending::Client { code: None });
+                return;
+            }
+        };
+        for frame in frames {
+            match frame {
+                Frame::Text(t) => message(reached, session, Incoming::Text(t)),
+                Frame::Binary(b) => message(reached, session, Incoming::Binary(b)),
+                Frame::Send(bytes) => {
+                    let _ = stream.write_all(&bytes);
+                }
+                Frame::Close { code, .. } => {
+                    let _ = stream.write_all(&socket.close(code.unwrap_or(1000), ""));
+                    let _ = stream.close();
+                    end(reached, session, Ending::Client { code });
+                    return;
+                }
+                Frame::Broken(_) | Frame::Upgraded | Frame::Refused { .. } => {
+                    end(reached, session, Ending::Client { code: None });
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Passes a message on a session to the imitation, apart from the connection, so that what the imitation
+/// sends meanwhile, such as what a function it invoked posts, is sent at once.
+fn message(reached: &Reached, session: SessionId, m: Incoming) {
+    on_session(reached, false, move |instance, now, id, c| {
+        instance.message(now, id, session, m, c)
+    });
+}
+
+/// Tells the imitation that a session has ended. It no longer hears what is sent on it.
+fn end(reached: &Reached, session: SessionId, ending: Ending) {
+    on_session(reached, true, move |instance, now, id, c| {
+        instance.ended(now, id, session, ending, c)
+    });
+}
+
+/// Makes a call about a session on the imitation, with a new request id, and runs the invocations it asks
+/// for. It counts as work from now until it is done; an end counts as one at once.
+fn on_session(
+    reached: &Reached,
+    ends: bool,
+    call: impl FnOnce(&mut dyn Instance, i64, u64, &mut dyn Chooser) -> Handled + Send + 'static,
+) {
+    let id = {
+        let mut inner = reached.shared.inner.lock().expect("imitation");
+        inner.busy += 1;
+        inner.last_activity = Instant::now();
+        if ends {
+            inner.ended += 1;
+        }
+        let id = inner.next_id;
+        inner.next_id += 1;
+        reached.shared.changed.notify_all();
+        id
+    };
+    let reached = reached.clone();
+    thread::spawn(move || {
+        let shared = &*reached.shared;
+        let mut inner = shared.inner.lock().expect("imitation");
+        let now = inner.now;
+        let (instance, mut c) = inner.parts();
+        let handled = call(instance, now, id, &mut c);
+        inner.send();
+        let (mut inner, handled) = invocations(&reached, inner, id, handled);
+        match handled {
+            Handled::Done | Handled::Answer { .. } => {}
+            Handled::Unsupported(what) => inner.unsupported.push(what),
+            other => inner.unsupported.push(format!(
+                "a session's message or end, answered with {other:?}"
+            )),
+        }
+        inner.busy -= 1;
+        inner.last_activity = Instant::now();
+        shared.changed.notify_all();
+    });
 }
 
 fn write(stream: &mut impl Connection, answer: &Answer) -> io::Result<()> {
