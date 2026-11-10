@@ -101,6 +101,7 @@ impl Cognito {
                         settings: vec![setting("id", Type::Text, None)],
                         state: "the pool's users, in the order they were created",
                         state_type: StateType::Bodies,
+                        entry: false,
                     },
                     ResourceKind {
                         name: "client",
@@ -138,6 +139,7 @@ impl Cognito {
                         ],
                         state: "nothing: a client's users are its pool's",
                         state_type: StateType::Bodies,
+                        entry: false,
                     },
                 ],
                 operations: vec![

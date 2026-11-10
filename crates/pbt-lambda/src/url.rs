@@ -284,7 +284,7 @@ fn is_text(content_type: &str) -> bool {
         || t.ends_with("+xml")
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -305,7 +305,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// A time as a function URL's `requestContext.time` writes it: `05/Nov/2026:12:00:00 +0000`.
-fn clf_time(unix_ms: i64) -> String {
+pub(crate) fn clf_time(unix_ms: i64) -> String {
     let secs = unix_ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's civil_from_days.

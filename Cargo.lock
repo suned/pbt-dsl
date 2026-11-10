@@ -889,6 +889,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pbt-api-gateway"
+version = "0.1.0"
+dependencies = [
+ "pbt-imitation",
+ "pbt-lambda",
+ "serde_json",
+]
+
+[[package]]
 name = "pbt-cognito"
 version = "0.1.0"
 dependencies = [
@@ -916,6 +925,7 @@ name = "pbt-dsl"
 version = "0.1.0"
 dependencies = [
  "apollo-compiler",
+ "pbt-api-gateway",
  "pbt-cognito",
  "pbt-eventbridge",
  "pbt-http",

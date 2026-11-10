@@ -116,6 +116,8 @@ fn get(s: &mut Box<dyn Instance>, path: &str) -> (u16, Json) {
         headers: Vec::new(),
         body: Vec::new(),
         secure: true,
+        entry: None,
+        client: pbt_imitation::Client::Service,
     };
     match s.handle(
         NOW,
@@ -412,6 +414,8 @@ fn call(s: &mut Box<dyn Instance>, now: i64, op: &str, params: Json) -> (u16, Js
         )],
         body: params.to_string().into_bytes(),
         secure: true,
+        entry: None,
+        client: pbt_imitation::Client::Service,
     };
     match s.handle(
         now,
@@ -638,6 +642,8 @@ fn what_is_outside_the_api_is_reported() {
         )],
         body: b"{}".to_vec(),
         secure: true,
+        entry: None,
+        client: pbt_imitation::Client::Service,
     };
     assert!(matches!(
         s.handle(

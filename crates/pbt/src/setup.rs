@@ -44,13 +44,13 @@ pub fn sut_factory<'a>(
     let services = spec.services().to_vec();
     for service in &services {
         let invoked = service.lambda.as_ref().is_some_and(|l| {
-            l.url.is_some() || !l.event_sources.is_empty() || spec.is_target(&service.name)
+            l.url.is_some() || !l.event_sources.is_empty() || spec.is_invoked_by(&service.name)
         });
         if service.entry_point().is_none() && !invoked {
             return Err(SetupError::Spec(match service.lambda {
                 None => format!("`{}` declares no port", service.name),
                 Some(_) => format!(
-                    "`{}` has neither a `url` nor an `event_source`, and no target names it, so nothing invokes it",
+                    "`{}` has neither a `url` nor an `event_source`, and no target or route names it, so nothing invokes it",
                     service.name
                 ),
             }));
@@ -205,6 +205,11 @@ fn processes<'a>(
             .as_ref()
             .map(|i| spec.dependency_addresses(i))
             .unwrap_or_default();
+        // An imitation's entry points, such as a gateway's APIs, listen on host ports of their own
+        // (ADR 0048).
+        if let Some(i) = &infra {
+            addresses.extend(spec.entry_addresses(i));
+        }
         // Started one after another, in no order the services may rely on (ADR 0041). Those started
         // before one that fails are stopped as the map is dropped.
         let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
@@ -424,6 +429,16 @@ fn vms<'a>(
         .iter()
         .map(|d| (d.name.clone(), format!("{}:{}", d.host, d.port)))
         .collect();
+    // An entry point of an imitation, such as a gateway's API, is reached at its name under the host after
+    // `at`, which the VM's network passes to its listener on the host (ADR 0048).
+    for d in spec.dependencies() {
+        for r in pbt_dsl::entry_points(d) {
+            addresses.insert(
+                format!("{}.{r}", d.name),
+                format!("{r}.{}:{}", d.host, d.port),
+            );
+        }
+    }
     // A dependency run from its image is reached where the specification says, which the VM's network
     // passes to its VM (ADR 0045).
     for run in spec.runs() {
@@ -611,6 +626,15 @@ fn vms<'a>(
                     forward: Some(infra.addr(i)),
                     service: false,
                 });
+                for r in pbt_dsl::entry_points(d) {
+                    endpoints.push(pbt_vm::Endpoint {
+                        host: format!("{r}.{}", d.host),
+                        port: d.port,
+                        server: None,
+                        forward: Some(infra.entry_addr(i, &r, pbt_imitation::Client::Service)),
+                        service: false,
+                    });
+                }
             }
         }
         // A relay into each port of each service, listening before any VM is restored, so that every

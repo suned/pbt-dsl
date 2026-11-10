@@ -461,7 +461,7 @@ impl<'a> Parser<'a> {
             return Ok(BlockEntry::Setting(SettingLine {
                 comments,
                 name: word,
-                value: self.expr()?,
+                value: self.setting_value()?,
             }));
         }
         let resource = self.ident("a resource name after its kind, or `=` after a setting")?;
@@ -484,7 +484,7 @@ impl<'a> Parser<'a> {
                 settings.push(SettingLine {
                     comments,
                     name: setting,
-                    value: self.expr()?,
+                    value: self.setting_value()?,
                 });
             };
         }
@@ -496,6 +496,32 @@ impl<'a> Parser<'a> {
             settings,
             trailing,
         }))
+    }
+
+    /// A setting's value in a `dependency` or `platform` block, which is a literal (ADR 0038, 0043): a
+    /// string is its text as written, `{` and `}` included, as in a route's `"ANY /{proxy+}"` (ADR 0048).
+    fn setting_value(&mut self) -> Result<Expr> {
+        let t = self.peek().clone();
+        let Tok::Str(parts) = &t.tok else {
+            return self.expr();
+        };
+        self.next();
+        let text: String = parts
+            .iter()
+            .map(|p| match p {
+                StrTok::Lit(s) => s.clone(),
+                StrTok::Interp(span) => format!("{{{}}}", &self.src[span.clone()]),
+            })
+            .collect();
+        let parts = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![StrPart::Lit(text)]
+        };
+        Ok(Expr {
+            kind: ExprKind::Str(parts),
+            span: t.span,
+        })
     }
 
     fn service_entry(&mut self) -> Result<EntryKind> {

@@ -1,0 +1,262 @@
+use super::*;
+use pbt_imitation::{Client, WellBehaved};
+
+const NOW: i64 = 1_893_456_000_000;
+
+fn resource(kind: &str, name: &str, settings: Vec<(&str, Val)>) -> Resource {
+    Resource {
+        kind: kind.into(),
+        name: name.into(),
+        settings: settings
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v))
+            .collect(),
+    }
+}
+
+fn t(s: &str) -> Val {
+    Val::Text(s.into())
+}
+
+fn object(fields: &[(&str, &str)]) -> Val {
+    Val::Object(fields.iter().map(|(k, v)| (k.to_string(), t(v))).collect())
+}
+
+/// `notices`' REST API: the function `api` behind `ANY /` and `ANY /{proxy+}`, a mock for `OPTIONS`, and
+/// CORS headers on the gateway's own 4xx and 5xx answers.
+fn gateway() -> Result<Box<dyn Instance>, String> {
+    let route = |name, key: &str, extra: Vec<(&'static str, Val)>| {
+        let mut settings = vec![("api", t("graphql")), ("key", t(key))];
+        settings.extend(extra);
+        resource("route", name, settings)
+    };
+    ApiGateway::new().create(
+        &At {
+            host: "execute-api.test".into(),
+            port: 80,
+            secure: false,
+        },
+        &[],
+        &[
+            resource("rest_api", "graphql", vec![]),
+            route("root", "ANY /", vec![("function", t("api"))]),
+            route("proxy", "ANY /{proxy+}", vec![("function", t("api"))]),
+            route(
+                "preflight",
+                "OPTIONS /{proxy+}",
+                vec![
+                    ("mock_status", Val::Int(204)),
+                    (
+                        "response_headers",
+                        object(&[("Access-Control-Allow-Origin", "*")]),
+                    ),
+                ],
+            ),
+            resource(
+                "gateway_response",
+                "cors_4xx",
+                vec![
+                    ("api", t("graphql")),
+                    ("type", t("DEFAULT_4XX")),
+                    ("headers", object(&[("Access-Control-Allow-Origin", "*")])),
+                ],
+            ),
+        ],
+    )
+}
+
+fn request(method: &str, path: &str, body: &str) -> Request {
+    Request {
+        method: method.into(),
+        path: path.into(),
+        headers: vec![
+            ("Host".into(), "graphql.execute-api.test".into()),
+            ("Content-Type".into(), "application/json".into()),
+        ],
+        body: body.as_bytes().to_vec(),
+        secure: false,
+        entry: Some("graphql".into()),
+        client: Client::Specification,
+    }
+}
+
+fn answered(h: Handled) -> Answer {
+    match h {
+        Handled::Answer { answer, .. } => answer,
+        other => panic!("not answered: {other:?}"),
+    }
+}
+
+fn header<'a>(a: &'a Answer, name: &str) -> Option<&'a str> {
+    a.headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Sends `request`, and answers the invocation it asks for with `invoked`.
+fn through_function(r: &Request, invoked: Invoked) -> (serde_json::Value, Answer) {
+    let mut s = gateway().unwrap();
+    let Handled::Invoke {
+        function,
+        payload,
+        wait,
+    } = s.handle(NOW, 7, "graphql.execute-api.test", r, &mut WellBehaved)
+    else {
+        panic!("not invoked")
+    };
+    assert_eq!((function.as_str(), wait), ("api", 29_000));
+    let event: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    (event, answered(s.resume(NOW, 7, invoked, &mut WellBehaved)))
+}
+
+#[test]
+fn a_proxy_route_invokes_the_function_with_payload_1_0() {
+    let (event, answer) = through_function(
+        &request("POST", "/graphql?x=1", "{}"),
+        Invoked::Response(
+            br#"{"statusCode": 200, "headers": {"X-A": "1"}, "body": "{\"ok\":true}"}"#.to_vec(),
+        ),
+    );
+    assert_eq!(event["resource"], "/{proxy+}");
+    assert_eq!(event["pathParameters"]["proxy"], "graphql");
+    assert_eq!(event["httpMethod"], "POST");
+    assert_eq!(event["requestContext"]["stage"], "default");
+    assert_eq!(
+        event["requestContext"]["domainName"],
+        "graphql.execute-api.test"
+    );
+    assert_eq!(event["queryStringParameters"]["x"], "1");
+    assert_eq!(answer.status, 200);
+    assert_eq!(header(&answer, "X-A"), Some("1"));
+    assert_eq!(header(&answer, "Content-Type"), Some("application/json"));
+    assert_eq!(body_of(&answer), json!({"ok": true}));
+}
+
+#[test]
+fn a_response_without_a_status_code_is_a_bad_gateway() {
+    let (_, answer) = through_function(
+        &request("POST", "/graphql", "x"),
+        Invoked::Response(br#"{"error": "bad request"}"#.to_vec()),
+    );
+    assert_eq!(answer.status, 502);
+    assert_eq!(
+        body_of(&answer),
+        json!({"message": "Internal server error"})
+    );
+    // The API's gateway responses give headers to 4xx only.
+    assert_eq!(header(&answer, "Access-Control-Allow-Origin"), None);
+}
+
+#[test]
+fn a_function_error_and_a_late_one_are_the_gateway_s_answers() {
+    let (_, error) = through_function(&request("GET", "/", ""), Invoked::Error(b"{}".to_vec()));
+    assert_eq!(error.status, 502);
+    let (_, late) = through_function(&request("GET", "/", ""), Invoked::Late);
+    assert_eq!(late.status, 504);
+    assert_eq!(
+        body_of(&late),
+        json!({"message": "Endpoint request timed out"})
+    );
+}
+
+#[test]
+fn a_mock_route_answers_without_the_function() {
+    let mut s = gateway().unwrap();
+    let a = answered(s.handle(
+        NOW,
+        0,
+        "",
+        &request("OPTIONS", "/graphql", ""),
+        &mut WellBehaved,
+    ));
+    assert_eq!(a.status, 204);
+    assert_eq!(header(&a, "Access-Control-Allow-Origin"), Some("*"));
+    assert!(a.body.is_empty());
+}
+
+#[test]
+fn a_method_no_route_takes_is_missing_a_token_with_the_4xx_headers() {
+    let mut s = ApiGateway::new()
+        .create(
+            &At {
+                host: "execute-api.test".into(),
+                port: 80,
+                secure: false,
+            },
+            &[],
+            &[
+                resource("rest_api", "graphql", vec![]),
+                resource(
+                    "route",
+                    "health",
+                    vec![
+                        ("api", t("graphql")),
+                        ("key", t("GET /health")),
+                        ("mock_status", Val::Int(200)),
+                    ],
+                ),
+                resource(
+                    "gateway_response",
+                    "cors",
+                    vec![
+                        ("api", t("graphql")),
+                        ("type", t("DEFAULT_4XX")),
+                        ("headers", object(&[("Access-Control-Allow-Origin", "*")])),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+    let a = answered(s.handle(
+        NOW,
+        0,
+        "",
+        &request("POST", "/health", ""),
+        &mut WellBehaved,
+    ));
+    assert_eq!(a.status, 403);
+    assert_eq!(
+        body_of(&a),
+        json!({"message": "Missing Authentication Token"})
+    );
+    assert_eq!(header(&a, "Access-Control-Allow-Origin"), Some("*"));
+    assert_eq!(
+        header(&a, "x-amzn-ErrorType"),
+        Some("MissingAuthenticationTokenException")
+    );
+}
+
+#[test]
+fn a_route_needs_one_of_a_function_and_a_mock() {
+    let e = ApiGateway::new()
+        .create(
+            &At {
+                host: "execute-api.test".into(),
+                port: 80,
+                secure: false,
+            },
+            &[],
+            &[
+                resource("rest_api", "graphql", vec![]),
+                resource(
+                    "route",
+                    "nothing",
+                    vec![("api", t("graphql")), ("key", t("GET /"))],
+                ),
+            ],
+        )
+        .unwrap_err();
+    assert!(e.contains("either a `function`"), "{e}");
+}
+
+#[test]
+fn the_control_plane_is_not_imitated() {
+    let mut s = gateway().unwrap();
+    let mut r = request("GET", "/restapis", "");
+    r.entry = None;
+    assert!(matches!(
+        s.handle(NOW, 0, "", &r, &mut WellBehaved),
+        Handled::Unsupported(_)
+    ));
+}

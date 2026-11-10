@@ -15,6 +15,7 @@ pbt-sqs = { path = "../pbt-sqs" }
 pbt-eventbridge = { path = "../pbt-eventbridge" }
 pbt-tls = { path = "../pbt-tls" }
 pbt-cognito = { path = "../pbt-cognito" }
+pbt-api-gateway = { path = "../pbt-api-gateway" }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Tests whether text is a value of `text matching /…/` (ADR 0028).
 regex = "1"

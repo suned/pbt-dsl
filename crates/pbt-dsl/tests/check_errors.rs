@@ -929,7 +929,7 @@ fn dependency_mistakes() {
         (
             "imitate sqs at",
             "imitate sns at",
-            "fulfilment.pbt:23:11: error: unknown imitation `sns`; the imitations are `sqs`, `eventbridge`, `cognito`",
+            "fulfilment.pbt:23:11: error: unknown imitation `sns`; the imitations are `sqs`, `eventbridge`, `cognito`, `api_gateway`",
         ),
         (
             "imitate sqs at \"sqs.test:80\"",

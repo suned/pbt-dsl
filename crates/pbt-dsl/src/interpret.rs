@@ -260,6 +260,21 @@ fn refusal(r: Refusal) -> EvalError {
 pub const NEW_ENVIRONMENT: &str = "new environment";
 
 /// The service of an entry point, `<service>.<port>`.
+/// An entry point of an imitation, as the specification's request lines reach it (ADR 0048).
+struct EntryPoint {
+    addr: std::net::SocketAddr,
+}
+
+impl Sut for EntryPoint {
+    fn connect(&self) -> std::io::Result<Box<dyn pbt_runner::Stream>> {
+        let stream = std::net::TcpStream::connect_timeout(&self.addr, pbt_runner::IO_TIMEOUT)?;
+        // A request waits for the function a route invokes, as long as a gateway's longest timeout.
+        stream.set_read_timeout(Some(Duration::from_secs(35)))?;
+        stream.set_write_timeout(Some(pbt_runner::IO_TIMEOUT))?;
+        Ok(Box::new(stream))
+    }
+}
+
 fn service_of(port: &str) -> &str {
     port.split_once('.').map_or(port, |(s, _)| s)
 }
@@ -629,6 +644,15 @@ impl Spec {
                 by_name.insert(r.config.name.clone(), sut);
             }
         }
+        // An entry point of an imitation, at its own listener for the specification (ADR 0048).
+        if let Some(infra) = &infra {
+            for (i, d) in self.program.dependencies.iter().enumerate() {
+                for r in infra::entry_points(d) {
+                    let addr = infra.entry_addr(i, &r, pbt_imitation::Client::Specification);
+                    by_name.insert(format!("{}.{r}", d.name), Box::new(EntryPoint { addr }));
+                }
+            }
+        }
         Ports {
             by_name,
             sessions: Sessions::default(),
@@ -655,9 +679,38 @@ impl Spec {
             infra.add_consumer(self.dependency_index(&dependency), poller.waiting_flag());
             kept.push(poller);
         }
+        // An imitation may invoke it, as a gateway's route does (ADR 0048).
+        if let Some(infra) = &ports.infra {
+            infra.add_function(service, Arc::clone(&function));
+        }
         ports
             .functions
             .insert(service.to_string(), (function, kept));
+    }
+
+    /// Whether `port`, `<dependency>.<resource>`, is an entry point of an imitated dependency (ADR 0048).
+    fn is_entry_point(&self, port: &str) -> bool {
+        let Some((d, r)) = port.split_once('.') else {
+            return false;
+        };
+        self.program
+            .dependencies
+            .iter()
+            .find(|x| x.name == d)
+            .is_some_and(|x| infra::entry_points(x).iter().any(|e| e == r))
+    }
+
+    /// Where each entry point of the imitated dependencies listens for the services, by
+    /// `<dependency>.<resource>`, without isolation (ADR 0048).
+    pub fn entry_addresses(&self, infra: &Infra) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (i, d) in self.program.dependencies.iter().enumerate() {
+            for r in infra::entry_points(d) {
+                let addr = infra.entry_addr(i, &r, pbt_imitation::Client::Service);
+                out.insert(format!("{}.{r}", d.name), addr.to_string());
+            }
+        }
+        out
     }
 
     /// Starts the imitated dependencies for a test case, before the service, which finds them at the
@@ -2273,11 +2326,10 @@ impl StateMachine for Spec {
         }
         // A request to a function URL may find the function in a new execution environment, as Lambda may
         // give it one before any invocation (ADR 0043).
-        let new_environment = action
-            .request
-            .as_ref()
-            .is_some_and(|r| self.is_function(service_of(&r.port)))
-            && c.draw(1) == 1;
+        let new_environment =
+            action.request.as_ref().is_some_and(|r| {
+                self.is_function(service_of(&r.port)) || self.is_entry_point(&r.port)
+            }) && c.draw(1) == 1;
         let routing = routing_choices;
         Some(Call {
             action: action.name.clone(),
@@ -2302,6 +2354,17 @@ impl StateMachine for Spec {
             && let Some((function, _)) = ports.functions.get(service)
         {
             function.new_environment();
+        }
+        // Behind an entry point, the function a route invokes starts in a new environment (ADR 0048).
+        if call.new_environment
+            && self
+                .action(call)
+                .request
+                .as_ref()
+                .is_some_and(|r| self.is_entry_point(&r.port))
+            && let Some(infra) = &ports.infra
+        {
+            infra.new_environment_next();
         }
         let mut response = self.run_step(ports, model, call);
         // An invocation stopped at its timeout is told on the step's line (ADR 0043).
@@ -3283,6 +3346,18 @@ impl Spec {
                     && r.settings
                         .iter()
                         .any(|(n, v)| n == "function" && *v == Val::Text(name.to_string()))
+            })
+        })
+    }
+
+    /// Whether a resource of a dependency names service `name` as a function it invokes: an EventBridge
+    /// target (ADR 0047) or a gateway's route (ADR 0048).
+    pub fn is_invoked_by(&self, name: &str) -> bool {
+        self.program.dependencies.iter().any(|d| {
+            d.resources.iter().any(|r| {
+                r.settings
+                    .iter()
+                    .any(|(n, v)| n == "function" && *v == Val::Text(name.to_string()))
             })
         })
     }

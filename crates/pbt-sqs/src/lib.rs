@@ -96,6 +96,7 @@ impl Sqs {
                     ],
                     state: "the bodies of the messages in the queue, oldest first, those in flight included",
                     state_type: StateType::Bodies,
+                    entry: false,
                 }],
                 operations: vec![
                     Operation {
@@ -1189,6 +1190,8 @@ mod tests {
             headers: vec![("X-Amz-Target".into(), format!("AmazonSQS.{op}"))],
             body: params.to_string().into_bytes(),
             secure: false,
+            entry: None,
+            client: pbt_imitation::Client::Service,
         };
         s.handle(0, id, "sqs.test:80", &request, &mut WellBehaved)
     }

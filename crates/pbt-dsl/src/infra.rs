@@ -18,7 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use pbt_imitation::{
-    Answer, Chooser, Handled, Instance, Observed, Performed, Refusal, Request, Target, Val,
+    Answer, Chooser, Client, Handled, Instance, Invoked, Observed, Performed, Refusal, Request,
+    Target, Val,
 };
 
 use crate::asynchronous::Queue;
@@ -189,6 +190,8 @@ const QUIET: Duration = Duration::from_millis(25);
 /// The imitated dependencies of one test case, in the order the specification declares them.
 pub struct Infra {
     hosts: Vec<Host>,
+    /// The functions an imitation may invoke (ADR 0048).
+    invoker: Arc<Invoker>,
     /// The framework's own consumers of each dependency, by its index: Lambda's pollers (ADR 0043), each
     /// with whether it is waiting for messages.
     consumers: Mutex<Vec<(usize, Consumer)>>,
@@ -202,7 +205,53 @@ pub type Consumer = Box<dyn Fn() -> bool + Send + Sync>;
 struct Host {
     shared: Arc<Shared>,
     addr: SocketAddr,
+    /// Where each of its entry points listens, by the resource and who connects to it (ADR 0048).
+    entries: BTreeMap<(String, Client), SocketAddr>,
     stop: Arc<AtomicBool>,
+}
+
+/// The functions imitations invoke through their platform (ADR 0048), by service name, and whether the
+/// next invocation starts in a new execution environment, as the step drew.
+#[derive(Default)]
+struct Invoker {
+    functions: Mutex<BTreeMap<String, Arc<pbt_lambda::Function>>>,
+    new_environment: AtomicBool,
+}
+
+impl Invoker {
+    /// Invokes `function` with `payload`, and gives how it ended as an imitation reads it.
+    fn invoke(&self, function: &str, payload: &[u8]) -> Invoked {
+        let Some(f) = self
+            .functions
+            .lock()
+            .expect("functions")
+            .get(function)
+            .cloned()
+        else {
+            return Invoked::Error(
+                serde_json::json!({"errorMessage": format!("`{function}` is not running")})
+                    .to_string()
+                    .into_bytes(),
+            );
+        };
+        if self.new_environment.swap(false, Ordering::SeqCst) {
+            f.new_environment();
+        }
+        match f.invoke(payload) {
+            pbt_lambda::Outcome::Response(body) => Invoked::Response(body),
+            pbt_lambda::Outcome::Error(body) => Invoked::Error(body),
+            pbt_lambda::Outcome::TimedOut(t) => Invoked::Error(
+                serde_json::json!({"errorMessage": format!("Task timed out after {:.2} seconds", t.as_secs_f64())})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            pbt_lambda::Outcome::Failed(why) => Invoked::Error(
+                serde_json::json!({"errorType": "Runtime.ExitError", "errorMessage": why})
+                    .to_string()
+                    .into_bytes(),
+            ),
+        }
+    }
 }
 
 struct Shared {
@@ -236,11 +285,16 @@ impl Infra {
         tls: &[Option<pbt_tls::Server>],
     ) -> io::Result<Infra> {
         let mut hosts = Vec::new();
+        let invoker = Arc::new(Invoker::default());
         for (i, d) in dependencies.iter().enumerate() {
             let instance = create(d).map_err(io::Error::other)?;
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-            listener.set_nonblocking(true)?;
-            let addr = listener.local_addr()?;
+            let bind = || -> io::Result<(TcpListener, SocketAddr)> {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                listener.set_nonblocking(true)?;
+                let addr = listener.local_addr()?;
+                Ok((listener, addr))
+            };
+            let (listener, addr) = bind()?;
             let shared = Arc::new(Shared {
                 inner: Mutex::new(Inner {
                     instance,
@@ -255,13 +309,38 @@ impl Infra {
                 changed: Condvar::new(),
             });
             let stop = Arc::new(AtomicBool::new(false));
-            let (s, st) = (Arc::clone(&shared), Arc::clone(&stop));
             let tls = tls.get(i).cloned().flatten();
-            thread::spawn(move || accept(listener, tls, s, st));
-            hosts.push(Host { shared, addr, stop });
+            let serving = |listener, entry: Option<String>, client| Serving {
+                listener,
+                entry,
+                client,
+                tls: tls.clone(),
+                shared: Arc::clone(&shared),
+                invoker: Arc::clone(&invoker),
+                stop: Arc::clone(&stop),
+            };
+            let own = serving(listener, None, Client::Service);
+            thread::spawn(move || accept(own));
+            // Each entry point listens for the services and, apart, for the specification's request lines.
+            let mut entries = BTreeMap::new();
+            for r in entry_points(d) {
+                for client in [Client::Service, Client::Specification] {
+                    let (listener, at) = bind()?;
+                    entries.insert((r.clone(), client), at);
+                    let s = serving(listener, Some(r.clone()), client);
+                    thread::spawn(move || accept(s));
+                }
+            }
+            hosts.push(Host {
+                shared,
+                addr,
+                entries,
+                stop,
+            });
         }
         Ok(Infra {
             hosts,
+            invoker,
             consumers: Mutex::new(Vec::new()),
             dependencies: dependencies.to_vec(),
             routing: Mutex::new(routing),
@@ -291,6 +370,26 @@ impl Infra {
     /// Where each dependency listens on the host, by its index: `127.0.0.1:<port>`.
     pub fn addr(&self, i: usize) -> SocketAddr {
         self.hosts[i].addr
+    }
+
+    /// Where entry point `resource` of dependency `i` listens on the host for `client` (ADR 0048).
+    pub fn entry_addr(&self, i: usize, resource: &str, client: Client) -> SocketAddr {
+        self.hosts[i].entries[&(resource.to_string(), client)]
+    }
+
+    /// Adds a function the imitations may invoke through its platform (ADR 0048).
+    pub fn add_function(&self, name: &str, function: Arc<pbt_lambda::Function>) {
+        self.invoker
+            .functions
+            .lock()
+            .expect("functions")
+            .insert(name.to_string(), function);
+    }
+
+    /// Starts the next invocation an imitation asks for in a new execution environment, as the step drew
+    /// (ADR 0043, 0048).
+    pub fn new_environment_next(&self) {
+        self.invoker.new_environment.store(true, Ordering::SeqCst);
     }
 
     /// Sets the time on the service's clock, and gives what is due by then to the requests held.
@@ -535,28 +634,71 @@ fn route(inner: &mut Inner, answers: Vec<(u64, Answer)>) {
     }
 }
 
-fn accept(
+/// The resources of a dependency that are entry points (ADR 0048).
+pub fn entry_points(d: &DependencyDef) -> Vec<String> {
+    let decl = crate::imitation::imitation(&d.imitation)
+        .expect("checked: a known imitation")
+        .declaration();
+    d.resources
+        .iter()
+        .filter(|r| decl.resource(&r.kind).is_some_and(|k| k.entry))
+        .map(|r| r.name.clone())
+        .collect()
+}
+
+/// One listener of an imitation: its own address, or one of its entry points for one kind of client.
+struct Serving {
     listener: TcpListener,
+    entry: Option<String>,
+    client: Client,
     tls: Option<pbt_tls::Server>,
     shared: Arc<Shared>,
+    invoker: Arc<Invoker>,
     stop: Arc<AtomicBool>,
-) {
+}
+
+/// What a connection was made to.
+#[derive(Clone)]
+struct Reached {
+    entry: Option<String>,
+    client: Client,
+    shared: Arc<Shared>,
+    invoker: Arc<Invoker>,
+}
+
+fn accept(serving: Serving) {
+    let Serving {
+        listener,
+        entry,
+        client,
+        tls,
+        shared,
+        invoker,
+        stop,
+    } = serving;
+    let reached = Reached {
+        entry,
+        client,
+        shared: Arc::clone(&shared),
+        invoker,
+    };
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let shared = Arc::clone(&shared);
+                let reached = reached.clone();
                 let tls = tls.clone();
                 thread::spawn(move || {
                     if stream.set_nonblocking(false).is_err() {
                         return;
                     }
                     let Some(tls) = tls else {
-                        let _ = serve(stream, false, &shared);
+                        let _ = serve(stream, false, &reached);
                         return;
                     };
                     match tls.accept(stream) {
                         Ok(stream) => {
-                            let _ = serve(stream, true, &shared);
+                            let _ = serve(stream, true, &reached);
                         }
                         // Closed before it began, as a client that only checks it can connect does.
                         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
@@ -596,7 +738,8 @@ impl Connection for pbt_tls::TlsStream {
 
 /// Reads one request on a connection and answers it. Every answer closes its connection
 /// (`Connection: close`), as the framework's own requests do.
-fn serve(mut stream: impl Connection, secure: bool, shared: &Shared) -> io::Result<()> {
+fn serve(mut stream: impl Connection, secure: bool, reached: &Reached) -> io::Result<()> {
+    let shared = &*reached.shared;
     let mut buf = Vec::new();
     {
         let end = loop {
@@ -618,6 +761,8 @@ fn serve(mut stream: impl Connection, secure: bool, shared: &Shared) -> io::Resu
             headers: parsed.headers,
             body: parsed.body,
             secure,
+            entry: reached.entry.clone(),
+            client: reached.client,
         };
         let host = request.header("Host").unwrap_or_default().to_string();
         let held: Receiver<Answer>;
@@ -627,12 +772,44 @@ fn serve(mut stream: impl Connection, secure: bool, shared: &Shared) -> io::Resu
             let id = inner.next_id;
             inner.next_id += 1;
             let now = inner.now;
-            let handled =
+            let mut handled =
                 inner
                     .instance
                     .handle(now, id, &host, &request, &mut pbt_imitation::WellBehaved);
             inner.busy -= 1;
             shared.changed.notify_all();
+            // An invocation holds the request until the function's outcome is known, or the imitation's wait
+            // is over, and counts as work until the function is done (ADR 0048).
+            while let Handled::Invoke {
+                function,
+                payload,
+                wait,
+            } = handled
+            {
+                inner.busy += 1;
+                drop(inner);
+                let (tx, rx) = mpsc::channel();
+                {
+                    let (reached, function) = (reached.clone(), function.clone());
+                    thread::spawn(move || {
+                        let invoked = reached.invoker.invoke(&function, &payload);
+                        let _ = tx.send(invoked);
+                        let mut inner = reached.shared.inner.lock().expect("imitation");
+                        inner.busy -= 1;
+                        inner.last_activity = Instant::now();
+                        reached.shared.changed.notify_all();
+                    });
+                }
+                let invoked = rx
+                    .recv_timeout(Duration::from_millis(wait.max(0) as u64))
+                    .unwrap_or(Invoked::Late);
+                inner = shared.inner.lock().expect("imitation");
+                let now = inner.now;
+                handled = inner
+                    .instance
+                    .resume(now, id, invoked, &mut pbt_imitation::WellBehaved);
+                shared.changed.notify_all();
+            }
             match handled {
                 Handled::Answer { answer, poll } => {
                     if !poll {
@@ -658,6 +835,7 @@ fn serve(mut stream: impl Connection, secure: bool, shared: &Shared) -> io::Resu
                     inner.last_activity = Instant::now();
                     held = rx;
                 }
+                Handled::Invoke { .. } => unreachable!("invoked above"),
             }
         }
         match held.recv() {
@@ -685,11 +863,16 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        201 => "Created",
+        204 => "No Content",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "",
     }
 }

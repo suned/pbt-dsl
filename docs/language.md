@@ -932,7 +932,8 @@ action placement(m from one of placed_order) {
 - **`dependency <name> { imitate <imitation> at "<host>:<port>" … }`** declares a dependency and the
   imitation that plays it. Its other lines are the imitation's settings, `<setting> = <value>`, and its
   resources, `<kind> <name> { <setting> = <value> … }`, or `<kind> <name>` for one without settings; each
-  value is a literal of the setting's type.
+  value is a literal of the setting's type. A setting's string is its text as written, so `{` and `}` in it
+  are themselves, as in a route's `key = "ANY /{proxy+}"`; this holds in a `platform` block too.
   `pbt check` reports a kind or a setting the imitation does not have.
 - **`at "https://<host>[:<port>]"`**, on port 443 unless it gives one, serves the imitation over TLS
   (ADR 0049), so that a service reaches it at the address it would use against the real infrastructure,
@@ -945,6 +946,10 @@ action placement(m from one of placed_order) {
   it. A TLS handshake the service refuses is reported as a failure of the imitation's. Without isolation
   the name would be the real host's, so such a specification needs VMs. A dependency run from its image is
   reached at `"<host>:<port>"` only.
+- **Entry points.** Some kinds of resource are entry points, such as a gateway's APIs (ADR 0048): a
+  request line reaches one as `to <dependency>.<resource>`, and `{<dependency>.<resource>}` in another
+  service's `command` or `env` stands for its address: in a VM, the resource's name under the host after
+  `at`, at its port (`public.execute-api.test:80`); without isolation, a host port of its own.
 - **`{<dependency>}`** in `command` and `env` stands for the address the service reaches it at: in a VM,
   the one after `at`, as `<host>:<port>`, whose connections the VM's network passes to the imitation;
   without isolation, the host port the imitation listens on. An imitation runs on the host, so
@@ -1082,6 +1087,66 @@ declared, fails on its own, listed in `Entries` with its `ErrorCode`. Routing's 
 waits for a later step, in which order the events routed together reach their targets, and whether a target
 gets an event twice. Scheduled rules, other targets, a target's retry policy and dead-letter queue,
 archives and faults are not imitated.
+
+### API Gateway
+
+`imitate api_gateway` is Amazon API Gateway in front of Lambda functions
+([ADR 0048](adr/0048-imitate-api-gateway-in-front-of-lambda-functions.md)). Its APIs are entry points, and
+their routes, authorizers and gateway responses are written as the deployment declares them, each naming
+its API.
+
+```text
+dependency gateway {
+  imitate api_gateway at "execute-api.test:80"
+  rest_api public
+
+  route proxy {
+    api = public
+    key = "ANY /{proxy+}"
+    function = echo
+  }
+
+  route preflight {
+    api = public
+    key = "OPTIONS /{proxy+}"
+    mock_status = 204
+    response_headers = {"Access-Control-Allow-Origin": "*"}
+  }
+
+  gateway_response cors {
+    api = public
+    type = "DEFAULT_4XX"
+    headers = {"Access-Control-Allow-Origin": "*"}
+  }
+}
+```
+
+| | |
+|---|---|
+| Settings | `region` (`"eu-west-1"`), `account` (`"000000000000"`) |
+| Resource `rest_api` | an entry point; `stage` (`"default"`) |
+| Resource `route` | `api`, a `rest_api` of the dependency (required); `key`, `"<METHOD> <path>"` with `ANY`, `{<name>}` and a last `{<name>+}` (required); either `function`, a service on `lambda`, which it invokes through a Lambda proxy integration, or `mock_status`, which it answers itself, with `response_headers` and no body; `timeout` (`29s`, between `50ms` and `29s`) |
+| Resource `gateway_response` | `api` (required); `type`, one of `"DEFAULT_4XX"`, `"DEFAULT_5XX"`, `"MISSING_AUTHENTICATION_TOKEN"`, `"UNAUTHORIZED"`, `"INTEGRATION_TIMEOUT"` and `"INTEGRATION_FAILURE"` (required); `headers`, added to the gateway's own answers of that type, or of that class for a `DEFAULT_` type |
+
+A request line's path is the path on the API's own domain, without the stage, as a client sees it behind a
+custom domain. The route a request takes follows API Gateway's precedence: the most specific path, a
+segment written out before a parameter and a parameter before a greedy one, then its route for the method,
+or else for `ANY`. A route's function is invoked through its platform, as through a function URL: in one
+environment, a new one first if the step draws it, within the function's `timeout`. It is reached by the
+route alone, without a `url` or an `event_source`.
+
+A REST API invokes it with payload format 1.0: `resource`, `path`, `httpMethod`, `headers` with the names
+as the client sent them and a repeated header's last value, `multiValueHeaders`, `queryStringParameters`
+and `multiValueQueryStringParameters`, `pathParameters`, `stageVariables` (`null`), `requestContext` with
+the resource path, method, stage, a request id, the domain the client used and `identity.sourceIp`, `body`,
+and `isBase64Encoded` (`false`). Its answer is the response's `statusCode`, `headers` and
+`multiValueHeaders`, and `body`, with `Content-Type: application/json` unless the response sets one. The
+gateway answers on its own, with the headers of the API's gateway responses: `403` `{"message": "Missing
+Authentication Token"}` for a path no route takes; `502` `{"message": "Internal server error"}` for a
+response that is not a JSON object with an integer `statusCode` and a text `body`, and for a function error
+or timeout; `504` `{"message": "Endpoint request timed out"}` when the route's timeout passes first, while
+the function goes on until its own. Authorizers, WebSocket APIs with the Management API, and HTTP APIs come
+in later steps of ADR 0048; API Gateway's control plane is outside what is imitated.
 
 ### Cognito
 

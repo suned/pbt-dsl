@@ -186,7 +186,7 @@ fn block_entries(out: &mut String, entries: &[BlockEntry], after_line: bool) {
                 let head = format!("{} = ", setting.name.name);
                 out.push_str(&format!(
                     "{indent}{}\n",
-                    value_item(&head, &setting.value, "", indent.len())
+                    setting_value(&head, &setting.value, indent.len())
                 ));
             }
             BlockEntry::Resource(r) => {
@@ -207,7 +207,7 @@ fn block_entries(out: &mut String, entries: &[BlockEntry], after_line: bool) {
                         let head = format!("{} = ", setting.name.name);
                         out.push_str(&format!(
                             "{indent}  {}\n",
-                            value_item(&head, &setting.value, "", indent.len() + 2)
+                            setting_value(&head, &setting.value, indent.len() + 2)
                         ));
                     }
                     comments(out, &r.trailing, &format!("{indent}  "));
@@ -216,6 +216,55 @@ fn block_entries(out: &mut String, entries: &[BlockEntry], after_line: bool) {
             }
         }
     }
+}
+
+/// A setting's value in a `dependency` or `platform` block: a string as its text, `{` and `}` as written,
+/// since a setting is a literal (ADR 0048); anything else as any value.
+fn setting_value(head: &str, value: &Expr, indent: usize) -> String {
+    match &value.kind {
+        ExprKind::Str(parts) if parts.iter().all(|p| matches!(p, StrPart::Lit(_))) => {
+            let text: String = parts
+                .iter()
+                .map(|p| match p {
+                    StrPart::Lit(t) => t.as_str(),
+                    StrPart::Interp(_) => "",
+                })
+                .collect();
+            // Braces stay as written when they read back as they are: each `{` closed by a `}`, with no
+            // escape between them.
+            let raw = braces_read_back(&text);
+            let mut s = format!("{head}\"");
+            for c in text.chars() {
+                match c {
+                    '"' => s.push_str("\\\""),
+                    '\\' => s.push_str("\\\\"),
+                    '\n' => s.push_str("\\n"),
+                    '\t' => s.push_str("\\t"),
+                    '{' if !raw => s.push_str("\\{"),
+                    '}' if !raw => s.push_str("\\}"),
+                    c => s.push(c),
+                }
+            }
+            s.push('"');
+            s
+        }
+        _ => value_item(head, value, "", indent),
+    }
+}
+
+/// Whether every `{` in `text` is closed by a `}` with nothing between them a string would escape.
+fn braces_read_back(text: &str) -> bool {
+    let mut open = false;
+    for c in text.chars() {
+        match c {
+            '{' if open => {}
+            '{' => open = true,
+            '}' => open = false,
+            '"' | '\\' | '\n' | '\t' if open => return false,
+            _ => {}
+        }
+    }
+    !open
 }
 
 /// Generators separated by `or`, on one line.
@@ -937,6 +986,31 @@ mod tests {
         let want = "dependency d {\n  run \"i\" at \"d.test:1\"\n  command = [\"./d\"]\n  ready_timeout = 2s\n\n  // Tables.\n  setup {\n    // The CLI.\n    image = \"cli\"\n    command = [\"./s\"]\n\n    output t\n    // Done.\n  }\n}\n\naction a() {\n  do http GET \"/\" to d\n}\n";
         assert_eq!(fmt(messy), want);
         assert_eq!(fmt(want), want);
+    }
+
+    #[test]
+    fn a_setting_s_string_keeps_its_braces_as_written() {
+        let src = "dependency g {\n  imitate api_gateway at \"g.test:80\"\n\n  route r {\n    key = \"ANY /{proxy+}\"\n    name = \"a\\{b\"\n  }\n}\n";
+        let want = "dependency g {\n  imitate api_gateway at \"g.test:80\"\n\n  route r {\n    key = \"ANY /{proxy+}\"\n    name = \"a\\{b\"\n  }\n}\n";
+        assert_eq!(fmt(src), want);
+        let parsed = parse(src).unwrap();
+        let crate::syntax::ItemKind::Dependency(d) = &parsed.items[0].kind else {
+            panic!()
+        };
+        let crate::syntax::Plays::Imitate { entries, .. } = &d.plays else {
+            panic!()
+        };
+        let BlockEntry::Resource(r) = &entries[0] else {
+            panic!()
+        };
+        let texts: Vec<_> = r.settings.iter().map(|s| s.value.kind.clone()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                ExprKind::Str(vec![StrPart::Lit("ANY /{proxy+}".into())]),
+                ExprKind::Str(vec![StrPart::Lit("a{b".into())]),
+            ]
+        );
     }
 
     #[test]

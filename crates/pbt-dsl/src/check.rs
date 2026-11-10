@@ -564,6 +564,9 @@ struct Checker {
     outputs: BTreeMap<String, Vec<String>>,
     /// The names of the dependencies run from their own images, checked or not.
     run_names: Vec<String>,
+    /// The entry points of each imitated dependency, resources whose kind is one (ADR 0048), checked or
+    /// not: what request lines and `{<dependency>.<resource>}` may name.
+    entry_points: BTreeMap<String, Vec<String>>,
     /// The type of each output read in an expression, by `<dependency>.<output>`: whatever JSON value the
     /// setup writes, one type for every use.
     output_types: BTreeMap<String, Ty>,
@@ -1019,6 +1022,23 @@ impl Checker {
                 self.dependency_names.push(d.name.name.clone());
                 if matches!(d.plays, Plays::Run { .. }) {
                     self.run_names.push(d.name.name.clone());
+                }
+                if let Plays::Imitate { imitation, entries } = &d.plays
+                    && let Some(i) = crate::imitation::imitation(&imitation.name)
+                {
+                    let decl = i.declaration();
+                    let points = entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            BlockEntry::Resource(r)
+                                if decl.resource(&r.kind.name).is_some_and(|k| k.entry) =>
+                            {
+                                Some(r.name.name.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    self.entry_points.insert(d.name.name.clone(), points);
                 }
                 if let Plays::Run {
                     setup: Some(setup), ..
@@ -2111,6 +2131,23 @@ impl Checker {
                         self.error(inner.span.clone(), message);
                         ok = false;
                     }
+                    // An entry point of an imitated dependency, such as an API of a gateway (ADR 0048).
+                    ExprKind::Read(dependency, resource)
+                        if self.is_entry_point(&dependency.name, &resource.name) =>
+                    {
+                        if self.current_service.is_some() {
+                            out.push(TemplatePart::Address(
+                                dependency.name.clone(),
+                                resource.name.clone(),
+                            ));
+                        } else {
+                            self.error(
+                                inner.span.clone(),
+                                "a dependency and a setup start before the imitations' entry points listen; only a service's `command` and `env` can use one",
+                            );
+                            ok = false;
+                        }
+                    }
                     ExprKind::Read(dependency, output)
                         if self.dependency_names.contains(&dependency.name) =>
                     {
@@ -2182,6 +2219,13 @@ impl Checker {
     }
 
     /// Checks that `<dependency>.<output>` names an output its setup declares (ADR 0045).
+    /// Whether `resource` is an entry point of the imitated dependency `dependency` (ADR 0048).
+    fn is_entry_point(&self, dependency: &str, resource: &str) -> bool {
+        self.entry_points
+            .get(dependency)
+            .is_some_and(|e| e.iter().any(|r| r == resource))
+    }
+
     fn output(&mut self, dependency: &Ident, output: &Ident) -> Option<()> {
         if !self.run_names.contains(&dependency.name) {
             self.error(
@@ -4571,6 +4615,8 @@ impl Checker {
     ) -> Option<(RequestDef, Vec<(String, Shape)>)> {
         let target = &r.service.name;
         match (&r.port, self.ports_of(target)) {
+            // An entry point of an imitated dependency, such as an API of a gateway (ADR 0048).
+            (Some(port), _) if self.is_entry_point(target, &port.name) => {}
             // A dependency run from an image has one address, and its name is the entry point (ADR 0045).
             (None, _) if self.run_names.contains(target) => {}
             (None, _) => self.error(

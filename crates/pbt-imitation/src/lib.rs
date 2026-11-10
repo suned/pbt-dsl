@@ -146,6 +146,10 @@ pub struct ResourceKind {
     pub state: &'static str,
     /// The type of that state: a list of bodies, for a queue.
     pub state_type: StateType,
+    /// Whether each resource of this kind is an entry point (ADR 0048): clients connect to it, from request
+    /// lines as `to <dependency>.<resource>` and from services at `{<dependency>.<resource>}`, and the
+    /// framework passes their requests to `handle` with the resource, such as an API of a gateway.
+    pub entry: bool,
 }
 
 /// The type of a resource's readable state.
@@ -261,6 +265,20 @@ pub struct Request {
     /// Whether it came over TLS, to an imitation at an `https://` address (ADR 0049), which the addresses
     /// it gives back keep.
     pub secure: bool,
+    /// The entry point the connection reached, a resource whose kind is one (ADR 0048), or `None` for the
+    /// imitation's own address.
+    pub entry: Option<String>,
+    /// Who sent it.
+    pub client: Client,
+}
+
+/// Who sent a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Client {
+    /// A service, or a function.
+    Service,
+    /// The specification, with a request line that names an entry point (ADR 0048).
+    Specification,
 }
 
 impl Request {
@@ -297,6 +315,27 @@ pub enum Handled {
     /// own, not as a violation of the service's specification, and never answers it with a made-up
     /// success.
     Unsupported(String),
+    /// Hold it, and invoke `function`, a service on `lambda` a `Function` setting names, with `payload`,
+    /// through its platform (ADR 0048). The framework waits at most `wait` milliseconds, measured on the
+    /// host, and then calls `resume` with how the invocation ended, or `Invoked::Late` if it is still
+    /// running, which it is left to finish.
+    Invoke {
+        function: String,
+        payload: Vec<u8>,
+        wait: i64,
+    },
+}
+
+/// How an invocation the imitation asked for ended (ADR 0048).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Invoked {
+    /// The function returned this response.
+    Response(Vec<u8>),
+    /// The function returned an error, with its body, or the platform stopped it: at its own timeout, or
+    /// because its program exited.
+    Error(Vec<u8>),
+    /// It was still running when the imitation's wait was over.
+    Late,
 }
 
 /// What an operation did.
@@ -454,6 +493,20 @@ pub trait Instance: Send + fmt::Debug {
 
     /// The service gave up on a held request, by closing its connection.
     fn abandon(&mut self, id: RequestId);
+
+    /// How the invocation that request `id` asked for ended (ADR 0048): what to do with the request now,
+    /// as `handle` says, which may be to invoke again.
+    fn resume(
+        &mut self,
+        _now: i64,
+        id: RequestId,
+        _invoked: Invoked,
+        _c: &mut dyn Chooser,
+    ) -> Handled {
+        Handled::Unsupported(format!(
+            "an invocation for request {id}, which nothing asked for"
+        ))
+    }
 
     /// Whether the operation `operation`, which delivers, can be performed on `resource` now: the
     /// contract allows a delivery, and there is something to deliver.

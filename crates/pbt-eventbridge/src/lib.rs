@@ -88,6 +88,7 @@ impl EventBridge {
                         settings: vec![setting("name", Type::Text, None)],
                         state: EVENTS,
                         state_type: StateType::Bodies,
+                        entry: false,
                     },
                     ResourceKind {
                         name: "rule",
@@ -97,6 +98,7 @@ impl EventBridge {
                         ],
                         state: EVENTS,
                         state_type: StateType::Bodies,
+                        entry: false,
                     },
                     ResourceKind {
                         name: "target",
@@ -119,6 +121,7 @@ impl EventBridge {
                         ],
                         state: EVENTS,
                         state_type: StateType::Bodies,
+                        entry: false,
                     },
                 ],
                 operations: vec![
@@ -952,6 +955,8 @@ mod tests {
                 headers: vec![("X-Amz-Target".into(), "AWSEvents.PutEvents".into())],
                 body: body.to_string().into_bytes(),
                 secure: false,
+                entry: None,
+                client: pbt_imitation::Client::Service,
             },
             &mut WellBehaved,
         )
