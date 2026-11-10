@@ -1,0 +1,305 @@
+{
+  "service": "notices",
+  "spec": "SPEC.md",
+  "services": [
+    "api",
+    "socket",
+    "publisher",
+    "store"
+  ],
+  "variants": {
+    "correct": {
+      "description": "Behaves as SPEC.md says.",
+      "violation": null
+    },
+    "ack-in-response": {
+      "service": "socket",
+      "description": "socket returns `connection_ack` as its result instead of posting it through the Management API. A WebSocket API sends a route's result to the client only with a route response, so the client is never acknowledged and its subscription never comes into effect.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "register",
+          "user": "ada",
+          "verified": "true"
+        },
+        {
+          "op": "sign_in",
+          "user": "ada"
+        },
+        {
+          "op": "subscribe",
+          "token": "t0"
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "subscription": "subscription#0"
+        },
+        "observed": {
+          "refused": "no connection_ack came"
+        }
+      }
+    },
+    "alg-from-header": {
+      "service": "socket",
+      "description": "socket's verifier takes the algorithm from the token's header, so a token with `alg: none` and no signature is taken.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "register",
+          "user": "ada",
+          "verified": "true"
+        },
+        {
+          "op": "sign_in",
+          "user": "ada"
+        },
+        {
+          "op": "forge",
+          "token": "t0",
+          "defect": "alg none"
+        },
+        {
+          "op": "subscribe",
+          "token": "t1"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "refused": "any errors"
+        },
+        "observed": {
+          "subscription": "subscription#0"
+        }
+      }
+    },
+    "any-client": {
+      "service": "socket",
+      "description": "socket's verifier does not check a token's audience, so an ID token the pool issued to another app is taken.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "register",
+          "user": "ada",
+          "verified": "true"
+        },
+        {
+          "op": "sign_in_elsewhere",
+          "user": "ada"
+        },
+        {
+          "op": "subscribe",
+          "token": "t0"
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "refused": "any errors"
+        },
+        "observed": {
+          "subscription": "subscription#0"
+        }
+      }
+    },
+    "claim-types": {
+      "service": "api",
+      "description": "api compares the authorizer's `email_verified` claim with `true`, as a unit test with a hand-written event passes. A REST API's Cognito authorizer passes every claim on as text, `\"true\"`, so no user may follow a topic.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "register",
+          "user": "ada",
+          "verified": "true"
+        },
+        {
+          "op": "sign_in",
+          "user": "ada"
+        },
+        {
+          "op": "follow",
+          "token": "t0",
+          "topic": "btc"
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 200,
+          "data": {
+            "follow": true
+          }
+        },
+        "observed": {
+          "status": 200,
+          "data": {
+            "follow": null
+          },
+          "errors": [
+            {
+              "path": [
+                "follow"
+              ],
+              "extensions": {
+                "code": "FORBIDDEN"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "issuer-prefix": {
+      "service": "socket",
+      "description": "socket's verifier accepts any issuer under the region's Cognito address and fetches its keys, so a token of another pool, signed with that pool's keys, is taken.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "register",
+          "user": "ada",
+          "verified": "true"
+        },
+        {
+          "op": "sign_in",
+          "user": "ada"
+        },
+        {
+          "op": "forge",
+          "token": "t0",
+          "defect": "another pool"
+        },
+        {
+          "op": "subscribe",
+          "token": "t1"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "refused": "any errors"
+        },
+        "observed": {
+          "subscription": "subscription#0"
+        }
+      }
+    },
+    "signature-unchecked": {
+      "service": "socket",
+      "description": "socket's verifier checks a token's claims and that its key exists, not its signature, so a token whose claims were changed after signing is taken.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "register",
+          "user": "ada",
+          "verified": "true"
+        },
+        {
+          "op": "sign_in",
+          "user": "ada"
+        },
+        {
+          "op": "forge",
+          "token": "t0",
+          "defect": "claim changed"
+        },
+        {
+          "op": "subscribe",
+          "token": "t1"
+        }
+      ],
+      "failure": {
+        "step": 3,
+        "expected": {
+          "refused": "any errors"
+        },
+        "observed": {
+          "subscription": "subscription#0"
+        }
+      }
+    },
+    "stale-stops-fanout": {
+      "service": "publisher",
+      "description": "publisher fails at the first connection that answers 410. A client that goes away may cause no `$disconnect`, so its connection stays in the store; the notice is not deleted, and every subscriber after it hears nothing.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "register",
+          "user": "ada",
+          "verified": "true"
+        },
+        {
+          "op": "sign_in",
+          "user": "ada"
+        },
+        {
+          "op": "follow",
+          "token": "t0",
+          "topic": "btc"
+        },
+        {
+          "op": "subscribe",
+          "token": "t0"
+        },
+        {
+          "op": "leave",
+          "subscription": "subscription#0",
+          "disconnect": false
+        },
+        {
+          "op": "notice",
+          "topic": "btc",
+          "text": "a"
+        },
+        {
+          "op": "deliver",
+          "messages": [
+            "message#0"
+          ]
+        }
+      ],
+      "failure": {
+        "step": 6,
+        "expected": {
+          "deleted": true
+        },
+        "observed": {
+          "deleted": false
+        }
+      }
+    },
+    "status-left-out": {
+      "service": "api",
+      "description": "api refuses a body that is not JSON without a `statusCode`. A function URL would answer that with 200; a REST API cannot read it and answers 502.",
+      "violation": "response",
+      "minimal_case": [
+        {
+          "op": "register",
+          "user": "ada",
+          "verified": "true"
+        },
+        {
+          "op": "sign_in",
+          "user": "ada"
+        },
+        {
+          "op": "send_invalid",
+          "token": "t0",
+          "body": "a"
+        }
+      ],
+      "failure": {
+        "step": 2,
+        "expected": {
+          "status": 400
+        },
+        "observed": {
+          "status": 502,
+          "body": {
+            "message": "Internal server error"
+          }
+        }
+      }
+    }
+  }
+}

@@ -203,6 +203,7 @@ corpus/              reference services with planted bugs, the framework's accep
   referrals/         two AWS Lambda functions and two services they use (Go, aws-lambda-go), specified in referrals.pbt; its bugs show only on Lambda
   notes/             notes in DynamoDB, run from DynamoDB Local's image (Node, AWS SDK v3), specified in notes.pbt; its bugs need DynamoDB itself
   loyalty/           orders and a loyalty function that talk through an EventBridge bus (Go), specified in loyalty.pbt; needs a VM for its clock
+  notices/           functions behind API Gateway's REST and WebSocket APIs, with Cognito tokens (Node), specified in notices.pbt; needs VMs
   probe/             the virtualization probe program (C and Go)
 docs/
   adr/               architecture decision records: one numbered file per decision

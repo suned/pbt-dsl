@@ -20,6 +20,7 @@ defined in [ADR 0006](../docs/adr/0006-layout-of-a-reference-corpus-entry.md).
 | [`referrals`](referrals/SPEC.md) | services packaged as AWS Lambda functions: a function URL, an SQS event source with batches and partial failures, a new execution environment for an invocation, an invocation stopped at its timeout | Go, aws-lambda-go |
 | [`notes`](notes/SPEC.md) | infrastructure run from its own image (DynamoDB Local): a table created by a setup program under a generated name, conditional writes, `Limit` and `LastEvaluatedKey`, a `Limit` counted before a filter, items another service wrote, unprocessed batch items | Node, AWS SDK v3 |
 | [`loyalty`](loyalty/SPEC.md) | an event bus the framework imitates: rules that route by pattern to a queue, with an input transformer, and to a Lambda function invoked asynchronously; events delivered at least once, out of order and late, retries on the service's clock, a call's limit of ten entries, and events one service puts handed on to the next | Go, AWS SDK for Go v2, aws-lambda-go |
+| [`notices`](notices/SPEC.md) | functions behind API Gateway and tokens of a Cognito user pool: a REST API with a Cognito authorizer that passes claims as text and reads a response without a `statusCode` as a failure, a WebSocket API that sends a client only what is posted through the Management API and may leave out `$disconnect`, and tokens a verifier must refuse, forged or another app's | Node, graphql-js |
 
 `sessions` uses time ([ADR 0020](../docs/adr/0020-time-in-the-dsl.md)), so its bugs are caught only with
 every test case in a VM (`devbox run test-vm`); with plain processes, only its manifest is checked.
@@ -132,6 +133,18 @@ retried, or an event delivered late. Its self-check builds the services with `go
 and SQS on a local server and the Lambda platform as `referrals`' does, and applies the entry's two rules
 itself. It uses time, so its bugs are caught in a VM.
 
+`notices` is specified in `notices.pbt`. It is the target for imitating API Gateway and Cognito
+([ADR 0048](../docs/adr/0048-imitate-api-gateway-in-front-of-lambda-functions.md),
+[ADR 0049](../docs/adr/0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md)): `api`, a
+GraphQL function behind a REST API with a Cognito authorizer; `socket`, a function that speaks
+`graphql-transport-ws` behind a WebSocket API and checks tokens itself, against the keys it fetches from
+the pool's issuer; `publisher`, a function fed by an SQS queue, which posts notices to subscribers through
+the Management API; and `store`, a plain HTTP service. Every one of its bugs passes a test that calls a
+handler with a hand-written event, or checks a token the test signed; each shows only in what API Gateway
+or Cognito does beyond that. Cognito is at AWS's own `https://` address, so its bugs are caught only in VMs
+(`notices_vm`). Its self-check, `test_variants.js`, plays API Gateway, Cognito and SQS around the handlers
+in one Node process. Its packages are installed as `projects`' are.
+
 The [virtualization probe](probe/README.md) is not a service. It is the program that checks the
 virtualization layer (ADR 0004), in C and Go.
 
@@ -152,7 +165,7 @@ Two kinds of test use the corpus:
   ([ADR 0013](../docs/adr/0013-run-configuration.md)): in a VM from its OCI image, or as a host process
   with free ports. The tests select a variant by appending `--variant <name>` to the block's `command`.
 
-- **Each entry's self-check** (`test_*.py`), which replays the recorded minimal cases to confirm that
+- **Each entry's self-check** (`test_*.py`, or `test_*.js` for `notices`), which replays the recorded minimal cases to confirm that
   `expected.json` is right. It checks the corpus, not the framework.
 
   ```sh

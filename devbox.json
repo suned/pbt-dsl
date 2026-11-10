@@ -20,19 +20,23 @@
         "npm ci --prefix corpus/rooms --no-audit --no-fund",
         "npm ci --prefix corpus/fulfilment --no-audit --no-fund",
         "npm ci --prefix corpus/notes --no-audit --no-fund",
+        "npm ci --prefix corpus/notices --no-audit --no-fund",
         "go -C corpus/referrals build -o bin/ ./...",
         "go -C corpus/loyalty build -o bin/ ./...",
         "cargo test --workspace",
-        "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
+        "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done",
+        "for t in corpus/*/test_*.js; do node \"$t\" || exit 1; done"
       ],
       "test-corpus": [
         "npm ci --prefix corpus/projects --no-audit --no-fund",
         "npm ci --prefix corpus/rooms --no-audit --no-fund",
         "npm ci --prefix corpus/fulfilment --no-audit --no-fund",
         "npm ci --prefix corpus/notes --no-audit --no-fund",
+        "npm ci --prefix corpus/notices --no-audit --no-fund",
         "go -C corpus/referrals build -o bin/ ./...",
         "go -C corpus/loyalty build -o bin/ ./...",
-        "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done"
+        "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done",
+        "for t in corpus/*/test_*.js; do node \"$t\" || exit 1; done"
       ],
       "test-virt": [
         "guest/build.sh",
@@ -45,7 +49,7 @@
         "npm ci --prefix crates/pbt/tests/cognito --no-audit --no-fund",
         "cargo build -p pbt-vmm",
         "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
-        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm --test fulfilment_vm --test shop_vm --test referrals_vm --test notes_vm --test loyalty_vm -- --ignored --nocapture --test-threads=3",
+        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm --test fulfilment_vm --test shop_vm --test referrals_vm --test notes_vm --test loyalty_vm --test notices_vm -- --ignored --nocapture --test-threads=3",
         "cargo test -p pbt --test tls_vm --test cognito_vm --test gateway_vm -- --ignored --nocapture --test-threads=1"
       ],
       "lint": [
