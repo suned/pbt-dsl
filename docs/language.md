@@ -938,8 +938,8 @@ action placement(m from one of placed_order) {
 - **`dependency <name> { imitate <imitation> at "<host>:<port>" … }`** declares a dependency and the
   imitation that plays it. Its other lines are the imitation's settings, `<setting> = <value>`, and its
   resources, `<kind> <name> { <setting> = <value> … }`, or `<kind> <name>` for one without settings; each
-  value is a literal of the setting's type. A setting's string is its text as written, so `{` and `}` in it
-  are themselves, as in a route's `key = "ANY /{proxy+}"`; this holds in a `platform` block too.
+  value is a literal of the setting's type. A string interpolates here as anywhere, so a literal brace is
+  written `\{` or `\}`, as in a route's `key = "ANY /\{proxy+\}"`, or the string is written `"""…"""`.
   `pbt check` reports a kind or a setting the imitation does not have.
 - **`at "https://<host>[:<port>]"`**, on port 443 unless it gives one, serves the imitation over TLS
   (ADR 0049), so that a service reaches it at the address it would use against the real infrastructure,
@@ -1111,13 +1111,13 @@ dependency gateway {
 
   route proxy {
     api = public
-    key = "ANY /{proxy+}"
+    key = "ANY /\{proxy+\}"
     function = echo
   }
 
   route preflight {
     api = public
-    key = "OPTIONS /{proxy+}"
+    key = "OPTIONS /\{proxy+\}"
     mock_status = 204
     response_headers = {"Access-Control-Allow-Origin": "*"}
   }

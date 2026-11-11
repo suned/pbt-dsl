@@ -87,3 +87,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0048](0048-imitate-api-gateway-in-front-of-lambda-functions.md) | Imitate API Gateway in front of Lambda functions | Accepted |
 | [0049](0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md) | Imitate Cognito user pools, and serve imitations over TLS | Accepted |
 | [0050](0050-let-a-cognito-client-allow-the-admin-password-flow.md) | Let a Cognito client allow the admin password flow | Accepted |
+| [0051](0051-interpolate-strings-the-same-way-everywhere.md) | Interpolate strings the same way everywhere | Accepted |

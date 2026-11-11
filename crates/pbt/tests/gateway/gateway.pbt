@@ -17,13 +17,13 @@ dependency gateway {
 
   route proxy {
     api = public
-    key = "ANY /{proxy+}"
+    key = "ANY /\{proxy+\}"
     function = echo
   }
 
   route preflight {
     api = public
-    key = "OPTIONS /{proxy+}"
+    key = "OPTIONS /\{proxy+\}"
     mock_status = 204
     response_headers = {"Access-Control-Allow-Origin": "*"}
   }

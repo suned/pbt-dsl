@@ -112,7 +112,7 @@ dependency gateway {
 
   route proxy {
     api = graphql
-    key = "ANY /{proxy+}"
+    key = "ANY /\{proxy+\}"
     function = api
     authorizer = users
   }
@@ -120,7 +120,7 @@ dependency gateway {
   // Browsers ask before they post; the gateway answers, and the function never sees it.
   route preflight {
     api = graphql
-    key = "OPTIONS /{proxy+}"
+    key = "OPTIONS /\{proxy+\}"
     mock_status = 204
     response_headers = {
       "Access-Control-Allow-Origin": "*",

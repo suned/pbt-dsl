@@ -38,7 +38,7 @@ dependency gateway {
 
   route proxy {
     api = public
-    key = "ANY /{proxy+}"
+    key = "ANY /\{proxy+\}"
     function = follows
     authorizer = users
   }

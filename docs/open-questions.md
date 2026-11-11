@@ -227,6 +227,10 @@ starting points, not recommendations.
 
 ## DSL
 
+- **Explicit interpolation.** [ADR 0051](adr/0051-interpolate-strings-the-same-way-everywhere.md) keeps
+  `"…"` interpolating everywhere, with `\{` and `"""…"""` for literal braces. Whether interpolation should
+  happen only in an explicit format string, such as `f"…"`, with `"…"` always literal; what becomes of
+  `"""…"""` then; and how existing specifications move to it.
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
   [ADR 0033](adr/0033-graphql-in-the-dsl.md) reads a GraphQL schema only to check documents, variables and
   `data` patterns, not to draw values.
