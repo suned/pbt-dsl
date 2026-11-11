@@ -397,7 +397,9 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
 fn statement(kind: &StmtKind, indent: usize) -> String {
     match kind {
         StmtKind::Request(r) => request(r, indent),
-        StmtKind::Close(protocol, h) => format!("do {} close {}", protocol.name, expr(h)),
+        StmtKind::Close(protocol, h, closing) => {
+            format!("do {} {} {}", protocol.name, closing.word(), expr(h))
+        }
         StmtKind::Advance(d) => format!("do clock advance {}", expr(d)),
         StmtKind::Operation(op) => line(&operation("do ", op), None, &named(&op.with), indent),
         StmtKind::Expect(e) => response("expect response", e, indent),
@@ -1057,6 +1059,10 @@ mod tests {
         assert_eq!(
             fmt(src),
             "action a(s from subs) {\n  do graphql close s\n  afterwards s not in listening\n}\n\naction b() {\n  do http GET \"/\" to s.api\n  expect response with status 200\n  for each s in listening if listening[s] = 1 {\n    expect event on s within 100ms with data {\"a\": 1}\n    expect end on s\n  }\n}\n"
+        );
+        assert_eq!(
+            fmt("action a(s from subs) {\n  do graphql   disconnect s\n}\n"),
+            "action a(s from subs) {\n  do graphql disconnect s\n}\n"
         );
     }
 }

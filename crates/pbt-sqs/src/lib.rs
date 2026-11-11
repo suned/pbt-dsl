@@ -96,6 +96,7 @@ impl Sqs {
                     ],
                     state: "the bodies of the messages in the queue, oldest first, those in flight included",
                     state_type: StateType::Bodies,
+                    entry: false,
                 }],
                 operations: vec![
                     Operation {
@@ -161,6 +162,7 @@ impl Imitation for Sqs {
 
     fn create(
         &self,
+        _at: &pbt_imitation::At,
         settings: &[(String, Val)],
         resources: &[Resource],
     ) -> Result<Box<dyn Instance>, String> {
@@ -782,10 +784,11 @@ impl State {
         Ok(json!({"Successful": successful, "Failed": failed}))
     }
 
+    /// `origin` is where the service reached the imitation, `<scheme>://<host>`.
     fn call(
         &mut self,
         id: RequestId,
-        host: &str,
+        origin: &str,
         operation: &str,
         params: &Json,
     ) -> Result<Handled, Failure> {
@@ -806,7 +809,7 @@ impl State {
                         message: "The specified queue does not exist.".into(),
                     });
                 }
-                ok(json!({"QueueUrl": format!("http://{host}/{}/{name}", self.account)}))
+                ok(json!({"QueueUrl": format!("{origin}/{}/{name}", self.account)}))
             }
             "SendMessage" => {
                 let queue = self.queue_of(params)?;
@@ -962,7 +965,8 @@ impl Instance for State {
                 }
             }
         };
-        match self.call(id, host, operation, &params) {
+        let scheme = if request.secure { "https" } else { "http" };
+        match self.call(id, &format!("{scheme}://{host}"), operation, &params) {
             Ok(h) => h,
             Err(f) if f.status == 0 => {
                 Handled::Unsupported(format!("{operation} with {}", f.message))
@@ -1075,6 +1079,7 @@ impl Instance for State {
                     } else {
                         Vec::new()
                     },
+                    results: Vec::new(),
                 })
             }
             other => Err(Refusal::Mistake(format!("SQS has no operation `{other}`"))),
@@ -1158,6 +1163,11 @@ mod tests {
         };
         Sqs::new()
             .create(
+                &pbt_imitation::At {
+                    host: "sqs.test".into(),
+                    port: 80,
+                    secure: false,
+                },
                 &[],
                 &[
                     resource("orders", vec![]),
@@ -1179,6 +1189,9 @@ mod tests {
             path: "/".into(),
             headers: vec![("X-Amz-Target".into(), format!("AmazonSQS.{op}"))],
             body: params.to_string().into_bytes(),
+            secure: false,
+            entry: None,
+            client: pbt_imitation::Client::Service,
         };
         s.handle(0, id, "sqs.test:80", &request, &mut WellBehaved)
     }

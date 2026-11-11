@@ -44,13 +44,13 @@ pub fn sut_factory<'a>(
     let services = spec.services().to_vec();
     for service in &services {
         let invoked = service.lambda.as_ref().is_some_and(|l| {
-            l.url.is_some() || !l.event_sources.is_empty() || spec.is_target(&service.name)
+            l.url.is_some() || !l.event_sources.is_empty() || spec.is_invoked_by(&service.name)
         });
         if service.entry_point().is_none() && !invoked {
             return Err(SetupError::Spec(match service.lambda {
                 None => format!("`{}` declares no port", service.name),
                 Some(_) => format!(
-                    "`{}` has neither a `url` nor an `event_source`, and no target names it, so nothing invokes it",
+                    "`{}` has neither a `url` nor an `event_source`, and no target or route names it, so nothing invokes it",
                     service.name
                 ),
             }));
@@ -78,6 +78,14 @@ pub fn sut_factory<'a>(
     if options.no_isolation && spec.uses_effects() {
         return Err(SetupError::Spec(format!(
             "`{name}` expects effects, which need a VM to observe; run it without --no-isolation"
+        )));
+    }
+    if options.no_isolation
+        && let Some(d) = spec.dependencies().iter().find(|d| d.tls)
+    {
+        return Err(SetupError::Spec(format!(
+            "`{}` is at https://{}, which needs a VM: without one the name is the real host's, and the trust store the developer's; run it without --no-isolation (ADR 0049)",
+            d.name, d.host
         )));
     }
     if options.no_isolation
@@ -197,6 +205,11 @@ fn processes<'a>(
             .as_ref()
             .map(|i| spec.dependency_addresses(i))
             .unwrap_or_default();
+        // An imitation's entry points, such as a gateway's APIs, listen on host ports of their own
+        // (ADR 0048).
+        if let Some(i) = &infra {
+            addresses.extend(spec.entry_addresses(i));
+        }
         // Started one after another, in no order the services may rely on (ADR 0041). Those started
         // before one that fails are stopped as the map is dropped.
         let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
@@ -416,6 +429,16 @@ fn vms<'a>(
         .iter()
         .map(|d| (d.name.clone(), format!("{}:{}", d.host, d.port)))
         .collect();
+    // An entry point of an imitation, such as a gateway's API, is reached at its name under the host after
+    // `at`, which the VM's network passes to its listener on the host (ADR 0048).
+    for d in spec.dependencies() {
+        for r in pbt_dsl::entry_points(d) {
+            addresses.insert(
+                format!("{}.{r}", d.name),
+                format!("{r}.{}:{}", d.host, d.port),
+            );
+        }
+    }
     // A dependency run from its image is reached where the specification says, which the VM's network
     // passes to its VM (ADR 0045).
     for run in spec.runs() {
@@ -424,12 +447,16 @@ fn vms<'a>(
             format!("{}:{}", run.host, run.port),
         );
     }
+    let trust = spec
+        .trusted_certificate()
+        .map_err(|e| setup(format!("the run's certificate authority: {e}")))?;
     let place = VmPlace {
         vmm: &vmm,
         guest: &guest,
         vms: &vms,
         cache: &cache,
         dir,
+        trust,
     };
 
     // The dependencies run from their images start first, then their setups run, and then the services
@@ -466,6 +493,7 @@ fn vms<'a>(
             )));
         }
         let mut env = merged_env(&image.env, service.env(&names));
+        trust_node(&mut env, &place, &service.env(&names));
         let cwd = service.workdir.clone().unwrap_or(image.working_dir.clone());
         // A function is started with Lambda's variables, and served the Runtime API by the guest agent
         // (ADR 0044).
@@ -497,6 +525,7 @@ fn vms<'a>(
             ready_timeout: service.ready_timeout,
             memory_limit: service.memory_limit,
             function: function.as_ref().map(|f| f.arn()),
+            trust: place.trust.clone(),
         };
         images.push(pinned);
         prepared.push((
@@ -597,6 +626,15 @@ fn vms<'a>(
                     forward: Some(infra.addr(i)),
                     service: false,
                 });
+                for r in pbt_dsl::entry_points(d) {
+                    endpoints.push(pbt_vm::Endpoint {
+                        host: format!("{r}.{}", d.host),
+                        port: d.port,
+                        server: None,
+                        forward: Some(infra.entry_addr(i, &r, pbt_imitation::Client::Service)),
+                        service: false,
+                    });
+                }
             }
         }
         // A relay into each port of each service, listening before any VM is restored, so that every
@@ -881,6 +919,21 @@ pub(crate) struct VmPlace<'b> {
     pub vms: &'b Path,
     pub cache: &'b Path,
     pub dir: &'b Path,
+    /// The certificate of the run's authority, in PEM, for every VM's trust store, when an imitation is
+    /// served over TLS (ADR 0049).
+    pub trust: Option<String>,
+}
+
+/// Node reads a bundle of its own rather than the system's, and adds the certificates `NODE_EXTRA_CA_CERTS`
+/// names: the authority's, wherever the agent wrote it, unless the specification sets the variable itself
+/// (ADR 0049).
+pub(crate) fn trust_node(env: &mut Vec<String>, place: &VmPlace, set: &[(String, String)]) {
+    const NODE: &str = "NODE_EXTRA_CA_CERTS";
+    if place.trust.is_none() || set.iter().any(|(n, _)| n == NODE) {
+        return;
+    }
+    env.retain(|e| e.split_once('=').map_or(e.as_str(), |(n, _)| n) != NODE);
+    env.push(format!("{NODE}={}", pbt_agent_proto::TRUSTED_CERTIFICATE));
 }
 
 /// An image prepared for a VM: what the image says about how to start, the VM's configuration with a fresh

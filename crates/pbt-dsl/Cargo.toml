@@ -13,10 +13,15 @@ pbt-lambda = { path = "../pbt-lambda" }
 pbt-imitation = { path = "../pbt-imitation" }
 pbt-sqs = { path = "../pbt-sqs" }
 pbt-eventbridge = { path = "../pbt-eventbridge" }
+pbt-tls = { path = "../pbt-tls" }
+pbt-cognito = { path = "../pbt-cognito" }
+pbt-api-gateway = { path = "../pbt-api-gateway" }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Tests whether text is a value of `text matching /…/` (ADR 0028).
 regex = "1"
 apollo-compiler = "1"
+# SHA-1, which a WebSocket server's answer to an upgrade needs (RFC 6455).
+ring = "0.17"
 
 [dev-dependencies]
 proptest = "1"

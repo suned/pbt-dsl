@@ -1,0 +1,11 @@
+type Query {
+  ok: Boolean
+}
+
+type Notice {
+  text: String!
+}
+
+type Subscription {
+  noticePosted: Notice
+}

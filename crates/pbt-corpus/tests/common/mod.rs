@@ -357,6 +357,66 @@ pub const LOYALTY: Entry = Entry {
 };
 
 /// A step with operation `op`, and the call's arguments renamed as `names` says.
+/// notices: tokens, subscriptions and messages are references; a forged token's defect and a `leave` with
+/// no `$disconnect` are the step's departures.
+#[allow(dead_code)]
+pub const NOTICES: Entry = Entry {
+    name: "notices",
+    references: &["token", "subscription", "messages"],
+    to_step: |call| {
+        let names: &[(&str, &str)] = &[
+            ("name", "user"),
+            ("verified", "verified"),
+            ("token", "token"),
+            ("topic", "topic"),
+            ("body", "text"),
+            ("s", "subscription"),
+        ];
+        match call.action.as_str() {
+            "forge" => {
+                let mut s = step("forge", call, names);
+                let defect = call
+                    .departures
+                    .iter()
+                    .find_map(|d| d.strip_prefix("forged: "))
+                    .unwrap_or_default();
+                s.args.insert("defect".into(), defect.into());
+                s
+            }
+            "leave" => {
+                let mut s = step("leave", call, names);
+                let left_out = call
+                    .departures
+                    .contains(&pbt_imitation::DISCONNECT_DEPARTURE);
+                s.args.insert("disconnect".into(), (!left_out).into());
+                s
+            }
+            "send_invalid" => {
+                let mut s = step("send_invalid", call, &[("token", "token")]);
+                s.args.insert(
+                    "body".into(),
+                    call.arg("body")
+                        .map_or(serde_json::Value::Null, Value::to_json),
+                );
+                s
+            }
+            "publish" => {
+                let messages = std::iter::once(call)
+                    .chain(call.delivery.iter().flat_map(|d| &d.more))
+                    .map(|c| serde_json::Value::from(c.args[0].1.to_string()))
+                    .collect();
+                Step {
+                    op: "deliver".into(),
+                    args: [("messages".to_string(), serde_json::Value::Array(messages))]
+                        .into_iter()
+                        .collect(),
+                }
+            }
+            other => step(other, call, names),
+        }
+    },
+};
+
 fn step(op: &str, call: &Call, names: &[(&str, &str)]) -> Step {
     let args = names
         .iter()

@@ -224,13 +224,31 @@ pub struct Stmt {
     pub span: Span,
 }
 
+/// How a client ends a subscription: with the protocol's own end, or by going away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closing {
+    Close,
+    Disconnect,
+}
+
+impl Closing {
+    /// The word after the protocol.
+    pub fn word(self) -> &'static str {
+        match self {
+            Closing::Close => "close",
+            Closing::Disconnect => "disconnect",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StmtKind {
     /// `do <protocol> …`: a request to the service (ADR 0032, 0039).
     Request(Request),
     /// `do <protocol> close <handle>`: ends a subscription from the client's side, in place of a request
-    /// (ADR 0034, 0040).
-    Close(Ident, Expr),
+    /// (ADR 0034, 0040); or `do <protocol> disconnect <handle>`, which closes its connection without ending
+    /// it first, as a client that goes away does (ADR 0048).
+    Close(Ident, Expr, Closing),
     /// `do clock advance <duration>`: moves time forward (ADR 0039).
     Advance(Expr),
     /// `do <imitation> <operation> … [to|from <dependency>.<resource>] [with …]`: an operation of an

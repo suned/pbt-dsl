@@ -13,3 +13,10 @@ pbt-runtime = { path = "crates/pbt-runtime" }
 pbt-http = { path = "crates/pbt-http" }
 pbt-runner = { path = "crates/pbt-runner" }
 pbt-lambda-runtime = { path = "crates/pbt-lambda-runtime" }
+
+# Cognito's keys are RSA keys made from a pool's id (ADR 0049); unoptimised, making one takes seconds.
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3

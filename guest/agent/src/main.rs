@@ -9,15 +9,15 @@ use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pbt_agent_proto::{
-    CONTROL_PORT, Change, FileEffect, MAX_CONTENTS, RUNTIME_API, Reply, Request, Version, WORK_DIR,
-    forward_port,
+    CONTROL_PORT, Change, FileEffect, MAX_CONTENTS, RUNTIME_API, Reply, Request,
+    TRUSTED_CERTIFICATE, Version, WORK_DIR, forward_port,
 };
 use pbt_lambda_runtime::Api;
 
@@ -36,6 +36,13 @@ const CGROUPS: &str = "/sys/fs/cgroup";
 const SUT_CGROUP: &str = "/sys/fs/cgroup/sut";
 /// Where image layer `n` is mounted, read-only.
 const LAYERS: &str = "/layers";
+/// The system bundles of trusted certificate authorities: Debian's, Ubuntu's and Alpine's; Fedora's, RHEL's
+/// and Amazon Linux's; and where OpenSSL and LibreSSL look on others (ADR 0049).
+const BUNDLES: [&str; 3] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+];
 /// The framework's name server: the gateway of the VM network (`pbt-net`).
 const NAME_SERVER: &str = "10.0.2.2";
 
@@ -334,6 +341,10 @@ fn handle(request: Request) -> io::Result<Reply> {
                 thread::spawn(move || accept(listener, move |conn| forward(conn, port)));
                 forwarded.push(port);
             }
+            Reply::Done
+        }
+        Request::Trust { certificate } => {
+            trust(&certificate)?;
             Reply::Done
         }
         Request::Sync => {
@@ -644,6 +655,81 @@ fn prepare_root(disks: &[String], upper: Option<&str>) -> io::Result<()> {
     fs::write(&resolv, format!("nameserver {NAME_SERVER}\n"))?;
     *layers = Some((disks.len(), upper_dir));
     Ok(())
+}
+
+/// Appends `certificate` to each system bundle the root has, once for each file however many of the paths
+/// lead to it, and writes it to `TRUSTED_CERTIFICATE` (ADR 0049).
+fn trust(certificate: &str) -> io::Result<()> {
+    if ROOT_LAYERS.lock().expect("root layers").is_none() {
+        return Err(io::Error::other("the root is not prepared"));
+    }
+    let mut done: Vec<PathBuf> = Vec::new();
+    for bundle in BUNDLES {
+        let Some(file) = in_root(bundle)? else {
+            continue;
+        };
+        if done.contains(&file) || !fs::metadata(&file).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let mut contents = fs::read(&file)?;
+        if !contents.is_empty() && !contents.ends_with(b"\n") {
+            contents.push(b'\n');
+        }
+        contents.extend_from_slice(certificate.as_bytes());
+        fs::write(&file, contents)?;
+        done.push(file);
+    }
+    let own = Path::new(ROOT).join(TRUSTED_CERTIFICATE.trim_start_matches('/'));
+    fs::create_dir_all(own.parent().expect("a directory"))?;
+    fs::write(own, certificate)
+}
+
+/// Where the absolute path `path` of the root leads, following symbolic links as a program in the root
+/// would, so that an absolute link leads within the root rather than out of it. `None` if it leads nowhere.
+fn in_root(path: &str) -> io::Result<Option<PathBuf>> {
+    let mut rest: Vec<String> = components(path);
+    rest.reverse();
+    let mut resolved: Vec<String> = Vec::new();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let here: PathBuf = Path::new(ROOT).join(resolved.join("/")).join(&part);
+        match fs::symlink_metadata(&here) {
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > 40 {
+                    return Ok(None);
+                }
+                let target = fs::read_link(&here)?;
+                let target = target.to_string_lossy();
+                if target.starts_with('/') {
+                    resolved.clear();
+                }
+                let mut parts = components(&target);
+                parts.reverse();
+                rest.extend(parts);
+            }
+            Ok(_) => resolved.push(part),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(Path::new(ROOT).join(resolved.join("/"))))
+}
+
+/// A path's names, without the root and `.`.
+fn components(path: &str) -> Vec<String> {
+    Path::new(path)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            Component::ParentDir => Some("..".to_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A program to run. With `in_sut_cgroup`, it joins the SUT's cgroup before it starts, so that nothing it

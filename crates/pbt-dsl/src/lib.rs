@@ -20,7 +20,7 @@ mod value;
 pub use check::{
     EventSourceConfig, LambdaConfig, Names, RunDef, ServiceConfig, SetupDef, Template, TemplatePart,
 };
-pub use infra::Infra;
+pub use infra::{Infra, entry_points};
 pub use interpret::{
     Call, Delivery, InfraStep, Model, NEW_ENVIRONMENT, Ports, Response, START, Spec, SpecMistake,
 };

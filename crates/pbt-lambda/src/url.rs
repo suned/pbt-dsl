@@ -213,29 +213,32 @@ pub fn event(request: &pbt_http::Request, request_id: &str, now_ms: i64, domain:
 /// `cookies` and `body` of the function's response; `200` with the response as a JSON body for JSON
 /// without a `statusCode`; and `502` for a function error.
 pub fn response(outcome: &Outcome) -> (u16, Vec<(String, String)>, Vec<u8>) {
-    let failed = || {
+    let read = match outcome {
+        Outcome::Response(raw) => read(raw),
+        _ => None,
+    };
+    read.unwrap_or_else(|| {
         (
             502,
             vec![("Content-Type".to_string(), "application/json".to_string())],
             br#"{"Message":"Internal Server Error"}"#.to_vec(),
         )
-    };
-    let Outcome::Response(raw) = outcome else {
-        return failed();
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(raw) else {
-        return failed();
-    };
+    })
+}
+
+/// What a function's response in payload format 2.0 asks for: its `statusCode`, `headers`, `cookies` and
+/// `body`, or `200` with the response as a JSON body for JSON without a `statusCode`. `None` when it
+/// cannot be read.
+pub fn read(raw: &[u8]) -> Option<crate::rest::Response> {
+    let value = serde_json::from_slice::<Value>(raw).ok()?;
     let Some(status) = value.get("statusCode") else {
-        return (
+        return Some((
             200,
             vec![("Content-Type".to_string(), "application/json".to_string())],
-            raw.clone(),
-        );
+            raw.to_vec(),
+        ));
     };
-    let Some(status) = status.as_u64().and_then(|s| u16::try_from(s).ok()) else {
-        return failed();
-    };
+    let status = status.as_u64().and_then(|s| u16::try_from(s).ok())?;
     let mut headers = Vec::new();
     if let Some(Value::Object(h)) = value.get("headers") {
         for (name, v) in h {
@@ -253,15 +256,12 @@ pub fn response(outcome: &Outcome) -> (u16, Vec<(String, String)>, Vec<u8>) {
     }
     let body = match value.get("body") {
         Some(Value::String(s)) if value.get("isBase64Encoded") == Some(&Value::Bool(true)) => {
-            match base64::decode(s) {
-                Some(b) => b,
-                None => return failed(),
-            }
+            base64::decode(s)?
         }
         Some(Value::String(s)) => s.as_bytes().to_vec(),
         _ => Vec::new(),
     };
-    (status, headers, body)
+    Some((status, headers, body))
 }
 
 /// Whether a function URL passes a body of this content type as text rather than base64.
@@ -284,7 +284,7 @@ fn is_text(content_type: &str) -> bool {
         || t.ends_with("+xml")
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -305,7 +305,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// A time as a function URL's `requestContext.time` writes it: `05/Nov/2026:12:00:00 +0000`.
-fn clf_time(unix_ms: i64) -> String {
+pub(crate) fn clf_time(unix_ms: i64) -> String {
     let secs = unix_ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's civil_from_days.

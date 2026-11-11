@@ -88,20 +88,22 @@ impl EventBridge {
                         settings: vec![setting("name", Type::Text, None)],
                         state: EVENTS,
                         state_type: StateType::Bodies,
+                        entry: false,
                     },
                     ResourceKind {
                         name: "rule",
                         settings: vec![
-                            required("bus", Type::Resource("bus")),
+                            required("bus", Type::Resource(&["bus"])),
                             required("pattern", Type::Json),
                         ],
                         state: EVENTS,
                         state_type: StateType::Bodies,
+                        entry: false,
                     },
                     ResourceKind {
                         name: "target",
                         settings: vec![
-                            required("rule", Type::Resource("rule")),
+                            required("rule", Type::Resource(&["rule"])),
                             setting(
                                 "queue",
                                 Type::Reference {
@@ -119,6 +121,7 @@ impl EventBridge {
                         ],
                         state: EVENTS,
                         state_type: StateType::Bodies,
+                        entry: false,
                     },
                 ],
                 operations: vec![
@@ -237,6 +240,7 @@ impl Imitation for EventBridge {
 
     fn create(
         &self,
+        _at: &pbt_imitation::At,
         settings: &[(String, Val)],
         resources: &[Resource],
     ) -> Result<Box<dyn Instance>, String> {
@@ -903,6 +907,11 @@ mod tests {
     fn shop() -> Box<dyn Instance> {
         EventBridge::new()
             .create(
+                &pbt_imitation::At {
+                    host: "events.test".into(),
+                    port: 80,
+                    secure: false,
+                },
                 &[],
                 &[
                     resource("bus", "shop", vec![]),
@@ -945,6 +954,9 @@ mod tests {
                 path: "/".into(),
                 headers: vec![("X-Amz-Target".into(), "AWSEvents.PutEvents".into())],
                 body: body.to_string().into_bytes(),
+                secure: false,
+                entry: None,
+                client: pbt_imitation::Client::Service,
             },
             &mut WellBehaved,
         )

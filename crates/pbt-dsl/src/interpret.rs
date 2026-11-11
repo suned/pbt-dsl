@@ -36,6 +36,21 @@ pub struct Spec {
     /// The outputs of the run dependencies' setups, by `<dependency>.<output>`, once they have run
     /// (ADR 0045). The same for the whole run.
     outputs: std::sync::OnceLock<BTreeMap<String, Value>>,
+    /// The run's certificate authority, and the server of each dependency at an `https://` address, by its
+    /// index (ADR 0049), made when first needed. The same for the whole run, and for every copy.
+    tls: std::sync::Arc<std::sync::OnceLock<Result<Tls, String>>>,
+}
+
+/// The run's certificate authority, and what it signed.
+struct Tls {
+    authority: pbt_tls::Authority,
+    servers: Vec<Option<pbt_tls::Server>>,
+}
+
+impl std::fmt::Debug for Tls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tls")
+    }
 }
 
 /// One action with its drawn arguments: what a test case is made of.
@@ -54,6 +69,14 @@ pub struct Call {
     /// The choices the imitations made routing what they held for others at the start of the step
     /// (ADR 0047), which they make again when the step runs.
     pub routing: Vec<u64>,
+    /// For an operation that delivers nothing, the choices its imitation made when the step was drawn,
+    /// which it makes again when the step runs, and what they did, for the report, such as
+    /// `forged: alg none` (ADR 0049).
+    pub chosen: Vec<u64>,
+    pub departures: Vec<&'static str>,
+    /// For an action that disconnects a client from an imitation's entry point, the imitation's
+    /// `disconnect` choice (ADR 0048).
+    pub disconnect: u64,
 }
 
 /// A delivery an imitation chose when the step was drawn (ADR 0038): the choices it made, which it makes
@@ -240,6 +263,21 @@ fn refusal(r: Refusal) -> EvalError {
 pub const NEW_ENVIRONMENT: &str = "new environment";
 
 /// The service of an entry point, `<service>.<port>`.
+/// An entry point of an imitation, as the specification's request lines reach it (ADR 0048).
+struct EntryPoint {
+    addr: std::net::SocketAddr,
+}
+
+impl Sut for EntryPoint {
+    fn connect(&self) -> std::io::Result<Box<dyn pbt_runner::Stream>> {
+        let stream = std::net::TcpStream::connect_timeout(&self.addr, pbt_runner::IO_TIMEOUT)?;
+        // A request waits for the function a route invokes, as long as a gateway's longest timeout.
+        stream.set_read_timeout(Some(Duration::from_secs(35)))?;
+        stream.set_write_timeout(Some(pbt_runner::IO_TIMEOUT))?;
+        Ok(Box::new(stream))
+    }
+}
+
 fn service_of(port: &str) -> &str {
     port.split_once('.').map_or(port, |(s, _)| s)
 }
@@ -374,6 +412,8 @@ pub struct InfraStep {
     pub observed: Vec<(usize, pbt_imitation::Observed)>,
     /// Requests outside what an imitation implements, by the dependency's index.
     pub unsupported: Vec<(usize, String)>,
+    /// Why each TLS handshake that failed did, by the dependency's index (ADR 0049).
+    pub handshakes: Vec<(usize, String)>,
     /// Whether the service was done within the time the framework waited, and how long that was.
     pub settled: Result<(), Duration>,
     /// What the `any` slots of an operation bound.
@@ -466,6 +506,7 @@ impl Spec {
         let spec = Spec {
             program,
             outputs: std::sync::OnceLock::new(),
+            tls: Default::default(),
         };
         spec.initial_invariants()
             .map_err(|d| diag::render(name, src, &[d]))?;
@@ -606,6 +647,15 @@ impl Spec {
                 by_name.insert(r.config.name.clone(), sut);
             }
         }
+        // An entry point of an imitation, at its own listener for the specification (ADR 0048).
+        if let Some(infra) = &infra {
+            for (i, d) in self.program.dependencies.iter().enumerate() {
+                for r in infra::entry_points(d) {
+                    let addr = infra.entry_addr(i, &r, pbt_imitation::Client::Specification);
+                    by_name.insert(format!("{}.{r}", d.name), Box::new(EntryPoint { addr }));
+                }
+            }
+        }
         Ports {
             by_name,
             sessions: Sessions::default(),
@@ -632,9 +682,46 @@ impl Spec {
             infra.add_consumer(self.dependency_index(&dependency), poller.waiting_flag());
             kept.push(poller);
         }
+        // An imitation may invoke it, as a gateway's route does (ADR 0048).
+        if let Some(infra) = &ports.infra {
+            infra.add_function(service, Arc::clone(&function));
+        }
         ports
             .functions
             .insert(service.to_string(), (function, kept));
+    }
+
+    /// Whether `port`, `<dependency>.<resource>`, is an entry point of an imitated dependency (ADR 0048).
+    /// Whether an imitation declares the `disconnect` choice (ADR 0048).
+    fn has_disconnect_choice(&self) -> bool {
+        self.program
+            .dependencies
+            .iter()
+            .any(|d| declares_disconnect(&d.imitation))
+    }
+
+    fn is_entry_point(&self, port: &str) -> bool {
+        let Some((d, r)) = port.split_once('.') else {
+            return false;
+        };
+        self.program
+            .dependencies
+            .iter()
+            .find(|x| x.name == d)
+            .is_some_and(|x| infra::entry_points(x).iter().any(|e| e == r))
+    }
+
+    /// Where each entry point of the imitated dependencies listens for the services, by
+    /// `<dependency>.<resource>`, without isolation (ADR 0048).
+    pub fn entry_addresses(&self, infra: &Infra) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (i, d) in self.program.dependencies.iter().enumerate() {
+            for r in infra::entry_points(d) {
+                let addr = infra.entry_addr(i, &r, pbt_imitation::Client::Service);
+                out.insert(format!("{}.{r}", d.name), addr.to_string());
+            }
+        }
+        out
     }
 
     /// Starts the imitated dependencies for a test case, before the service, which finds them at the
@@ -643,7 +730,51 @@ impl Spec {
         if self.program.dependencies.is_empty() {
             return Ok(None);
         }
-        Infra::start(&self.program.dependencies, self.initial_routing()).map(Some)
+        let servers = match self.tls()? {
+            Some(tls) => tls.servers.clone(),
+            None => Vec::new(),
+        };
+        Infra::start(&self.program.dependencies, self.initial_routing(), &servers).map(Some)
+    }
+
+    /// Whether a dependency is at an `https://` address, and is served over TLS (ADR 0049).
+    pub fn uses_tls(&self) -> bool {
+        self.program.dependencies.iter().any(|d| d.tls)
+    }
+
+    /// The certificate of the run's authority, in PEM, for the trust store of every VM, when a dependency
+    /// is served over TLS (ADR 0049).
+    pub fn trusted_certificate(&self) -> std::io::Result<Option<String>> {
+        Ok(self.tls()?.map(|t| t.authority.pem()))
+    }
+
+    fn tls(&self) -> std::io::Result<Option<&Tls>> {
+        if !self.uses_tls() {
+            return Ok(None);
+        }
+        let made = self.tls.get_or_init(|| {
+            let authority = pbt_tls::Authority::new().map_err(|e| e.to_string())?;
+            let servers = self
+                .program
+                .dependencies
+                .iter()
+                .map(|d| {
+                    // An imitation with entry points names hosts under its own, one for each (ADR 0048).
+                    let mut names = vec![d.host.clone()];
+                    if !infra::entry_points(d).is_empty() {
+                        names.push(format!("*.{}", d.host));
+                    }
+                    d.tls
+                        .then(|| authority.server(&names))
+                        .transpose()
+                        .map_err(|e| format!("a certificate for `{}`: {e}", d.name))
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Tls { authority, servers })
+        });
+        made.as_ref()
+            .map(Some)
+            .map_err(|e| std::io::Error::other(e.clone()))
     }
 
     /// Where the service reaches each dependency without isolation: where its imitation listens.
@@ -721,6 +852,7 @@ impl Spec {
             .unwrap_or_default();
         let codec = adapter.open(args, &settings);
         match sessions.open(
+            &req.port,
             stream,
             codec,
             &session.handle,
@@ -2183,11 +2315,19 @@ impl StateMachine for Spec {
                 .collect()
         };
         let mut args = draw_args(c);
+        let mut chosen = (Vec::new(), Vec::new());
         // What a dependency refuses from anyone, such as an empty message, no other service could send, so
         // other values are drawn (ADR 0038).
         if let Some(op) = &action.operation {
             let mut attempts = 0;
-            while let Err(refused) = self.try_operation(&routed, op, &args, now) {
+            loop {
+                let refused = match self.try_operation(&routed, op, &args, now, c) {
+                    Ok(made) => {
+                        chosen = made;
+                        break;
+                    }
+                    Err(refused) => refused,
+                };
                 attempts += 1;
                 if attempts == REFUSED_ATTEMPTS {
                     spec_error(
@@ -2203,12 +2343,21 @@ impl StateMachine for Spec {
         }
         // A request to a function URL may find the function in a new execution environment, as Lambda may
         // give it one before any invocation (ADR 0043).
-        let new_environment = action
-            .request
-            .as_ref()
-            .is_some_and(|r| self.is_function(service_of(&r.port)))
-            && c.draw(1) == 1;
+        let new_environment =
+            action.request.as_ref().is_some_and(|r| {
+                self.is_function(service_of(&r.port)) || self.is_entry_point(&r.port)
+            }) && c.draw(1) == 1;
         let routing = routing_choices;
+        // A client that goes away may cause no `$disconnect` (ADR 0048).
+        let mut departures = chosen.1;
+        let disconnect = if action.disconnects && self.has_disconnect_choice() {
+            c.draw(1)
+        } else {
+            0
+        };
+        if disconnect == 1 {
+            departures.push(pbt_imitation::DISCONNECT_DEPARTURE);
+        }
         Some(Call {
             action: action.name.clone(),
             args,
@@ -2217,6 +2366,9 @@ impl StateMachine for Spec {
             delivery: None,
             new_environment,
             routing,
+            chosen: chosen.0,
+            departures,
+            disconnect,
         })
     }
 
@@ -2230,6 +2382,17 @@ impl StateMachine for Spec {
             && let Some((function, _)) = ports.functions.get(service)
         {
             function.new_environment();
+        }
+        // Behind an entry point, the function a route invokes starts in a new environment (ADR 0048).
+        if call.new_environment
+            && self
+                .action(call)
+                .request
+                .as_ref()
+                .is_some_and(|r| self.is_entry_point(&r.port))
+            && let Some(infra) = &ports.infra
+        {
+            infra.new_environment_next();
         }
         let mut response = self.run_step(ports, model, call);
         // An invocation stopped at its timeout is told on the step's line (ADR 0043).
@@ -3139,15 +3302,17 @@ const REFUSED_ATTEMPTS: usize = 10;
 
 /// Imitated dependencies (ADR 0038).
 impl Spec {
-    /// Performs an operation that delivers nothing on a copy of its dependency's state: `Err` with why,
-    /// when the dependency refuses these values. A mistake in the specification is reported at once.
+    /// Performs an operation that delivers nothing on a copy of its dependency's state, with the test
+    /// case's choices: the choices it made and its departures, or `Err` with why, when the dependency
+    /// refuses these values. A mistake in the specification is reported at once.
     fn try_operation(
         &self,
         infra: &[Box<dyn Instance>],
         op: &check::OperationDef,
         args: &[(String, Value)],
         now: i64,
-    ) -> Result<(), String> {
+        c: &mut Choices,
+    ) -> Result<(Vec<u64>, Vec<&'static str>), String> {
         let no_state = self.outputs_state();
         let env = Env {
             args,
@@ -3163,14 +3328,18 @@ impl Spec {
         }
         let d = self.dependency_index(&op.dependency);
         let mut state = infra[d].clone_box();
-        match state.perform(
-            now,
-            &op.operation,
-            &op.resource,
-            &values,
-            &mut pbt_imitation::WellBehaved,
-        ) {
-            Ok(_) => Ok(()),
+        let mut chooser = Recording {
+            c,
+            drawn: Vec::new(),
+            departures: Vec::new(),
+        };
+        match state.perform(now, &op.operation, &op.resource, &values, &mut chooser) {
+            // An imitation that names what its choices made, such as a forged token's defect, speaks for
+            // them; otherwise the report names the choice points that departed (ADR 0049).
+            Ok(performed) if !performed.departures.is_empty() => {
+                Ok((chooser.drawn, performed.departures))
+            }
+            Ok(_) => Ok((chooser.drawn, chooser.departures)),
             Err(Refusal::Refused(why)) => Err(why),
             Err(Refusal::Mistake(e)) => spec_error(&op.operation, EvalError(e)),
         }
@@ -3205,6 +3374,18 @@ impl Spec {
                     && r.settings
                         .iter()
                         .any(|(n, v)| n == "function" && *v == Val::Text(name.to_string()))
+            })
+        })
+    }
+
+    /// Whether a resource of a dependency names service `name` as a function it invokes: an EventBridge
+    /// target (ADR 0047) or a gateway's route (ADR 0048).
+    pub fn is_invoked_by(&self, name: &str) -> bool {
+        self.program.dependencies.iter().any(|d| {
+            d.resources.iter().any(|r| {
+                r.settings
+                    .iter()
+                    .any(|(n, v)| n == "function" && *v == Val::Text(name.to_string()))
             })
         })
     }
@@ -3436,6 +3617,9 @@ impl Spec {
                     delivery: None,
                     new_environment: false,
                     routing: Vec::new(),
+                    chosen: Vec::new(),
+                    departures: Vec::new(),
+                    disconnect: 0,
                 }
             })
             .collect();
@@ -3548,7 +3732,10 @@ impl Spec {
                     &op.operation,
                     &op.resource,
                     &args,
-                    &mut pbt_imitation::WellBehaved,
+                    &mut Replay {
+                        choices: &call.chosen,
+                        at: 0,
+                    },
                 )
             }
             Some(delivery) => infra.perform(
@@ -3614,6 +3801,15 @@ impl Spec {
         {
             fields = Ok(first.clone());
         }
+        // What an operation that delivers nothing answers at once, such as a sign-in's tokens (ADR 0049).
+        if call.delivery.is_none() && invoked.is_none() && !performed.results.is_empty() {
+            let handle = self.handle_word(d);
+            fields = Ok(performed
+                .results
+                .iter()
+                .map(|(n, v)| (n.clone(), from_val(v, handle)))
+                .collect());
+        }
         let Ports {
             by_name, sessions, ..
         } = ports;
@@ -3674,6 +3870,7 @@ impl Spec {
             snapshot,
             observed: infra.observations(),
             unsupported: infra.unsupported(),
+            handshakes: infra.handshakes(),
             settled,
             binds,
             results,
@@ -3927,6 +4124,18 @@ impl Spec {
             (Some(op), Some(_)) => format!("{} {} on {}", op.dependency, op.operation, op.resource),
             _ => action.name.clone(),
         };
+        if let Some((i, why)) = step.handshakes.first() {
+            let d = &deps[*i];
+            return Err(Violation {
+                kind: Kind::Imitation,
+                check: format!("{} imitation", d.name),
+                expected: format!(
+                    "the service reaches `{}` at https://{}:{} over TLS, trusting the run's certificate authority, as the system's trust store and NODE_EXTRA_CA_CERTS give it (ADR 0049)",
+                    d.name, d.host, d.port
+                ),
+                observed: format!("a TLS handshake failed: {why}"),
+            });
+        }
         if let Some((i, what)) = step.unsupported.first() {
             return Err(Violation {
                 kind: Kind::Imitation,
@@ -4075,6 +4284,35 @@ impl Spec {
         } = ports;
         let mut start = Instant::now();
         let fields = match (&action.request, &action.close) {
+            (_, Some(h)) if action.disconnects => {
+                let handle = eval(h, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
+                // Behind an imitation's entry point, the imitation deals with the end within the step, with
+                // the choice drawn for it (ADR 0048).
+                let behind = sessions
+                    .port(&handle)
+                    .and_then(|p| p.split_once('.'))
+                    .filter(|_| infra.is_some())
+                    .and_then(|(d, _)| self.program.dependencies.iter().position(|x| x.name == d))
+                    .filter(|&d| {
+                        self.is_entry_point(sessions.port(&handle).expect("a session's port"))
+                            && declares_disconnect(&self.program.dependencies[d].imitation)
+                    });
+                match (behind, infra.as_ref()) {
+                    (Some(d), Some(infra)) => {
+                        infra.preset(d, pbt_imitation::DISCONNECT, call.disconnect);
+                        let before = infra.sessions_ended(d);
+                        if sessions.disconnect(&handle) {
+                            infra.await_ended(d, before, Instant::now() + IO_TIMEOUT);
+                        } else {
+                            infra.clear_preset(d);
+                        }
+                    }
+                    _ => {
+                        sessions.disconnect(&handle);
+                    }
+                }
+                Ok(Vec::new())
+            }
             (_, Some(h)) => {
                 let handle = eval(h, &args_env).unwrap_or_else(|e| spec_error(&action.name, e));
                 sessions.close(&handle);
@@ -4235,4 +4473,14 @@ impl Spec {
             platform: Vec::new(),
         }
     }
+}
+
+/// Whether the imitation `name` declares the `disconnect` choice (ADR 0048).
+fn declares_disconnect(name: &str) -> bool {
+    crate::imitation::imitation(name).is_some_and(|i| {
+        i.declaration()
+            .choice_points
+            .iter()
+            .any(|c| c.name == pbt_imitation::DISCONNECT)
+    })
 }

@@ -74,12 +74,25 @@ impl SetupDef {
 pub struct DependencyDef {
     pub name: String,
     pub imitation: String,
-    /// Where the service reaches it in a VM: the host name and the port after `imitate … on`.
+    /// Where the service reaches it in a VM: the host name and the port after `imitate … at`.
     pub host: String,
     pub port: u16,
+    /// Whether it is served over TLS, at an `https://` address (ADR 0049).
+    pub tls: bool,
     /// Its settings, with the defaults for those not given.
     pub settings: Vec<(String, pbt_imitation::Val)>,
     pub resources: Vec<pbt_imitation::Resource>,
+}
+
+impl DependencyDef {
+    /// Where the specification puts it.
+    pub fn at(&self) -> pbt_imitation::At {
+        pbt_imitation::At {
+            host: self.host.clone(),
+            port: self.port,
+            secure: self.tls,
+        }
+    }
 }
 
 /// An operation of a dependency, as an action's stimulus (ADR 0038).
@@ -298,8 +311,10 @@ pub struct ActionDef {
     /// `None` for an action that only sets `now` (ADR 0020), or that closes a subscription.
     pub request: Option<RequestDef>,
     /// The handle after `do <protocol> close`, for an action that ends a subscription from the client's side
-    /// (ADR 0034, 0040).
+    /// (ADR 0034, 0040), or after `do <protocol> disconnect`, which closes its connection (ADR 0048).
     pub close: Option<Expr>,
+    /// Whether `close` disconnects, rather than ends the subscription first.
+    pub disconnects: bool,
     /// The operation of an imitated dependency the action performs (ADR 0038).
     pub operation: Option<OperationDef>,
     pub rules: Vec<Rule>,
@@ -551,6 +566,9 @@ struct Checker {
     outputs: BTreeMap<String, Vec<String>>,
     /// The names of the dependencies run from their own images, checked or not.
     run_names: Vec<String>,
+    /// The entry points of each imitated dependency, resources whose kind is one (ADR 0048), checked or
+    /// not: what request lines and `{<dependency>.<resource>}` may name.
+    entry_points: BTreeMap<String, Vec<String>>,
     /// The type of each output read in an expression, by `<dependency>.<output>`: whatever JSON value the
     /// setup writes, one type for every use.
     output_types: BTreeMap<String, Ty>,
@@ -1006,6 +1024,23 @@ impl Checker {
                 self.dependency_names.push(d.name.name.clone());
                 if matches!(d.plays, Plays::Run { .. }) {
                     self.run_names.push(d.name.name.clone());
+                }
+                if let Plays::Imitate { imitation, entries } = &d.plays
+                    && let Some(i) = crate::imitation::imitation(&imitation.name)
+                {
+                    let decl = i.declaration();
+                    let points = entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            BlockEntry::Resource(r)
+                                if decl.resource(&r.kind.name).is_some_and(|k| k.entry) =>
+                            {
+                                Some(r.name.name.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    self.entry_points.insert(d.name.name.clone(), points);
                 }
                 if let Plays::Run {
                     setup: Some(setup), ..
@@ -2098,6 +2133,23 @@ impl Checker {
                         self.error(inner.span.clone(), message);
                         ok = false;
                     }
+                    // An entry point of an imitated dependency, such as an API of a gateway (ADR 0048).
+                    ExprKind::Read(dependency, resource)
+                        if self.is_entry_point(&dependency.name, &resource.name) =>
+                    {
+                        if self.current_service.is_some() {
+                            out.push(TemplatePart::Address(
+                                dependency.name.clone(),
+                                resource.name.clone(),
+                            ));
+                        } else {
+                            self.error(
+                                inner.span.clone(),
+                                "a dependency and a setup start before the imitations' entry points listen; only a service's `command` and `env` can use one",
+                            );
+                            ok = false;
+                        }
+                    }
                     ExprKind::Read(dependency, output)
                         if self.dependency_names.contains(&dependency.name) =>
                     {
@@ -2169,6 +2221,13 @@ impl Checker {
     }
 
     /// Checks that `<dependency>.<output>` names an output its setup declares (ADR 0045).
+    /// Whether `resource` is an entry point of the imitated dependency `dependency` (ADR 0048).
+    fn is_entry_point(&self, dependency: &str, resource: &str) -> bool {
+        self.entry_points
+            .get(dependency)
+            .is_some_and(|e| e.iter().any(|r| r == resource))
+    }
+
     fn output(&mut self, dependency: &Ident, output: &Ident) -> Option<()> {
         if !self.run_names.contains(&dependency.name) {
             self.error(
@@ -2761,7 +2820,7 @@ impl Checker {
 
         let what = "an action";
         let mut request = None;
-        let mut close: Option<&Expr> = None;
+        let mut close: Option<(&Expr, Closing)> = None;
         let mut advance: Option<&Expr> = None;
         let mut stimulus_seen = false;
         let mut rules: Vec<RuleSource> = Vec::new();
@@ -2811,29 +2870,31 @@ impl Checker {
                     }
                     stimulus_seen = true;
                 }
-                StmtKind::Close(_, h) => {
+                StmtKind::Close(protocol, h, closing) => {
+                    let line = format!("`do {} {}`", protocol.name, closing.word());
                     if stimulus_seen {
                         self.error(span, format!("{what} has exactly one `do` line"));
                     } else if !rules.is_empty() || in_afterwards {
                         self.error(span, format!("the `do` line comes first in {what}"));
                     } else {
+                        let context = format!(
+                            "{line}, which names a subscription from the action's arguments"
+                        );
                         let request_scope = Scope {
                             params: &param_types,
                             bindings: None,
                             states: false,
-                            context: "`do graphql close`, which names a subscription from the action's arguments",
+                            context: &context,
                         };
                         let ty = self.infer(h, &request_scope);
                         if !self.unify(&ty, &Ty::Handle) {
                             let found = self.describe(&ty);
                             self.error(
                                 h.span.clone(),
-                                format!(
-                                    "`do graphql close` ends a subscription, but this is {found}"
-                                ),
+                                format!("{line} ends a subscription, but this is {found}"),
                             );
                         }
-                        close = Some(h);
+                        close = Some((h, *closing));
                     }
                     stimulus_seen = true;
                 }
@@ -2951,10 +3012,12 @@ impl Checker {
                 StmtKind::Request(_) | StmtKind::Close(..) | StmtKind::Operation(_)
             )
         });
-        let closes = body
-            .stmts
-            .iter()
-            .any(|s| matches!(s.kind, StmtKind::Close(..)));
+        let closes = body.stmts.iter().find_map(|s| match &s.kind {
+            StmtKind::Close(protocol, _, closing) => {
+                Some(format!("`do {} {}`", protocol.name, closing.word()))
+            }
+            _ => None,
+        });
         if !has_request && !outside_effects.is_empty() {
             self.error(
                 outside_effects[0].1.clone(),
@@ -2975,7 +3038,7 @@ impl Checker {
                 ),
             );
         }
-        if closes {
+        if let Some(line) = closes {
             // Closing gets no response, only effects (ADR 0034).
             if !rules.is_empty() {
                 let span = body
@@ -2990,7 +3053,9 @@ impl Checker {
                     .map_or(name.span.clone(), |s| s.span.clone());
                 self.error(
                     span,
-                    "`do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+                    format!(
+                        "{line} gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines"
+                    ),
                 );
             }
         } else if rules.is_empty() {
@@ -3316,7 +3381,8 @@ impl Checker {
                 name: name.name.clone(),
                 params: checked_params,
                 request: None,
-                close: close.cloned(),
+                close: close.map(|(h, _)| h.clone()),
+                disconnects: close.is_some_and(|(_, c)| c == Closing::Disconnect),
                 operation,
                 rules: vec![Rule {
                     when: None,
@@ -3343,6 +3409,7 @@ impl Checker {
             params: checked_params,
             request,
             close: None,
+            disconnects: false,
             operation,
             rules: checked_rules,
             updates: action_updates.into_iter().map(|(u, _)| u).collect(),
@@ -3461,6 +3528,7 @@ impl Checker {
             params,
             request: None,
             close: None,
+            disconnects: false,
             operation: None,
             rules: vec![Rule {
                 when: None,
@@ -3596,11 +3664,11 @@ impl Checker {
             return None;
         };
         let decl = imitation.declaration();
-        let (host, port) = self.dependency_at(&d.at, "\"sqs.test:80\"")?;
+        let (host, port, tls) = self.dependency_at(&d.at, "\"sqs.test:80\"", true)?;
         let mut lines = Vec::new();
         let mut resources = Vec::new();
         // Settings that name another resource of this dependency, checked once all of them are known.
-        let mut internal: Vec<(&str, String, Span)> = Vec::new();
+        let mut internal: Vec<(&[&str], String, Span)> = Vec::new();
         for entry in entries {
             match entry {
                 BlockEntry::Setting(line) => lines.push(line),
@@ -3659,23 +3727,27 @@ impl Checker {
                 }
             }
         }
-        for (kind, named, span) in internal {
-            if !resources
-                .iter()
-                .any(|r: &pbt_imitation::Resource| r.kind == kind && r.name == named)
-            {
+        for (kinds, named, span) in internal {
+            if !resources.iter().any(|r: &pbt_imitation::Resource| {
+                kinds.contains(&r.kind.as_str()) && r.name == named
+            }) {
                 let known = protocol::names(
                     resources
                         .iter()
-                        .filter(|r| r.kind == kind)
+                        .filter(|r| kinds.contains(&r.kind.as_str()))
                         .map(|r| r.name.as_str()),
                 );
+                let kind = kinds.join(" or ");
+                let many = kinds
+                    .iter()
+                    .map(|k| plural(k))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
                 self.error(
                     span,
                     format!(
-                        "`{named}` is not a {kind} of `{}`; its {} are {known}",
+                        "`{named}` is not a {kind} of `{}`; its {many} are {known}",
                         name.name,
-                        plural(kind)
                     ),
                 );
                 return None;
@@ -3684,7 +3756,12 @@ impl Checker {
         let what = format!("`{}`", decl.name);
         let settings = self.imitation_settings(&decl.settings, &lines, &what, &name.span);
         // The imitation checks what the declaration cannot say, such as a FIFO queue's name.
-        if let Err(e) = imitation.create(&settings, &resources) {
+        let at = pbt_imitation::At {
+            host: host.clone(),
+            port,
+            secure: tls,
+        };
+        if let Err(e) = imitation.create(&at, &settings, &resources) {
             self.error(name.span.clone(), e);
             return None;
         }
@@ -3693,6 +3770,7 @@ impl Checker {
             imitation: decl.name.to_string(),
             host,
             port,
+            tls,
             settings,
             resources,
         })
@@ -3701,7 +3779,7 @@ impl Checker {
     /// Reports a dependency's name that `do` gives a meaning of its own.
     fn dependency_name(&mut self, name: &Ident) {
         if protocol::adapter(&name.name).is_some()
-            || ["close", "clock"].contains(&name.name.as_str())
+            || ["close", "disconnect", "clock"].contains(&name.name.as_str())
         {
             self.error(
                 name.span.clone(),
@@ -3713,27 +3791,59 @@ impl Checker {
         }
     }
 
-    /// The host and port after a dependency's `at`, a literal `"<host>:<port>"`.
-    fn dependency_at(&mut self, at: &Expr, example: &str) -> Option<(String, u16)> {
-        let parsed = match &at.kind {
+    /// The host and port after a dependency's `at`, a literal `"<host>:<port>"`, and for an imitation
+    /// (`tls`), `"https://<host>[:<port>]"`, served over TLS (ADR 0049): whether it is.
+    fn dependency_at(
+        &mut self,
+        at: &Expr,
+        example: &str,
+        tls: bool,
+    ) -> Option<(String, u16, bool)> {
+        let text = match &at.kind {
             ExprKind::Str(parts) => match parts.as_slice() {
-                [StrPart::Lit(s)] => s.rsplit_once(':').and_then(|(h, p)| {
-                    let port = p.parse::<u16>().ok().filter(|p| *p > 0)?;
-                    (!h.is_empty()).then(|| (h.to_string(), port))
-                }),
+                [StrPart::Lit(s)] => Some(s.as_str()),
                 _ => None,
             },
             _ => None,
         };
-        if parsed.is_none() {
-            self.error(
-                at.span.clone(),
-                format!(
-                    "the service reaches a dependency at `\"<host>:<port>\"`, such as `{example}`"
-                ),
-            );
+        let host_port = |s: &str, default: Option<u16>| {
+            let (h, p) = match s.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().ok().filter(|p| *p > 0)?),
+                None => (s, default?),
+            };
+            (!h.is_empty() && !h.contains('/')).then(|| (h.to_string(), p))
+        };
+        let parsed = text.and_then(|s| match s.strip_prefix("https://") {
+            Some(rest) => host_port(rest.strip_suffix('/').unwrap_or(rest), Some(443))
+                .map(|(h, p)| (h, p, true)),
+            None => host_port(s, None).map(|(h, p)| (h, p, false)),
+        });
+        match parsed {
+            Some((_, _, true)) if !tls => {
+                self.error(
+                    at.span.clone(),
+                    format!(
+                        "a dependency run from its image is reached at `\"<host>:<port>\"`, such as `{example}`; only an imitation is served at an `https://` address (ADR 0049)"
+                    ),
+                );
+                None
+            }
+            Some(p) => Some(p),
+            None => {
+                let https = if tls {
+                    " or `\"https://<host>\"`, served over TLS"
+                } else {
+                    ""
+                };
+                self.error(
+                    at.span.clone(),
+                    format!(
+                        "the service reaches a dependency at `\"<host>:<port>\"`{https}, such as `{example}`"
+                    ),
+                );
+                None
+            }
         }
-        parsed
     }
 
     /// Checks a dependency run from its own image (ADR 0045): the image, the address, the entries that say
@@ -3751,7 +3861,9 @@ impl Checker {
         if image.as_deref() == Some("") {
             self.error(d.name.span.clone(), "the image cannot be empty");
         }
-        let at = self.dependency_at(&d.at, "\"dynamodb.test:8000\"");
+        let at = self
+            .dependency_at(&d.at, "\"dynamodb.test:8000\"", false)
+            .map(|(host, port, _)| (host, port));
         let mut config = ServiceConfig::new(&name.name);
         self.runs_entries(entries, &mut config, "dependency");
         let setup = setup.map(|s| {
@@ -3917,7 +4029,9 @@ impl Checker {
                     Type::Function => {
                         "a service on `lambda`, by its name, such as `loyalty`".to_string()
                     }
-                    Type::Resource(kind) => format!("a {kind} of this dependency, by its name"),
+                    Type::Resource(kinds) => {
+                        format!("a {} of this dependency, by its name", kinds.join(" or "))
+                    }
                     _ => "text, without `{…}`".to_string(),
                 };
                 self.error(line.value.span.clone(), format!("`{key}` is {want}"));
@@ -4518,6 +4632,8 @@ impl Checker {
     ) -> Option<(RequestDef, Vec<(String, Shape)>)> {
         let target = &r.service.name;
         match (&r.port, self.ports_of(target)) {
+            // An entry point of an imitated dependency, such as an API of a gateway (ADR 0048).
+            (Some(port), _) if self.is_entry_point(target, &port.name) => {}
             // A dependency run from an image has one address, and its name is the entry point (ADR 0045).
             (None, _) if self.run_names.contains(target) => {}
             (None, _) => self.error(

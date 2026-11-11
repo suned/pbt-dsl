@@ -1,0 +1,19 @@
+type Query {
+  "The topics the caller follows."
+  follows: [String!]!
+}
+
+type Mutation {
+  "Follows a topic. Only a user whose email is verified may."
+  follow(topic: String!): Boolean
+}
+
+type Notice {
+  topic: String!
+  text: String!
+}
+
+type Subscription {
+  "Every notice on a topic the subscriber follows."
+  noticePosted: Notice
+}

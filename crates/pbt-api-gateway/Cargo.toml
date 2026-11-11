@@ -1,0 +1,11 @@
+[package]
+name = "pbt-api-gateway"
+description = "Amazon API Gateway in front of Lambda functions, imitated against pbt-imitation, with pbt-lambda's payload formats (ADR 0048)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pbt-imitation = { path = "../pbt-imitation" }
+pbt-lambda = { path = "../pbt-lambda" }
+serde_json = { version = "1", features = ["preserve_order"] }

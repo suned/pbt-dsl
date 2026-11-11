@@ -109,6 +109,10 @@ fn failure(
                 line.push_str(&format!(" ({})", d.departures.join(", ")));
             }
         }
+        // So does an operation whose choices departed, such as a forged token's defect (ADR 0049).
+        if !call.departures.is_empty() {
+            line.push_str(&format!(" ({})", call.departures.join(", ")));
+        }
         // So does a request to a function that started a new execution environment first (ADR 0043).
         if call.new_environment {
             line.push_str(&format!(" ({})", pbt_dsl::NEW_ENVIRONMENT));

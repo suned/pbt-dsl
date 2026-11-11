@@ -834,6 +834,16 @@ fn subscription_mistakes() {
             "rooms.pbt:164:20: error: `do graphql close` ends a subscription, but this is text",
         ),
         (
+            "  do graphql close s\n",
+            "  do graphql disconnect s\n  expect response with data null\n",
+            "rooms.pbt:165:3: error: `do graphql disconnect` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+        ),
+        (
+            "action unsubscribe(s from subscriptions) {\n  do graphql close s",
+            "action unsubscribe(s from room_ids) {\n  do graphql disconnect s",
+            "rooms.pbt:164:25: error: `do graphql disconnect` ends a subscription, but this is text",
+        ),
+        (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with dta {"messageChanged": {"id": id, "text": body}}"#,
             "rooms.pbt:103:43: error: `dta` is not a field of an event; its fields are `data` and `errors`",
@@ -900,6 +910,27 @@ fn fulfilment_first_lines(from: &str, to: &str) -> Vec<String> {
         .collect()
 }
 
+/// An imitation at an `https://` address is served over TLS, on port 443 unless the address gives one
+/// (ADR 0049).
+#[test]
+fn an_imitation_may_be_at_an_https_address() {
+    for (at, port) in [
+        ("https://sqs.eu-west-1.amazonaws.com", 443),
+        ("https://sqs.eu-west-1.amazonaws.com/", 443),
+        ("https://sqs.test:8443", 8443),
+    ] {
+        let src = FULFILMENT.replacen("\"sqs.test:80\"", &format!("\"{at}\""), 1);
+        let spec = Spec::parse("fulfilment.pbt", &src).unwrap();
+        let d = &spec.dependencies()[0];
+        assert!(d.tls, "{at}");
+        assert_eq!(d.port, port, "{at}");
+        assert!(spec.uses_tls());
+    }
+    let spec = Spec::parse("fulfilment.pbt", FULFILMENT).unwrap();
+    assert!(!spec.dependencies()[0].tls);
+    assert!(!spec.uses_tls());
+}
+
 #[test]
 fn dependency_mistakes() {
     Spec::parse("fulfilment.pbt", FULFILMENT).unwrap();
@@ -908,12 +939,22 @@ fn dependency_mistakes() {
         (
             "imitate sqs at",
             "imitate sns at",
-            "fulfilment.pbt:23:11: error: unknown imitation `sns`; the imitations are `sqs`, `eventbridge`",
+            "fulfilment.pbt:23:11: error: unknown imitation `sns`; the imitations are `sqs`, `eventbridge`, `cognito`, `api_gateway`",
         ),
         (
             "imitate sqs at \"sqs.test:80\"",
             "imitate sqs at \"sqs.test\"",
-            "fulfilment.pbt:23:18: error: the service reaches a dependency at `\"<host>:<port>\"`, such as `\"sqs.test:80\"`",
+            "fulfilment.pbt:23:18: error: the service reaches a dependency at `\"<host>:<port>\"` or `\"https://<host>\"`, served over TLS, such as `\"sqs.test:80\"`",
+        ),
+        (
+            "imitate sqs at \"sqs.test:80\"",
+            "imitate sqs at \"http://sqs.test:80\"",
+            "fulfilment.pbt:23:18: error: the service reaches a dependency at `\"<host>:<port>\"` or `\"https://<host>\"`, served over TLS, such as `\"sqs.test:80\"`",
+        ),
+        (
+            "imitate sqs at \"sqs.test:80\"",
+            "imitate sqs at \"https://sqs.test/queues\"",
+            "fulfilment.pbt:23:18: error: the service reaches a dependency at `\"<host>:<port>\"` or `\"https://<host>\"`, served over TLS, such as `\"sqs.test:80\"`",
         ),
         (
             "    visibility_timeout = 30s",
@@ -1217,6 +1258,11 @@ fn run_dependency_mistakes() {
             "at \"dynamodb.test:8000\"",
             "at \"dynamodb.test\"",
             "notes.pbt:24:106: error: the service reaches a dependency at `\"<host>:<port>\"`, such as `\"dynamodb.test:8000\"`",
+        ),
+        (
+            "at \"dynamodb.test:8000\"",
+            "at \"https://dynamodb.test\"",
+            "notes.pbt:24:106: error: a dependency run from its image is reached at `\"<host>:<port>\"`, such as `\"dynamodb.test:8000\"`; only an imitation is served at an `https://` address (ADR 0049)",
         ),
         (
             "  command = [\"java\"",

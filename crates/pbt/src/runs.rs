@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use pbt_dsl::{Names, RunDef, SetupDef, Spec};
 use serde_json::Value as Json;
 
-use crate::setup::{SetupError, VmImage, VmPlace, host_workdir, merged_env, vm_image};
+use crate::setup::{SetupError, VmImage, VmPlace, host_workdir, merged_env, trust_node, vm_image};
 
 /// Where a setup that runs in a VM writes its outputs.
 const OUTPUTS_IN_VM: &str = "/pbt/outputs.json";
@@ -117,11 +117,17 @@ pub(crate) fn start(
                     .clone()
                     .unwrap_or(image.image.working_dir.clone()),
             ),
-            env: merged_env(&image.image.env, run.config.env(&names)),
+            env: {
+                let set = run.config.env(&names);
+                let mut env = merged_env(&image.image.env, set.clone());
+                trust_node(&mut env, place, &set);
+                env
+            },
             ports: vec![run.port],
             ready_timeout: run.config.ready_timeout,
             memory_limit: run.config.memory_limit,
             function: None,
+            trust: place.trust.clone(),
         };
         eprintln!("{name}: starting the dependency");
         prepared.push((run.clone(), start, image));
@@ -233,6 +239,7 @@ fn in_vm(
         ));
     }
     let mut env = merged_env(&image.image.env, setup.config.env(&names));
+    trust_node(&mut env, place, &setup.config.env(&names));
     env.push(format!("PBT_OUTPUTS={OUTPUTS_IN_VM}"));
     let run = pbt_vm::Start {
         argv,
@@ -248,6 +255,7 @@ fn in_vm(
         ready_timeout: setup.config.ready_timeout,
         memory_limit: setup.config.memory_limit,
         function: None,
+        trust: place.trust.clone(),
     };
     let ran = pbt_vm::Vm::run_once(
         &image.config,

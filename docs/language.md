@@ -692,11 +692,17 @@ action unsubscribe(s from subscriptions) {
   response, so the action has only effect lines and `afterwards` lines. The subscription's connection stays
   open, so that anything the service still sends on it is seen. Closing a subscription that has ended does
   nothing.
+- **`do graphql disconnect <handle>`** takes its place too, as a client that goes away: it closes the
+  subscription's WebSocket, with the close code `1001` and without `complete`, and nothing more is read
+  from it. A service on `server` sees its socket close; behind an imitated gateway, what follows is the
+  gateway's (see [API Gateway](#api-gateway))
+  ([ADR 0048](adr/0048-imitate-api-gateway-in-front-of-lambda-functions.md)).
 - **On the wire**: each subscription has a connection of its own: an HTTP upgrade to a WebSocket with the
   subprotocol `graphql-transport-ws`, with the request's `headers`, then `connection_init` with `init`,
   then, once the service acknowledges the connection, `subscribe` with the document and `variables`. A
   `ping` is answered with a `pong`. An upgrade the service refuses, or a WebSocket it closes, ends the
-  subscription with one error that says so, with the HTTP status or the close code as its `code`.
+  subscription with one error that says so, with the HTTP status or the close code as its `code`. A
+  `connection_ack` that has not come by the opening's `within` refuses it, with one error that says so.
 - **Shrinking.** When the step that opened a subscription is deleted, its handle never enters the state,
   so later lines do not expect its events and an action that would draw it is not chosen.
 
@@ -932,12 +938,31 @@ action placement(m from one of placed_order) {
 - **`dependency <name> { imitate <imitation> at "<host>:<port>" … }`** declares a dependency and the
   imitation that plays it. Its other lines are the imitation's settings, `<setting> = <value>`, and its
   resources, `<kind> <name> { <setting> = <value> … }`, or `<kind> <name>` for one without settings; each
-  value is a literal of the setting's type.
+  value is a literal of the setting's type. A string interpolates here as anywhere, so a literal brace is
+  written `\{` or `\}`, as in a route's `key = "ANY /\{proxy+\}"`, or the string is written `"""…"""`.
   `pbt check` reports a kind or a setting the imitation does not have.
+- **`at "https://<host>[:<port>]"`**, on port 443 unless it gives one, serves the imitation over TLS
+  (ADR 0049), so that a service reaches it at the address it would use against the real infrastructure,
+  such as `"https://sqs.eu-west-1.amazonaws.com"`, without a change. The framework makes a certificate
+  authority for each run, and a certificate for the host, valid from 2000 to 2100 whatever the clock says.
+  Before anything in a VM starts, the authority's certificate is added to each system bundle the image has
+  (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`), which
+  Go, OpenSSL, curl and Python read, and written to `/pbt/ca.pem`, which `NODE_EXTRA_CA_CERTS` names
+  unless the service's `env` sets it. Runtimes with stores of their own, such as the JVM's, are not given
+  it. A TLS handshake the service refuses is reported as a failure of the imitation's. Without isolation
+  the name would be the real host's, so such a specification needs VMs. A dependency run from its image is
+  reached at `"<host>:<port>"` only.
+- **Entry points.** Some kinds of resource are entry points, such as a gateway's APIs (ADR 0048): a
+  request line reaches one as `to <dependency>.<resource>`, and `{<dependency>.<resource>}` in another
+  service's `command` or `env` stands for its address: in a VM, the resource's name under the host after
+  `at`, at its port (`public.execute-api.test:80`); without isolation, a host port of its own. An
+  imitation at an `https://` address serves its entry points over TLS too, with a certificate for
+  `*.<host>` as well as its host, so that a function reaches `"https://{gateway.ws}"`; the
+  specification's own request lines reach it in plain HTTP.
 - **`{<dependency>}`** in `command` and `env` stands for the address the service reaches it at: in a VM,
-  the one after `at`, whose connections the VM's network passes to the imitation; without isolation, the
-  host port the imitation listens on. An imitation runs on the host, so `pbt run --no-isolation` runs a
-  specification with one.
+  the one after `at`, as `<host>:<port>`, whose connections the VM's network passes to the imitation;
+  without isolation, the host port the imitation listens on. An imitation runs on the host, so
+  `pbt run --no-isolation` runs a specification with one, unless it is at an `https://` address.
 - **`do <imitation> <operation> … to|from <dependency>.<resource> [with <field> <value>, …]`** is an
   action's stimulus. The operation, its head, its fields and the word before the resource are the
   imitation's: `to` a destination, `from` a source. A value in the head is an argument, or `new <name>` for
@@ -1071,6 +1096,207 @@ declared, fails on its own, listed in `Entries` with its `ErrorCode`. Routing's 
 waits for a later step, in which order the events routed together reach their targets, and whether a target
 gets an event twice. Scheduled rules, other targets, a target's retry policy and dead-letter queue,
 archives and faults are not imitated.
+
+### API Gateway
+
+`imitate api_gateway` is Amazon API Gateway in front of Lambda functions
+([ADR 0048](adr/0048-imitate-api-gateway-in-front-of-lambda-functions.md)). Its APIs are entry points, and
+their routes, authorizers and gateway responses are written as the deployment declares them, each naming
+its API.
+
+```text
+dependency gateway {
+  imitate api_gateway at "execute-api.test:80"
+  rest_api public
+
+  route proxy {
+    api = public
+    key = "ANY /\{proxy+\}"
+    function = echo
+  }
+
+  route preflight {
+    api = public
+    key = "OPTIONS /\{proxy+\}"
+    mock_status = 204
+    response_headers = {"Access-Control-Allow-Origin": "*"}
+  }
+
+  gateway_response cors {
+    api = public
+    type = "DEFAULT_4XX"
+    headers = {"Access-Control-Allow-Origin": "*"}
+  }
+
+  authorizer users {
+    api = public
+    type = "cognito_user_pools"
+    user_pool = cognito.users
+  }
+
+  route me {
+    api = public
+    key = "GET /me"
+    function = echo
+    authorizer = users
+  }
+
+  websocket_api ws
+
+  route connect {
+    api = ws
+    key = "$connect"
+    function = socket
+  }
+
+  route messages {
+    api = ws
+    key = "$default"
+    function = socket
+  }
+}
+```
+
+| | |
+|---|---|
+| Settings | `region` (`"eu-west-1"`), `account` (`"000000000000"`) |
+| Resource `rest_api` | an entry point; `stage` (`"default"`) |
+| Resource `http_api` | an entry point; `stage` (`"$default"`) |
+| Resource `websocket_api` | an entry point; `stage` (`"default"`); `route_selection`, a field of a message's JSON body, `"$request.body.<field>"` (`"$request.body.action"`) |
+| Resource `route` | `api`, a `rest_api`, `http_api` or `websocket_api` of the dependency (required); `key` (required): on a REST or HTTP API `"<METHOD> <path>"` with `ANY`, `{<name>}` and a last `{<name>+}`, and on an HTTP API also `"$default"`, which takes what no other route does; on a WebSocket API `"$connect"`, `"$disconnect"`, `"$default"` or a value of the route selection expression; either `function`, a service on `lambda`, which it invokes through a Lambda proxy integration, or, on a REST API, `mock_status`, which it answers itself, with `response_headers` and no body; `timeout` (`29s`, between `50ms` and `29s`, or `30s` on an HTTP API); `respond` (`false`), on a WebSocket API's message route, whether the function's result is sent to the client; `authorizer`, an authorizer of the route's REST or HTTP API, which a request passes first |
+| Resource `authorizer` | `api`, a `rest_api` or `http_api` (required); `type`, `"cognito_user_pools"` on a REST API and `"jwt"` on an HTTP API (required); `user_pool`, a pool of an imitated Cognito, as `cognito.users` (required); `header`, where the token is (`"Authorization"`) |
+| Resource `gateway_response` | `api`, a `rest_api` (required); `type`, one of `"DEFAULT_4XX"`, `"DEFAULT_5XX"`, `"MISSING_AUTHENTICATION_TOKEN"`, `"UNAUTHORIZED"`, `"INTEGRATION_TIMEOUT"` and `"INTEGRATION_FAILURE"` (required); `headers`, added to the gateway's own answers of that type, or of that class for a `DEFAULT_` type |
+| Choice points | `disconnect`, when a client goes away or a function deletes its connection: `$disconnect` invoked, or not; and through each function, its platform's own |
+
+A request line's path is the path on the API's own domain, without the stage, as a client sees it behind a
+custom domain. The route a request takes follows API Gateway's precedence: the most specific path, a
+segment written out before a parameter and a parameter before a greedy one, then its route for the method,
+or else for `ANY`. A route's function is invoked through its platform, as through a function URL: in one
+environment, a new one first if the step draws it, within the function's `timeout`. It is reached by the
+route alone, without a `url` or an `event_source`.
+
+A REST API invokes it with payload format 1.0: `resource`, `path`, `httpMethod`, `headers` with the names
+as the client sent them and a repeated header's last value, `multiValueHeaders`, `queryStringParameters`
+and `multiValueQueryStringParameters`, `pathParameters`, `stageVariables` (`null`), `requestContext` with
+the resource path, method, stage, a request id, the domain the client used and `identity.sourceIp`, `body`,
+and `isBase64Encoded` (`false`). Its answer is the response's `statusCode`, `headers` and
+`multiValueHeaders`, and `body`, with `Content-Type: application/json` unless the response sets one. The
+gateway answers on its own, with the headers of the API's gateway responses: `403` `{"message": "Missing
+Authentication Token"}` for a path no route takes; `502` `{"message": "Internal server error"}` for a
+response that is not a JSON object with an integer `statusCode` and a text `body`, and for a function error
+or timeout; `504` `{"message": "Endpoint request timed out"}` when the route's timeout passes first, while
+the function goes on until its own.
+
+A route with an `authorizer` takes the token from its header, as it is, and the gateway asks the user pool
+to check it, as `do cognito check` does, with `token_use` `"id"`. A request without one, or with one the
+pool does not accept, is answered `401` `{"message": "Unauthorized"}`, with the headers of the API's
+`UNAUTHORIZED` or `DEFAULT_4XX` gateway response, and the function is not invoked. A token it accepts gives
+its claims in `requestContext.authorizer.claims`, each as text: `true` as `"true"`, a list such as
+`cognito:groups` joined with commas, and `exp` and `iat` as Java writes a date, `Tue Jan 01 00:00:00 UTC
+2030`.
+
+An HTTP API invokes its function with payload format 2.0, as a function URL does, with `routeKey` and
+`requestContext.routeKey` the route's key, `pathParameters`, and its `stage` and `apiId`, and reads the
+response as a function URL's is read: a response that is JSON without a `statusCode` is answered `200`
+with the JSON as its body. It answers on its own, as `{"message": …}`: `404` `Not Found` for a path no
+route takes, `500` `Internal Server Error` for a response it cannot read or a function error, and `503`
+`Service Unavailable` past the route's timeout. A `jwt` authorizer takes the token from its header, with or
+without `Bearer `, and accepts an ID token or an access token the pool accepts, as `do cognito check` does
+with `token_use` `"any"`; it refuses others with `401` `{"message": "Unauthorized"}`. A token it accepts
+gives its claims in `requestContext.authorizer.jwt.claims`, each as text, a number as it is written and a
+list as `[a b]`, and an access token's `scope` in `requestContext.authorizer.jwt.scopes`.
+
+A WebSocket API holds each client's WebSocket. A subscription opened `to gateway.ws` upgrades to one, and
+the gateway invokes `$connect` with the upgrade's headers and query; the upgrade is accepted, with the
+headers the function's response gives, such as the `Sec-WebSocket-Protocol` it chose, when its `statusCode`
+is `2xx` or it gives none, and refused with its status otherwise, `502` on a function error and `504` past
+the route's timeout. Each message invokes the route whose key is the value of the route selection
+expression's field, or `$default`, with `requestContext`'s `routeKey`, `eventType`, `connectionId`,
+`messageId`, `domainName`, `stage`, `apiId`, `requestId` and `connectedAt`, `body` and `isBase64Encoded`;
+a message no route takes is answered `{"message": "Forbidden", …}`. The function's result is sent to the
+client only on a route with `respond`; a function error or timeout always is, as
+`{"message": "Internal server error", "connectionId": …, "requestId": …}`. A client receives what any
+function posts through the **Management API**, at the API's own address (`"http://{gateway.ws}"`), on
+`/@connections/<id>` with or without the stage before it: `POST` sends its body as one message, `GET`
+describes the connection, and `DELETE` closes it. A connection that is not open answers `410` with
+`x-amzn-ErrorType: GoneException`. Credentials are not checked.
+
+A client that goes away, with `do graphql disconnect`, a connection a function deletes, and one the gateway
+closes, after 10 minutes without a message or 2 hours open on the service's clock, or for a message over
+128 KB, ends the connection, and `$disconnect` is invoked with `disconnectStatusCode` and
+`disconnectReason`, or not: that is the `disconnect` choice, 0 being invoked, which the step that
+disconnects draws, and which a report shows as `(no $disconnect)` on its line. The step ends once every
+invocation the gateway made is done. A WebSocket API has no Cognito authorizer, as on AWS, and API
+Gateway's control plane is outside what is imitated.
+
+### Cognito
+
+`imitate cognito` is Amazon Cognito user pools and their app clients
+([ADR 0049](adr/0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md)). It is usually put at
+AWS's own address, served over TLS, so that a service that builds a pool's issuer from its id, as
+`aws-jwt-verify` does, finds the keys there without a change.
+
+```text
+dependency cognito {
+  imitate cognito at "https://cognito-idp.eu-west-1.amazonaws.com"
+
+  user_pool users {
+    id = "eu-west-1_notices"
+  }
+
+  client app {
+    pool = users
+    id = "notices-app"
+    auth_flows = ["user_password"]
+  }
+}
+```
+
+| | |
+|---|---|
+| Settings | `region` (`"eu-west-1"`), `account` (`"000000000000"`) |
+| Resource `user_pool` | `id` (`"<region>_<name>"`): `<region>_` and letters and digits |
+| Resource `client` | `pool`, a user pool of the dependency (required); `id` (the resource's name); `auth_flows`, among `"user_password"`, `"admin_user_password"`, `"custom_auth"` and `"refresh_token"` (all four; [ADR 0050](adr/0050-let-a-cognito-client-allow-the-admin-password-flow.md)); `id_token_validity` and `access_token_validity` (`1h`), `refresh_token_validity` (`720h`) |
+| `do cognito create_user to <dependency>.<pool> with username <text>[, password <text>][, attributes <object>][, groups <list>]` | an administrator creates a user with a permanent password; result fields `created`, false when the username is taken, and `sub` |
+| `do cognito sign_in to <dependency>.<client> with username <text>, password <text>` | the app signs a user in with `USER_PASSWORD_AUTH`; result fields `signed_in`, `id_token`, `access_token` and `refresh_token` (`null` unless signed in), and `challenges` |
+| `do cognito refresh to <dependency>.<client> with token <text>` | the app uses a refresh token; the same result fields, with no new refresh token, as Cognito gives none |
+| `do cognito sign_out to <dependency>.<pool> with token <text>` | the user of an access token signs out everywhere: their refresh tokens stop working, but tokens already issued verify until they expire |
+| `do cognito forge from <dependency>.<pool> with token <text>` | result field `token`: a token the pool issued, with one defect the test case chooses (below) |
+| `do cognito check to <dependency>.<pool> with token <text>[, token_use <text>]` | result fields `accepted` and `claims`: whether the pool accepts the token as one of its `token_use` tokens (`"id"`), signed with its keys, issued by it to one of its clients and not expired, as an API Gateway authorizer asks it |
+| `expect cognito create_user to <dependency>.<pool> [with username <text>, attributes <object>, groups <list>]` | the service created a user (`AdminCreateUser`); `attributes` are those it gave, as text |
+| `expect cognito update_user to <dependency>.<pool> [with username <text>, attributes <object>]` | the service changed a user's attributes (`AdminUpdateUserAttributes`): those it gave |
+| `expect cognito delete_user to <dependency>.<pool> [with username <text>]` | the service deleted a user (`AdminDeleteUser`) |
+| `expect cognito sign_out to <dependency>.<pool> [with username <text>]` | the service signed a user out everywhere (`GlobalSignOut`, `AdminUserGlobalSignOut`) |
+| `cognito.<pool>` | the pool's users, in the order they were created, each `{"username": …, "sub": …, "attributes": …, "groups": …, "enabled": …}` |
+
+A pool's tokens are signed with RS256, by two keys, one for ID tokens and one for access tokens, made from
+the pool's id so that a replay signs the same, and served at `GET /<pool id>/.well-known/jwks.json`, with
+the pool's `openid-configuration` beside them. Their issuer is `<address after at>/<pool id>`, and their
+times are the service's clock. An ID token has `sub`, `aud` (the client's id), `iss`, `token_use` `"id"`,
+`cognito:username`, `auth_time`, `iat`, `exp`, `jti`, `origin_jti`, `cognito:groups` when the user has
+groups, and the user's attributes, `email_verified` and `phone_number_verified` as booleans and the rest as
+text; an access token has `client_id`, `scope`, `username` and `token_use` `"access"`. A `sub` is made from
+the order in which the pool's users were created.
+
+`forge`'s defect is the choice point `defect`, which shrinks towards the first: a claim changed after
+signing (`exp` moved a day later); signed with a key the pool does not have; `alg: none`, without a
+signature; signed with HMAC, with the pool's public key in PEM as the secret; issued by another pool in the
+same region, whose keys are served at its issuer as any pool's are; expired an hour before the service's
+clock. The report names it on the step's line, such as `forge (forged: alg none)`.
+
+Services reach Cognito's API at the same address, over AWS JSON 1.1 with any credentials, as an AWS SDK
+does with no endpoint configured: `InitiateAuth` and `AdminInitiateAuth` with a password
+(`USER_PASSWORD_AUTH`, which a client allows with `"user_password"`, and `ADMIN_USER_PASSWORD_AUTH` or
+`ADMIN_NO_SRP_AUTH`, which it allows with `"admin_user_password"`; a flow it does not allow is refused with
+`InvalidParameterException`) or a
+refresh token, `RespondToAuthChallenge` and `AdminRespondToAuthChallenge` for `NEW_PASSWORD_REQUIRED`,
+`AdminCreateUser`, `AdminGetUser`, `AdminUpdateUserAttributes`, `AdminDeleteUser`, `AdminSetUserPassword`,
+`AdminAddUserToGroup`, `GetUser`, `GlobalSignOut`, `AdminUserGlobalSignOut` and `RevokeToken`. A user
+created with a temporary password must choose another before signing in; a user is found by username or by
+`sub`; errors are Cognito's, such as `NotAuthorizedException` for a wrong password or an unknown user, and
+`UsernameExistsException`. `GetUser` and `GlobalSignOut` refuse an access token whose user has signed out
+since it was issued. Any other operation, `USER_SRP_AUTH`, and custom authentication with the pool's
+triggers are outside what is imitated.
 
 ## Infrastructure run from an image
 
