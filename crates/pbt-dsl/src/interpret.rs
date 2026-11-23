@@ -2181,6 +2181,9 @@ fn match_path(
     match_text(&path.parts, actual, env, encode, true, path.rest)
 }
 
+/// What `match_effects` finds: what the lines bound and which owed lines were met, or what to report.
+type Paired = Result<(Vec<(String, Value)>, Vec<bool>), Unpaired>;
+
 /// Effect lines and effects that could not be paired, from the pairing that matches the most lines.
 struct Unpaired {
     /// The lines nothing matched, by index.
@@ -3581,10 +3584,7 @@ impl Spec {
             };
             // What earlier steps still owe may be met by what arrived in this one, and so may what this
             // step owes, seen with the state as it is after the action when that is known (ADR 0052).
-            let pair = |effects: &[Observed]| -> Result<
-                Result<(Vec<(String, Value)>, Vec<bool>), Unpaired>,
-                Violation,
-            > {
+            let pair = |effects: &[Observed]| -> Result<Paired, Violation> {
                 let defs = &self.program.randoms;
                 let mut owed = Vec::new();
                 for o in &model.owed {
@@ -3639,12 +3639,16 @@ impl Spec {
                 && u.lines.is_empty()
                 && step_calls.more_to_come
             {
-                let (kept, leftover): (Vec<(usize, &Observed)>, Vec<(usize, &Observed)>) = seen
-                    .iter()
-                    .enumerate()
-                    .partition(|(j, _)| !u.unaccounted_at.contains(j));
-                let kept: Vec<Observed> = kept.into_iter().map(|(_, o)| o.clone()).collect();
-                step_calls.carried = Some(leftover.into_iter().map(|(_, o)| o.clone()).collect());
+                let mut kept = Vec::new();
+                let mut leftover = Vec::new();
+                for (j, o) in seen.iter().enumerate() {
+                    if u.unaccounted_at.contains(&j) {
+                        leftover.push(o.clone());
+                    } else {
+                        kept.push(o.clone());
+                    }
+                }
+                step_calls.carried = Some(leftover);
                 paired = pair(&kept)?;
             }
             match paired {
