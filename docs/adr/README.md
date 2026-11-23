@@ -57,7 +57,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0018](0018-favour-boundary-values-when-generating-integers.md) | Favour boundary values when generating integers | Accepted |
 | [0019](0019-check-invariants-after-every-action.md) | Check invariants after every action | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0020](0020-time-in-the-dsl.md) | Time in the DSL | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md) |
-| [0021](0021-effects-in-the-dsl.md) | Effects in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
+| [0021](0021-effects-in-the-dsl.md) | Effects in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md), [0031](0031-imitated-dependencies-in-the-dsl.md) |
 | [0022](0022-pin-test-cases-in-the-specification.md) | Pin test cases in the specification | Proposed |
 | [0023](0023-draw-one-of-in-the-order-values-entered-the-state.md) | Draw `one of` in the order values entered the state | Accepted |
 | [0024](0024-lower-a-choice-by-binary-search-while-shrinking.md) | Lower a choice by binary search while shrinking | Accepted |
@@ -66,17 +66,17 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0027](0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md) | Specify eventual consistency as safety before settling and convergence after | Proposed |
 | [0028](0028-generate-structured-and-invalid-input.md) | Generate structured and invalid input | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0029](0029-shrink-structured-values-by-zeroing-and-realigning-spans.md) | Shrink structured values by zeroing and realigning spans | Accepted |
-| [0030](0030-resources-in-the-dsl.md) | Resources in the DSL | Accepted |
-| [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Proposed |
+| [0030](0030-resources-in-the-dsl.md) | Resources in the DSL | Accepted; amended by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) |
+| [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Accepted |
 | [0032](0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) | Declare a protocol's request form, fields and settings as data | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0033](0033-graphql-in-the-dsl.md) | GraphQL in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
-| [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md), [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md) |
+| [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md) (superseded by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md)), [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0035](0035-give-a-protocol-s-settings-in-the-service-block-for-a-port.md) | Give a protocol's settings in the service block, for a port | Proposed |
-| [0036](0036-check-events-after-their-action-while-later-actions-run.md) | Check events after their action, while later actions run | Accepted |
+| [0036](0036-check-events-after-their-action-while-later-actions-run.md) | Check events after their action, while later actions run | Superseded by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) |
 | [0037](0037-imitate-infrastructure-through-an-interface-users-can-implement.md) | Imitate infrastructure through an interface users can implement | Accepted; amended by [0038](0038-imitated-infrastructure-in-the-dsl.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md) |
 | [0038](0038-imitated-infrastructure-in-the-dsl.md) | Imitated infrastructure in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md) |
 | [0039](0039-mark-an-action-s-stimulus-with-do.md) | Mark an action's stimulus with `do` | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
-| [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted; amended by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) |
+| [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted; amended by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md), [0031](0031-imitated-dependencies-in-the-dsl.md), [0052](0052-expect-what-must-happen-later-with-eventually.md) |
 | [0041](0041-run-several-services-together.md) | Run several services together | Accepted |
 | [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md) | Write a condition on a matched value beside its `any` | Accepted |
 | [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) | Run every service on a platform, and add AWS Lambda | Accepted; amended by [0044](0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md) |
@@ -88,3 +88,5 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0049](0049-imitate-cognito-user-pools-and-serve-imitations-over-tls.md) | Imitate Cognito user pools, and serve imitations over TLS | Accepted |
 | [0050](0050-let-a-cognito-client-allow-the-admin-password-flow.md) | Let a Cognito client allow the admin password flow | Accepted |
 | [0051](0051-interpolate-strings-the-same-way-everywhere.md) | Interpolate strings the same way everywhere | Accepted |
+| [0052](0052-expect-what-must-happen-later-with-eventually.md) | Expect what must happen later with eventually | Accepted |
+| [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) | Wait out every effect line's bound before the next step | Accepted |

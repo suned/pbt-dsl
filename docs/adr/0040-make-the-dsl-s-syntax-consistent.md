@@ -1,6 +1,6 @@
 # 0040. Make the DSL's syntax consistent
 
-- **Status:** Accepted; `where` after the `any` it constrains, by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md)
+- **Status:** Accepted; `where` after the `any` it constrains, by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md); `answered with` on effect lines, by [0031](0031-imitated-dependencies-in-the-dsl.md); `eventually` before an `expect` line, by [0052](0052-expect-what-must-happen-later-with-eventually.md)
 - **Date:** 2026-11-04
 - **Deciders:** project owner
 - **Related:** [0012](0012-syntax-of-the-dsl-version-1.md),

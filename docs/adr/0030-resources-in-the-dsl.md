@@ -1,6 +1,6 @@
 # 0030. Resources in the DSL
 
-- **Status:** Accepted
+- **Status:** Accepted; a step lasts until every effect line's bound has passed, by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md)
 - **Date:** 2026-10-29
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),

@@ -237,10 +237,11 @@ starting points, not recommendations.
 - **Functions for providers' protocols.** A specification of a third-party API used as a fake
   ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)) needs computations the model
   language does not have, such as an HMAC signature over a webhook's body. Which functions, and whether
-  they are built in or come with an adapter. ADR 0031 proposes `json` and `hmac_sha256`, built in.
+  they are built in or come with an adapter. ADR 0031 adds `json` and `hmac_sha256`, built in.
 - **Bounding the number of calls.** A service that retries a failed call to a dependency without limit
-  passes ADR 0031's call lines, which match every call with the same arguments. Whether a line can bound
-  how many calls it matches.
+  passes an effect line for the call, since a call and its retries after failed attempts are one effect
+  ([ADR 0040](adr/0040-make-the-dsl-s-syntax-consistent.md)). Whether a line can bound how many attempts
+  it allows.
 - **Checking a third-party specification against a sandbox.** A specification of a third-party API
   (ADR 0017) can drift from the provider. Running it against the provider's sandbox or paper-trading
   account would check what the sandbox does, with the cost of network access, credentials and a state
@@ -321,16 +322,6 @@ starting points, not recommendations.
   use `a` and `b` differently, and then the specification does not say which file is which. Undecided:
   whether `pbt check` reports such lines, or a run reports a pairing that is not the only one, or the
   ambiguity is allowed.
-- **Answers to the service's requests.** [ADR 0021](adr/0021-effects-in-the-dsl.md) answers every HTTP
-  request a service sends with `204 No Content`. A service that needs a real answer (an id from a payment
-  service) needs one the specification states, or one an imitated dependency computes
-  ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)). Related: checking the headers of
-  those requests, and several requests on one connection. ADR 0017 proposes faults (a timeout, a `5xx`, a
-  refused connection, a request applied and its answer lost) as choices within what an imitated
-  dependency allows, and webhooks and stream events as actions the dependency starts.
-  [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md) proposes the syntax: a `dependency` block that
-  imitates a specification of its own, the dependency's actions as effect lines with the status the
-  service got, `fault` lines, and a `headers` field.
 - **Values that depend on the state.** The language has no conditional expression, so a value that is
   `null` or an object depending on the state needs a rule for each case, and several such values need a
   rule for each combination: two aliased GraphQL fields that may each be `null` need four
@@ -344,13 +335,9 @@ starting points, not recommendations.
   a line of the action. A service that writes logs or caches as a matter of course needs a line in every
   action, unless the specification can allow such effects once for the service (`/var/log/...`). For
   requests the service sends, ADR 0017 proposes declaring a destination as ignored (analytics, logging):
-  answered and never checked. Files are still open.
-- **Late effects other than events.** [ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)
-  checks a subscription's events in windows that stay open while later actions run, so an extra event that
-  comes just after its action is still caught at that action. Other effect lines with a bound keep
-  [ADR 0030](adr/0030-resources-in-the-dsl.md)'s rule: the action ends once they have matched, so an
-  outbound call made, or a file written, just after the action is judged by the next action, or not at all
-  after the last. Whether they should get windows too, and how a file's window would be polled, is open.
+  answered and never checked. Not in a `dependency` block, which declares what plays a dependency and how
+  it fails ([ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md), rejects that); where
+  instead is undecided, as is everything for files.
 - **CPU time.** [ADR 0030](adr/0030-resources-in-the-dsl.md) bounds the time a request takes and the
   memory a service may hold, not the CPU time it uses, totals over a run, or the number of CPUs it is
   given.
@@ -406,8 +393,10 @@ starting points, not recommendations.
   them out of its slice, written so that `fulfilment`'s specification does not change when they come.
   Undecided: which faults are drawn, what an unanswered call costs in real time, whether and how a
   specification assumes some away (a service with no timeout on its calls cannot survive a call never
-  answered), and whether this is one record with [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)'s
-  `fault` lines for imitated dependencies. `fulfilment`'s `delete-before-send`, `failed-entries-ignored`
+  answered), and where a dependency imitated from its specification
+  ([ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md), which leaves its faults to this
+  record) states the error answers its contract allows. `deposits`' `retry-new-key` and
+  `analytics-blocking` need it, as `fulfilment`'s `delete-before-send`, `failed-entries-ignored`
   and `skip-seen-messages` need it.
   [ADR 0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) decides that the
   same record covers infrastructure run from an image: the framework, which carries every connection to
@@ -503,6 +492,13 @@ starting points, not recommendations.
   None of `shop`'s bugs needs this. A bug that only such a line catches would decide it, such as a
   checkout that asks inventory for the price twice for each order, or one that does not pass on a header
   payments ignores.
+- **A step a dependency takes on its own.** [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)
+  has a dependency imitated from its specification decide, when it is called, what it will
+  later report (a payment that will succeed or fail), and send it when pbt chooses, so every action keeps
+  its one `do` line ([ADR 0039](adr/0039-mark-an-action-s-stimulus-with-do.md)). A dependency whose later
+  changes depend on time or on each other, such as a broker that fills an order in parts, cannot decide
+  them up front. Options: a `do` line naming the dependency itself; a request by another party to the
+  dependency's API, as `do sqs send` plays another producer; or a declaration of its own beside `action`.
 
 ## Protocol adapters
 
