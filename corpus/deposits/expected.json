@@ -8,7 +8,7 @@
     },
     "duplicate-credit": {
       "description": "A succeeded event for a deposit that has already succeeded adds its amount to the balance again, so a webhook delivered twice credits the deposit twice.",
-      "violation": "response",
+      "violation": "effect",
       "minimal_case": [
         {
           "op": "create",
@@ -48,7 +48,7 @@
     },
     "late-processing": {
       "description": "A processing event sets the deposit's status to pending even when it is final, so a processing event delivered after the succeeded one moves the deposit back to pending.",
-      "violation": "response",
+      "violation": "effect",
       "minimal_case": [
         {
           "op": "create",
@@ -119,7 +119,7 @@
     },
     "retry-new-key": {
       "description": "The retry after a failed call to the provider uses a new idempotency key, so when the first call was applied and its answer lost, the provider creates a second intent and the customer is charged twice.",
-      "violation": "invariant",
+      "violation": "effect",
       "minimal_case": [
         {
           "op": "create",
@@ -176,7 +176,7 @@
     },
     "ordered-event-ids": {
       "description": "Events whose id sorts before the last one applied to the deposit are dropped as stale, which holds only while the provider issues event ids in order, as its sandbox does but its contract does not promise.",
-      "violation": "response",
+      "violation": "effect",
       "minimal_case": [
         {
           "op": "create",

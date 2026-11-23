@@ -99,6 +99,17 @@ fn item(out: &mut String, kind: &ItemKind) {
                     ));
                     block_entries(out, entries, true);
                 }
+                Plays::Spec { file, settings } => {
+                    out.push_str(&format!("  imitate {} at {}\n", expr(file), expr(&d.at)));
+                    for setting in settings {
+                        comments(out, &setting.comments, "  ");
+                        out.push_str(&format!(
+                            "  {} = {}\n",
+                            setting.name.name,
+                            text_value(&setting.value, 2)
+                        ));
+                    }
+                }
                 Plays::Run {
                     image,
                     entries,
@@ -171,6 +182,7 @@ const ENTRY_ORDER: &[&str] = &[
     "env",
     "ready_timeout",
     "memory_limit",
+    "setting",
     "platform",
 ];
 
@@ -384,6 +396,10 @@ fn statements(out: &mut String, b: &Block, indent: usize) {
                         out.push_str(&pad);
                         out.push('}');
                     }
+                    Outcome::Alternatives(blocks) => {
+                        out.push_str(&h);
+                        out.push_str(&alternatives_of(blocks, indent));
+                    }
                 }
             }
             kind => out.push_str(&statement(kind, indent)),
@@ -419,10 +435,26 @@ fn statement(kind: &StmtKind, indent: usize) -> String {
             s.push('}');
             s
         }
+        StmtKind::Alternatives(blocks) => alternatives_of(blocks, indent),
         StmtKind::When(..) | StmtKind::Otherwise(_) => {
             unreachable!("rules are laid out by `statements`")
         }
     }
+}
+
+/// `{ … } or { … }`, each block's lines indented one level more than `indent` (ADR 0031).
+fn alternatives_of(blocks: &[Block], indent: usize) -> String {
+    let mut s = String::new();
+    for (i, b) in blocks.iter().enumerate() {
+        if i > 0 {
+            s.push_str(" or ");
+        }
+        s.push_str("{\n");
+        statements(&mut s, b, indent + 2);
+        s.push_str(&" ".repeat(indent));
+        s.push('}');
+    }
+    s
 }
 
 /// One line in a `for each` block of its own.
@@ -491,6 +523,7 @@ fn service_entry(out: &mut String, e: &ServiceEntry, indent: &str) {
         | EntryKind::MemoryLimit(v) => format!("{} = {}", e.kind.word(), expr(v)),
         EntryKind::Layer { dir, at } => format!("layer {} at {}", expr(dir), expr(at)),
         EntryKind::Env { name, value } => format!("env {} = {}", name.name, expr(value)),
+        EntryKind::Setting(name) => format!("setting {}", name.name),
         EntryKind::Platform(_) => unreachable!("a platform is written as a block"),
     };
     out.push_str(&format!("{indent}{line}\n"));
@@ -533,16 +566,36 @@ fn effect(e: &Effect, indent: usize) -> String {
             method,
             path,
             destination,
-            body,
-        } => (
-            format!(
-                "expect http {} {} to {}",
-                method.name,
-                expr(path),
-                expr(destination)
-            ),
-            body.iter().map(|b| ("body", b)).collect(),
-        ),
+            from,
+            fields,
+            answered,
+        } => {
+            let mut head = format!("expect http {} {}", method.name, expr(path));
+            if let Some(d) = destination {
+                head.push_str(&format!(" to {}", expr(d)));
+            }
+            if let Some(f) = from {
+                head.push_str(&format!(" from {}", f.name));
+            }
+            let head = eventually(e, &head);
+            let mut s = line(&head, e.within.as_ref(), &named(fields), indent);
+            if !answered.is_empty() {
+                // `answered` goes on a line of its own at the head's indentation when the line breaks
+                // (ADR 0031).
+                let one = one_line("", None, &named(answered));
+                let one = format!("answered{one}");
+                if !s.contains('\n') && fits_last(indent, &format!("{s} {one}")) {
+                    s.push_str(&format!(" {one}"));
+                } else {
+                    s.push_str(&format!(
+                        "\n{}{}",
+                        " ".repeat(indent),
+                        line("answered", None, &named(answered), indent)
+                    ));
+                }
+            }
+            return with_block(e, s, indent);
+        }
         EffectKind::Connection {
             destination,
             contents,
@@ -558,7 +611,28 @@ fn effect(e: &Effect, indent: usize) -> String {
             (format!("expect end on {}", expr(handle)), named(fields))
         }
     };
-    line(&head, e.within.as_ref(), &with, indent)
+    let head = eventually(e, &head);
+    with_block(e, line(&head, e.within.as_ref(), &with, indent), indent)
+}
+
+/// An effect line's head, after `eventually` if the line has it (ADR 0052).
+fn eventually(e: &Effect, head: &str) -> String {
+    if e.eventually.is_some() {
+        format!("eventually {head}")
+    } else {
+        head.to_string()
+    }
+}
+
+/// An effect line, and the block after it, `-> { … }`, if it has one (ADR 0052).
+fn with_block(e: &Effect, mut s: String, indent: usize) -> String {
+    if let Some(b) = &e.block {
+        s.push_str(&format!("\n{}-> {{\n", " ".repeat(indent)));
+        statements(&mut s, b, indent + 2);
+        s.push_str(&" ".repeat(indent));
+        s.push('}');
+    }
+    s
 }
 
 /// A `do` or `expect` line at `indent`: its head, then `within` and the fields after `with`, each if it is
@@ -851,6 +925,8 @@ fn prec_expr(e: &Expr, min: u8) -> String {
         ExprKind::Size(n, unit) => format!("{n}{}", unit.as_str()),
         ExprKind::Index(m, k) => format!("{}[{}]", prec_expr(m, POSTFIX), expr(k)),
         ExprKind::Convert(inner, form) => format!("{}({})", form.as_str(), expr(inner)),
+        ExprKind::Json(inner) => format!("json({})", expr(inner)),
+        ExprKind::HmacSha256(key, text) => format!("hmac_sha256({}, {})", expr(key), expr(text)),
         ExprKind::Not(inner) => format!("not {}", prec_expr(inner, NOT)),
         ExprKind::Binary(op, l, r) => {
             let p = op.precedence();

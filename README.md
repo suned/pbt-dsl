@@ -195,7 +195,7 @@ corpus/              reference services with planted bugs, the framework's accep
   attachments/       blobs on disk and a webhook (Python), specified in attachments.pbt; its bugs show only in effects
   orders/            orders as nested JSON documents (Python), specified in orders.pbt; its bugs need structured input
   canvases/          canvases of pixels (Python), specified in canvases.pbt; its bugs show only in time and memory
-  deposits/          deposits paid through a payment provider with webhooks (Python); its bugs need an imitated dependency, not yet specified
+  deposits/          deposits paid through a payment provider with webhooks (Python), specified in deposits.pbt with the provider imitated from provider.pbt
   projects/          projects and tasks over GraphQL (Node, Apollo Server), specified in projects.pbt; its bugs need GraphQL's data and errors
   rooms/             chat rooms over GraphQL (Node, Apollo Server, graphql-ws), specified in rooms.pbt; its bugs show only in subscriptions
   fulfilment/        a warehouse fed by an SQS queue (Node, AWS SDK v3), specified in fulfilment.pbt; its bugs need an imitated queue

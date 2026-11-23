@@ -26,6 +26,9 @@ use crate::value::{self, Value};
 use pbt_imitation::Performed;
 use pbt_imitation::{Chooser, Instance, Refusal, Val};
 
+mod spec_imitation;
+pub(crate) use spec_imitation::SpecImitation;
+
 /// The time every test case starts at: 2030-01-01 00:00:00 UTC, in milliseconds (ADR 0020).
 pub const START: i64 = 1_893_456_000_000;
 
@@ -77,6 +80,12 @@ pub struct Call {
     /// For an action that disconnects a client from an imitation's entry point, the imitation's
     /// `disconnect` choice (ADR 0048).
     pub disconnect: u64,
+    /// For a step in which a dependency imitated from a specification sends what it owes, the
+    /// dependency's index and the obligation's number (ADR 0052).
+    pub owed: Option<(usize, usize)>,
+    /// For the block after the service's `eventually … from` line that such a step meets, its index in
+    /// the reactions (ADR 0052).
+    reaction: Option<usize>,
 }
 
 /// A delivery an imitation chose when the step was drawn (ADR 0038): the choices it made, which it makes
@@ -120,53 +129,44 @@ pub struct Model {
     /// `one of`. Generation state too: the order does not depend on the values, which may be ones the
     /// service chose at random, so a choice means the same member whatever the service returned.
     members: BTreeMap<String, Vec<Value>>,
-    /// The number of actions run so far, and when each started, by step: an event belongs to the action
-    /// during which it arrived (ADR 0036).
+    /// The number of steps checked so far.
     step: usize,
-    starts: Vec<(String, Instant)>,
-    /// The event lines of earlier actions that have not been judged yet, and the events not yet judged
-    /// (ADR 0036).
-    windows: Vec<Window>,
-    unjudged: Vec<Event>,
     /// The action that opened each session, which names the check an event no line takes fails: the same
-    /// failure, whichever later action it arrived during (ADR 0036).
+    /// failure, whichever later action it arrived during, so that shrinking keeps it.
     opened_by: Vec<(Value, String)>,
+    /// The `eventually` lines of earlier steps that nothing has met yet, and those for what a dependency
+    /// sends, which stay to meet it again (ADR 0052).
+    owed: Vec<Owed>,
+    /// How many times each obligation of each dependency imitated from a specification has been sent, by
+    /// the dependency's index and the obligation's number (ADR 0052).
+    sent: BTreeMap<(usize, usize), u32>,
+    /// The step that made each obligation, and its action, for reports.
+    caused: BTreeMap<(usize, usize), (usize, String)>,
     /// Each imitated dependency's state after the last step, by the dependency's index (ADR 0038).
     infra: Vec<Box<dyn Instance>>,
     /// What the framework keeps for routing between the dependencies after the last step (ADR 0047).
     routing: infra::Routing,
 }
 
-/// An action's event lines, open while later actions run (ADR 0036), with the names they see as the action
-/// saw them.
+/// An `eventually` line a step made that nothing has met yet (ADR 0052), with the names it sees as the
+/// action saw them, and the state as it was after the action.
 #[derive(Debug, Clone)]
-struct Window {
-    /// The action's step, counted from 1, and its name.
+struct Owed {
+    /// The step that made it, counted from 1, and its action.
     step: usize,
     action: String,
-    start: Instant,
-    /// When the last of its lines closes, including a `for each` line that stands for none.
-    close: Instant,
+    /// For a line `from` a dependency, whether what the dependency sent has met it (ADR 0052).
+    met: bool,
+    def: EffectDef,
+    each: Vec<(String, Value)>,
     args: Vec<(String, Value)>,
     bindings: Vec<(String, Value)>,
     state: BTreeMap<String, Value>,
     members: BTreeMap<String, Vec<Value>>,
-    /// The kinds of the values the rule binds, for patterns that read them.
     kinds: Vec<(String, Scalar)>,
-    lines: Vec<WindowLine>,
 }
 
-/// One line of a window: an event line, or one of the lines a `for each` line stands for.
-#[derive(Debug, Clone)]
-struct WindowLine {
-    def: EffectDef,
-    each: Vec<(String, Value)>,
-    /// Its bound, if it has one, and when it closes.
-    within: Option<Duration>,
-    close: Instant,
-}
-
-impl Window {
+impl Owed {
     fn env<'a>(&'a self, defs: &'a [RandomDef]) -> Env<'a> {
         Env {
             args: &self.args,
@@ -176,16 +176,33 @@ impl Window {
             members: Some(&self.members),
         }
     }
+
+    fn line(&self) -> Line<'_> {
+        Line {
+            def: &self.def,
+            each: self.each.clone(),
+        }
+    }
 }
 
-/// Whether a line is about a session's events, which are judged in windows (ADR 0036).
+/// Whether a line is about a session's events, which are read whether or not the services' effects can be
+/// observed (ADR 0034).
 fn is_event(def: &EffectDef) -> bool {
     matches!(def.kind, EffectDefKind::Event { .. })
 }
 
-/// Whether an effect line is about an imitated dependency, which the imitation observes (ADR 0038).
+/// Whether an effect line is about an imitated dependency, which the imitation observes (ADR 0038), or a
+/// call to one imitated from its specification (ADR 0031), checked apart.
 fn is_dependency(def: &EffectDef) -> bool {
-    matches!(def.kind, EffectDefKind::Dependency { .. })
+    matches!(
+        def.kind,
+        EffectDefKind::Dependency { .. } | EffectDefKind::Call { .. }
+    )
+}
+
+/// Whether an effect line is a call to a dependency imitated from its specification (ADR 0031).
+fn is_call(def: &EffectDef) -> bool {
+    matches!(def.kind, EffectDefKind::Call { .. })
 }
 
 /// A value of the model as an imitation takes it. The checker keeps maps, sets and times out of what is
@@ -317,7 +334,7 @@ impl Chooser for Replay<'_> {
 
 /// The calls the service made to the dependencies during a step, by the dependency's index, and those a
 /// line that names what the call created has taken (ADR 0047).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct StepCalls {
     observed: Vec<(usize, pbt_imitation::Observed)>,
     claimed: Vec<usize>,
@@ -391,11 +408,9 @@ pub struct Response {
     pub matched: Vec<Option<Duration>>,
     /// The service the kernel killed for needing more memory than its limit, by name, if one was.
     pub out_of_memory: Option<String>,
-    /// When the action started, and the events and ends read on the sessions until `taken`, which are
-    /// judged in windows (ADR 0036).
+    /// When the action started, and the events and ends read on the sessions during the step (ADR 0053).
     pub start: Instant,
     pub events: Vec<Event>,
-    pub taken: Instant,
     /// What happened to the imitated dependencies during the step (ADR 0038).
     pub infra: Option<InfraStep>,
     /// What the Lambda platform did during the step that a report should say, such as an invocation stopped
@@ -485,7 +500,6 @@ impl Response {
             out_of_memory: None,
             start: now,
             events,
-            taken: now,
             infra: None,
             platform: Vec::new(),
         }
@@ -810,7 +824,10 @@ impl Spec {
     }
 
     fn action(&self, call: &Call) -> &ActionDef {
-        &self.program.actions[call.index]
+        match call.reaction {
+            Some(r) => &self.program.reactions[r],
+            None => &self.program.actions[call.index],
+        }
     }
 
     /// The fields an action's `expect` lines name: its protocol's response fields, or an opening's
@@ -890,6 +907,7 @@ fn observed(effects: Vec<Effect>) -> Vec<Observed> {
 
 /// An effect line, or one of the lines a `for each` line stands for, with the element's name and value
 /// (ADR 0034).
+#[derive(Clone)]
 struct Line<'a> {
     def: &'a EffectDef,
     each: Vec<(String, Value)>,
@@ -928,6 +946,143 @@ fn expand<'a>(defs: &[&'a EffectDef], env: &Env) -> Result<Vec<Line<'a>>, EvalEr
         }
     }
     Ok(out)
+}
+
+/// The lines of a rule and of its action about what the service does, other than its calls to imitated
+/// dependencies, which the imitations observe (ADR 0038).
+fn effect_defs<'a>(action: &'a ActionDef, rule: &'a check::Rule) -> Vec<&'a EffectDef> {
+    rule.effects
+        .iter()
+        .chain(&action.effects)
+        .filter(|d| !is_dependency(d) && !d.eventually)
+        .collect()
+}
+
+/// The `eventually` lines of a rule and of its action (ADR 0052).
+fn eventually_defs<'a>(action: &'a ActionDef, rule: &'a check::Rule) -> Vec<&'a EffectDef> {
+    rule.effects
+        .iter()
+        .chain(&action.effects)
+        .filter(|d| d.eventually)
+        .collect()
+}
+
+/// When each of `lines` must have matched, counted from `start`, and when the step ends: once every bound
+/// of its effect lines has passed, including that of a `for each` line that stands for no line, when the
+/// bound is the same for every element (ADR 0053). A bound that cannot be evaluated here is left to
+/// `check`, which reports it.
+fn deadlines(
+    defs: &[&EffectDef],
+    lines: &[Line],
+    env: &Env,
+    start: Instant,
+) -> (Vec<Option<Instant>>, Option<Instant>) {
+    let each: Vec<Option<Instant>> = lines
+        .iter()
+        .map(|l| {
+            let d = l.with(env, |env| positive(l.def.within.as_ref()?, env).ok())?;
+            Some(start + d)
+        })
+        .collect();
+    let mut end = each.iter().flatten().max().copied();
+    for def in defs {
+        if let (Some(e), Some(d)) = (&def.each, &def.within) {
+            let mut read = Vec::new();
+            names(d, &mut read);
+            if !read.contains(&e.name)
+                && let Ok(d) = positive(d, env)
+            {
+                end = end.max(Some(start + d));
+            }
+        }
+    }
+    (each, end)
+}
+
+/// What arrived during a step: the services' effects, when they can be observed, the events on the
+/// sessions, and when each line with a bound first matched, from the start of the step.
+struct Arrived {
+    effects: Option<Result<Vec<Observed>, String>>,
+    events: Vec<Event>,
+    matched: Vec<Option<Duration>>,
+}
+
+/// Waits until every bound of the step's effect lines has passed, whether or not they have matched, and
+/// takes what arrived during the step (ADR 0053): what arrives in a step was caused by it, or by nothing.
+/// While a line with a bound is unmatched, it notes when one first matched: an effect's or an event's own
+/// time, or the time of the look that saw a file so.
+fn await_step(
+    by_name: &mut BTreeMap<String, Box<dyn Sut>>,
+    sessions: &mut Sessions,
+    (lines, deadlines, end): (&[Line], &[Option<Instant>], Option<Instant>),
+    env: &Env,
+    kinds: &[(String, Scalar)],
+    start: Instant,
+) -> Arrived {
+    let mut matched = vec![None; lines.len()];
+    let mut events = Vec::new();
+    let note = |seen: &[Observed], checked: Instant, matched: &mut [Option<Duration>]| {
+        for (i, line) in lines.iter().enumerate() {
+            if deadlines[i].is_none() || matched[i].is_some() {
+                continue;
+            }
+            for o in seen {
+                if effect_matches(line, o, env, kinds).ok().flatten().is_some() {
+                    let t = o.at().unwrap_or(checked).saturating_duration_since(start);
+                    matched[i] = Some(matched[i].map_or(t, |m: Duration| m.min(t)));
+                }
+            }
+        }
+    };
+    let effects = (|| {
+        if let Some(end) = end {
+            loop {
+                let checked = Instant::now();
+                events.extend(sessions.take());
+                let pending = |matched: &[Option<Duration>], now: Instant| -> Vec<usize> {
+                    (0..lines.len())
+                        .filter(|&i| matched[i].is_none() && deadlines[i].is_some_and(|d| now < d))
+                        .collect()
+                };
+                // A runner that cannot look without taking is looked at only for lines that need it.
+                let mut seen = if pending(&matched, checked)
+                    .into_iter()
+                    .any(|i| !is_event(lines[i].def))
+                {
+                    all_effects(by_name, true)?
+                        .map(observed)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                seen.extend(events.iter().cloned().map(Observed::Event));
+                note(&seen, checked, &mut matched);
+                let now = Instant::now();
+                if now >= end {
+                    break;
+                }
+                if !pending(&matched, now).is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    std::thread::sleep(end - now);
+                }
+            }
+        }
+        let checked = Instant::now();
+        events.extend(sessions.take());
+        let effects = all_effects(by_name, false)?.map(observed);
+        let mut seen = effects.clone().unwrap_or_default();
+        seen.extend(events.iter().cloned().map(Observed::Event));
+        note(&seen, checked, &mut matched);
+        Ok::<_, std::io::Error>(effects)
+    })()
+    .map_err(|e| e.to_string())
+    .transpose();
+    Arrived {
+        effects,
+        events,
+        matched,
+    }
 }
 
 /// The names an expression can see: an action's arguments, the values its response pattern bound, then the
@@ -1067,6 +1222,15 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
                 .ok_or_else(|| overflow(e))?,
         ),
         ExprKind::Size(..) => unreachable!("checked: sizes appear only in the service block"),
+        ExprKind::Json(inner) => Value::Text(eval(inner, env)?.to_json().to_string()),
+        ExprKind::HmacSha256(key, text) => {
+            let (Value::Text(key), Value::Text(text)) = (eval(key, env)?, eval(text, env)?) else {
+                unreachable!("checked: `hmac_sha256` takes text")
+            };
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes());
+            let tag = ring::hmac::sign(&key, text.as_bytes());
+            Value::Text(tag.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+        }
         ExprKind::Convert(inner, form) => {
             let ms = match (form, eval(inner, env)?) {
                 (Form::Seconds, Value::Duration(ms)) | (Form::UnixSeconds, Value::Time(ms)) => ms,
@@ -1247,10 +1411,12 @@ fn names(e: &Expr, out: &mut Vec<String>) {
                 out.push(n.clone())
             }
         }
-        ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::Convert(x, _) => {
-            sub(x)
-        }
-        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => {
+        ExprKind::Neg(x)
+        | ExprKind::Count(x)
+        | ExprKind::Not(x)
+        | ExprKind::Convert(x, _)
+        | ExprKind::Json(x) => sub(x),
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::HmacSha256(a, b) => {
             sub(a);
             sub(b);
         }
@@ -1647,6 +1813,16 @@ fn match_headers(
     Ok(true)
 }
 
+/// Headers as a pattern matches them: an object of the last value of each, by its name in lower case.
+fn header_values(headers: &[(String, String)]) -> Value {
+    Value::Object(
+        headers
+            .iter()
+            .map(|(n, v)| (n.to_ascii_lowercase(), Value::Text(v.clone())))
+            .collect(),
+    )
+}
+
 /// A string pattern's parts as text to match: literal text, and the names `{any …}` binds.
 enum Piece {
     Lit(String),
@@ -1732,6 +1908,111 @@ fn value_matches(
     Ok((eval(e, env)?.to_text() == text).then(Vec::new))
 }
 
+/// What a line for a call to a dependency imitated from a specification binds when it matches call `o`,
+/// which the imitation of dependency `dependency` reported, or `None` when it does not (ADR 0031). A name
+/// bound earlier on the line may be used later on it.
+fn call_matches(
+    line: &Line,
+    dependency: &str,
+    o: &pbt_imitation::Observed,
+    env: &Env,
+    kinds: &[(String, Scalar)],
+) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+    let EffectDefKind::Call {
+        dependency: d,
+        method,
+        path,
+        headers,
+        body,
+        answered,
+    } = &line.def.kind
+    else {
+        return Ok(None);
+    };
+    if d != dependency || o.name != "call" || o.fields.iter().any(|(n, _)| n == "outside") {
+        return Ok(None);
+    }
+    let field = |name: &str| {
+        o.fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| from_val(v, "call"))
+            .unwrap_or(Value::Null)
+    };
+    let text = |name: &str| field(name).to_text();
+    if text("method") != *method {
+        return Ok(None);
+    }
+    line.with(env, |env| {
+        let mut bound: Vec<(String, Value)> = Vec::new();
+        let with = |bound: &[(String, Value)]| {
+            let mut b = env.bindings.to_vec();
+            b.extend(bound.iter().cloned());
+            b
+        };
+        let Some(b) = match_path(path, &text("path"), env, &http::encode_path_segment)? else {
+            return Ok(None);
+        };
+        bound.extend(b);
+        if let Some(h) = headers {
+            let names = with(&bound);
+            if !match_headers(h, &field("headers"), &env.with(&names), &mut bound)? {
+                return Ok(None);
+            }
+        }
+        if let Some(e) = body {
+            let names = with(&bound);
+            match value_matches(e, text("body").as_bytes(), &env.with(&names), kinds)? {
+                Some(b) => bound.extend(b),
+                None => return Ok(None),
+            }
+        }
+        if !answered.is_empty() {
+            let names = with(&bound);
+            let got = [
+                ("status".to_string(), field("status")),
+                ("headers".to_string(), field("answer_headers")),
+                ("body".to_string(), Value::Text(text("answer_body"))),
+            ];
+            let declared = &protocol::adapter("http")
+                .expect("http is built in")
+                .declaration()
+                .response_fields;
+            let (agrees, _, b) = match_fields(answered, kinds, &got, declared, &env.with(&names))?;
+            if !agrees {
+                return Ok(None);
+            }
+            bound.extend(b);
+        }
+        where_holds(line.def, bound, env)
+    })
+}
+
+/// A call to a dependency imitated from a specification, as a report shows it (ADR 0031).
+fn show_spec_call(dependency: &str, o: &pbt_imitation::Observed) -> String {
+    let field = |name: &str| {
+        o.fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| from_val(v, "call"))
+            .unwrap_or(Value::Null)
+    };
+    let mut s = format!(
+        "http {} {} to {dependency}",
+        field("method").to_text(),
+        Json::String(field("path").to_text())
+    );
+    let body = field("body").to_text();
+    if !body.is_empty() {
+        s.push_str(&format!(" with body {body}"));
+    }
+    match field("status") {
+        Value::Null => s.push_str(", unanswered"),
+        status => s.push_str(&format!(", answered {status}")),
+    }
+    s
+}
+
 /// What an effect line binds when it matches what was observed, or `None` when it does not (ADR 0021,
 /// 0034).
 fn effect_matches(
@@ -1810,7 +2091,9 @@ fn line_matches(
                 method,
                 path,
                 destination,
+                headers,
                 body,
+                ..
             },
             Effect::Connection {
                 destination: d,
@@ -1818,8 +2101,8 @@ fn line_matches(
                     Received::Http {
                         method: m,
                         path: p,
+                        headers: h,
                         body: b,
-                        ..
                     },
                 ..
             },
@@ -1827,6 +2110,14 @@ fn line_matches(
             destination == d
                 && method == m
                 && part(match_path(path, p, env, &http::encode_path_segment)?)
+                && match headers {
+                    None => true,
+                    Some(e) => {
+                        let mut got = Vec::new();
+                        let ok = match_headers(e, &header_values(h), env, &mut got)?;
+                        ok && part(Some(got))
+                    }
+                }
                 && match body {
                     None => true,
                     Some(e) => part(value_matches(e, b, env, kinds)?),
@@ -1887,22 +2178,26 @@ fn match_path(
 struct Unpaired {
     /// The lines nothing matched, by index.
     lines: Vec<usize>,
-    /// Whether some effect is accounted for by no line.
+    /// Whether some effect is accounted for by no line, and the first such.
     unaccounted: bool,
+    first_unaccounted: Option<Observed>,
     /// Both as a report shows them.
     expected: String,
     observed: String,
 }
 
-/// Pairs the effect lines with the observed effects, each line with one effect it matches (ADR 0021). On
-/// success, what the lines bound; otherwise what to report.
+/// Pairs the effect lines with the observed effects, each line with one effect it matches (ADR 0021), and
+/// as many of the `owed` lines as can be after them: `owed[k][j]` says whether line `k` that earlier steps
+/// still owe matches effect `j` (ADR 0052). On success, what the lines bound and which owed lines were
+/// met; otherwise what to report.
 #[allow(clippy::type_complexity)]
 fn match_effects(
     lines: &[Line],
     effects: &[Observed],
     env: &Env,
     kinds: &[(String, Scalar)],
-) -> Result<Result<Vec<(String, Value)>, Unpaired>, EvalError> {
+    owed: &[Vec<bool>],
+) -> Result<Result<(Vec<(String, Value)>, Vec<bool>), Unpaired>, EvalError> {
     let mut candidates = Vec::new();
     for line in lines {
         let mut row = Vec::new();
@@ -1911,45 +2206,57 @@ fn match_effects(
         }
         candidates.push(row);
     }
-    // The pairing that matches the most lines, by search: specifications expect few effects per request.
+    for row in owed {
+        candidates.push(row.iter().map(|&m| m.then(Vec::new)).collect());
+    }
+    let required = lines.len();
+    // The pairing that matches the most lines, then the most owed lines, by search: specifications expect
+    // few effects per request.
     fn search(
         candidates: &[Vec<Option<Vec<(String, Value)>>>],
+        required: usize,
         line: usize,
         used: &mut Vec<bool>,
         current: &mut Vec<Option<usize>>,
         best: &mut Vec<Option<usize>>,
     ) {
-        let count = |p: &[Option<usize>]| p.iter().flatten().count();
+        let count = |p: &[Option<usize>]| {
+            let r = p.iter().take(required).flatten().count();
+            (r, p.iter().flatten().count() - r)
+        };
         if line == candidates.len() {
             if count(current) > count(best) || best.len() < current.len() {
                 *best = current.clone();
             }
             return;
         }
-        if count(best) == candidates.len() {
+        if best.len() == candidates.len() && count(best) == (required, candidates.len() - required)
+        {
             return;
         }
         for (j, c) in candidates[line].iter().enumerate() {
             if c.is_some() && !used[j] {
                 used[j] = true;
                 current.push(Some(j));
-                search(candidates, line + 1, used, current, best);
+                search(candidates, required, line + 1, used, current, best);
                 current.pop();
                 used[j] = false;
             }
         }
         current.push(None);
-        search(candidates, line + 1, used, current, best);
+        search(candidates, required, line + 1, used, current, best);
         current.pop();
     }
     let mut best = Vec::new();
     search(
         &candidates,
+        required,
         0,
         &mut vec![false; effects.len()],
         &mut Vec::new(),
         &mut best,
     );
+    let met: Vec<bool> = best[required..].iter().map(Option::is_some).collect();
     let used: Vec<usize> = best.iter().flatten().copied().collect();
     let unmatched_lines: Vec<usize> = (0..lines.len()).filter(|&i| best[i].is_none()).collect();
     let unmatched: Vec<&Line> = unmatched_lines.iter().map(|&i| &lines[i]).collect();
@@ -1961,10 +2268,10 @@ fn match_effects(
         .collect();
     if unmatched.is_empty() && unaccounted.is_empty() {
         let mut bound = Vec::new();
-        for (row, j) in candidates.iter_mut().zip(&best) {
+        for (row, j) in candidates.iter_mut().zip(&best).take(required) {
             bound.extend(row[j.expect("every line matched")].take().expect("a match"));
         }
-        return Ok(Ok(bound));
+        return Ok(Ok((bound, met)));
     }
     let expected = if unmatched.is_empty() {
         "no other effects".to_string()
@@ -1987,6 +2294,7 @@ fn match_effects(
     Ok(Err(Unpaired {
         lines: unmatched_lines,
         unaccounted: !unaccounted.is_empty(),
+        first_unaccounted: unaccounted.first().map(|e| (*e).clone()),
         expected,
         observed,
     }))
@@ -2049,15 +2357,27 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
             method,
             path: p,
             destination,
+            from,
+            headers,
             body,
         } => {
-            let mut s = format!(
-                "http {method} {} on {}",
-                path(p, &http::encode_path_segment)?,
-                Json::String(destination.clone())
-            );
+            let mut s = match from {
+                None => format!(
+                    "http {method} {} on {}",
+                    path(p, &http::encode_path_segment)?,
+                    Json::String(destination.clone())
+                ),
+                Some(f) => format!(
+                    "http {method} {} to {destination} from {f}",
+                    path(p, &http::encode_path_segment)?,
+                ),
+            };
+            if let Some(h) = headers {
+                s.push_str(&format!(" with headers {}", show_pattern(h, env)?));
+            }
             if let Some(b) = body {
-                s.push_str(&format!(" with body {}", value(b)?));
+                let with = if headers.is_some() { "," } else { " with" };
+                s.push_str(&format!("{with} body {}", value(b)?));
             }
             s
         }
@@ -2102,6 +2422,35 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
                 s.push_str(&format!(", {name} {}", show_pattern(pattern, env)?));
             }
             s
+        }
+        EffectDefKind::Call {
+            dependency,
+            method,
+            path: p,
+            headers,
+            body,
+            answered,
+        } => {
+            let mut s = format!(
+                "http {method} {} to {dependency}",
+                path(p, &http::encode_path_segment)?
+            );
+            let mut sep = " with ";
+            if let Some(h) = headers {
+                s.push_str(&format!("{sep}headers {}", show_pattern(h, env)?));
+                sep = ", ";
+            }
+            if let Some(b) = body {
+                s.push_str(&format!("{sep}body {}", value(b)?));
+            }
+            for (i, (n, e)) in answered.iter().enumerate() {
+                s.push_str(if i == 0 { " answered with " } else { ", " });
+                s.push_str(&format!("{n} {}", show_pattern(e, env)?));
+            }
+            s
+        }
+        EffectDefKind::Send { method, url, .. } => {
+            format!("http {method} {}", Json::String(eval(url, env)?.to_text()))
         }
     })
 }
@@ -2244,16 +2593,16 @@ impl StateMachine for Spec {
             enter(&mut members, name, v);
         }
         Model {
+            step: 0,
+            opened_by: Vec::new(),
+            owed: Vec::new(),
+            sent: BTreeMap::new(),
+            caused: BTreeMap::new(),
             infra,
             routing: self.initial_routing(),
             state,
             drawn: vec![Vec::new(); self.program.randoms.len()],
             members,
-            step: 0,
-            starts: Vec::new(),
-            windows: Vec::new(),
-            unjudged: Vec::new(),
-            opened_by: Vec::new(),
         }
     }
 
@@ -2271,6 +2620,15 @@ impl StateMachine for Spec {
         let Value::Time(now) = model.state[NOW] else {
             unreachable!("checked: `now` is a time")
         };
+        // What a dependency imitated from a specification owes is sent at a step boundary the test case
+        // chooses, and may be sent again (ADR 0052). Which is a choice among everything owed, in the order
+        // owed, so that it means the same whether or not something was sent before; what is never sent in a
+        // step is sent at settling.
+        let owed = self.owed_by_dependencies(model);
+        if !owed.is_empty() && c.draw(1) == 1 {
+            let (d, o, _) = owed[c.draw(owed.len() as u64 - 1) as usize];
+            return Some(self.owed_call(model, d, o, now));
+        }
         // What the dependencies hold for others reaches it first (ADR 0047).
         let (routed, routing, routing_choices) = self.routed(model, c, now);
         let ready = |i: usize| {
@@ -2369,10 +2727,137 @@ impl StateMachine for Spec {
             chosen: chosen.0,
             departures,
             disconnect,
+            owed: None,
+            reaction: None,
         })
     }
 
-    fn run(&self, ports: &mut Ports, model: &Model, call: &Call) -> Response {
+    fn run(&self, ports: &mut Ports, model: &Model, call: &Call, c: &mut Choices) -> Response {
+        // The dependencies imitated from a specification draw from the test case's choices while the step
+        // runs (ADR 0031).
+        let lent: Vec<_> = self
+            .program
+            .dependencies
+            .iter()
+            .filter_map(|d| d.spec.as_ref().map(|s| std::sync::Arc::clone(&s.live)))
+            .collect();
+        let Some(live) = lent.first() else {
+            return self.run_drawn(ports, model, call);
+        };
+        // Every such dependency shares the one sequence, in the order they draw.
+        *live.lock().expect("choices") = Some(std::mem::replace(c, Choices::replay(&[])));
+        let response = self.run_drawn(ports, model, call);
+        if let Some(back) = live.lock().expect("choices").take() {
+            *c = back;
+        }
+        response
+    }
+
+    fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
+        // What the Lambda platform did during the step explains what was observed (ADR 0043).
+        self.check_step(model, call, response).map_err(|mut v| {
+            if !response.platform.is_empty() {
+                v.observed = format!("{} ({})", v.observed, response.platform.join("; "));
+            }
+            v
+        })
+    }
+
+    /// Settles the system once the last step has run (ADR 0052): waits until the service is done, and
+    /// reports an `eventually` line that nothing has met, at the step that made it. What else arrives then
+    /// is not checked.
+    fn finish(&self, ports: &mut Ports, model: &mut Model) -> Result<(), Violation> {
+        // What the dependencies owe is sent first, and the service deals with it (ADR 0052).
+        self.send_owed(ports, model)?;
+        // A line for what a dependency never sent: the specifications disagree.
+        if let Some(o) = model
+            .owed
+            .iter()
+            .find(|o| !o.met && matches!(&o.def.kind, EffectDefKind::Http { from: Some(_), .. }))
+        {
+            let shown = show_line(&o.line(), &o.env(&self.program.randoms)).unwrap_or_default();
+            return Err(Violation {
+                kind: Kind::Specification,
+                check: o.action.clone(),
+                expected: String::new(),
+                observed: format!(
+                    "{shown} eventually, owed since step {}, is something the dependency's specification never sent; the two specifications must agree",
+                    o.step
+                ),
+            });
+        }
+        model
+            .owed
+            .retain(|o| !matches!(&o.def.kind, EffectDefKind::Http { from: Some(_), .. }));
+        if model.owed.is_empty() {
+            return Ok(());
+        }
+        let Ports {
+            by_name,
+            sessions,
+            infra,
+            ..
+        } = ports;
+        wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);
+        if let Some(infra) = infra {
+            infra.settle(Instant::now() + IO_TIMEOUT);
+        }
+        let effects = all_effects(by_name, false).ok().flatten();
+        let observes = effects.is_some();
+        let mut seen = effects.map(observed).unwrap_or_default();
+        seen.extend(sessions.take().into_iter().map(Observed::Event));
+        let defs = &self.program.randoms;
+        let mut fits = Vec::new();
+        for o in &model.owed {
+            let env = o.env(defs);
+            let line = o.line();
+            let mut row = Vec::new();
+            for e in &seen {
+                let m = effect_matches(&line, e, &env, &o.kinds)
+                    .map_err(|e| Violation {
+                        kind: Kind::Specification,
+                        check: o.action.clone(),
+                        expected: String::new(),
+                        observed: e.0,
+                    })?
+                    .is_some();
+                row.push(m);
+            }
+            fits.push(row);
+        }
+        let (_, met) = pairing(&fits, seen.len());
+        // A line about effects that cannot be observed cannot be met, and is not checked.
+        let unmet = model
+            .owed
+            .iter()
+            .zip(&met)
+            .filter(|(o, m)| m.is_none() && (observes || is_event(&o.def)))
+            .map(|(o, _)| o)
+            .min_by_key(|o| o.step);
+        let Some(o) = unmet else {
+            return Ok(());
+        };
+        let shown = show_line(&o.line(), &o.env(defs)).map_err(|e| Violation {
+            kind: Kind::Specification,
+            check: o.action.clone(),
+            expected: String::new(),
+            observed: e.0,
+        })?;
+        Err(Violation {
+            kind: Kind::Timeout,
+            check: o.action.clone(),
+            expected: format!("{shown} eventually, owed since step {}", o.step),
+            observed: "none had come once the test case had settled".to_string(),
+        })
+    }
+}
+
+impl Spec {
+    /// Runs a step, with what it drew already drawn.
+    fn run_drawn(&self, ports: &mut Ports, model: &Model, call: &Call) -> Response {
+        if call.owed.is_some() {
+            return self.run_owed(ports, model, call);
+        }
         if call.new_environment
             && let Some(service) = self
                 .action(call)
@@ -2405,34 +2890,6 @@ impl StateMachine for Spec {
             }
         }
         response
-    }
-
-    fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
-        // What the Lambda platform did during the step explains what was observed (ADR 0043).
-        self.check_step(model, call, response).map_err(|mut v| {
-            if !response.platform.is_empty() {
-                v.observed = format!("{} ({})", v.observed, response.platform.join("; "));
-            }
-            v
-        })
-    }
-
-    /// Waits until the last window has closed, and judges what is left (ADR 0036). What arrives after that
-    /// is not checked.
-    fn finish(&self, ports: &mut Ports, model: &mut Model) -> Result<(), Violation> {
-        let Some(last) = model.windows.iter().map(|w| w.close).max() else {
-            return Ok(());
-        };
-        // A little longer than the last window, so that what arrived in it has been read.
-        let read = last + Duration::from_millis(20);
-        std::thread::sleep(read.saturating_duration_since(Instant::now()));
-        let events = ports
-            .sessions
-            .take()
-            .into_iter()
-            .filter(|e| e.at <= last)
-            .collect();
-        self.judge(model, events, last)
     }
 }
 
@@ -2646,288 +3103,6 @@ fn check_invariant(
 }
 
 impl Spec {
-    /// The window of an action's event lines, if it has any (ADR 0036). The lines see the names as the
-    /// action saw them, since the model will have moved on when they are judged.
-    fn window(
-        &self,
-        model: &Model,
-        action: &ActionDef,
-        rule: &check::Rule,
-        env: &Env,
-        response: &Response,
-    ) -> Result<Option<Window>, EvalError> {
-        let defs: Vec<&EffectDef> = rule
-            .effects
-            .iter()
-            .chain(&action.effects)
-            .filter(|d| is_event(d))
-            .collect();
-        if defs.is_empty() {
-            return Ok(None);
-        }
-        // A line without a bound closes once the response has been read.
-        let read = response.start + response.elapsed;
-        let mut close = read;
-        let mut lines = Vec::new();
-        for line in expand(&defs, env)? {
-            let within = match &line.def.within {
-                None => None,
-                Some(d) => Some(line.with(env, |env| positive(d, env))?),
-            };
-            let at = within.map_or(read, |d| response.start + d);
-            close = close.max(at);
-            lines.push(WindowLine {
-                def: line.def.clone(),
-                each: line.each,
-                within,
-                close: at,
-            });
-        }
-        // A `for each` line that stands for no line still keeps the window open for its bound, when the
-        // bound is the same for every element, so that an event none of its lines would take is judged
-        // after it has had the time to come.
-        for def in &defs {
-            if let (Some(each), Some(d)) = (&def.each, &def.within) {
-                let mut read = Vec::new();
-                names(d, &mut read);
-                if !read.contains(&each.name) {
-                    close = close.max(response.start + positive(d, env)?);
-                }
-            }
-        }
-        Ok(Some(Window {
-            step: model.step,
-            action: action.name.clone(),
-            start: response.start,
-            close,
-            args: env.args.to_vec(),
-            bindings: env.bindings.to_vec(),
-            state: model.state.clone(),
-            members: model.members.clone(),
-            kinds: rule.bindings.clone(),
-            lines,
-        }))
-    }
-
-    /// Pairs the open windows' lines with the events not yet judged, as one matching, and reports what can
-    /// no longer change by `now` (ADR 0036): a line that nothing took once it has closed, and an event that
-    /// no line took once every window it could have joined has closed. What is settled is then dropped.
-    fn judge(&self, model: &mut Model, events: Vec<Event>, now: Instant) -> Result<(), Violation> {
-        model.unjudged.extend(events);
-        let defs = &self.program.randoms;
-        let mistake = |w: &Window, e: EvalError| Violation {
-            kind: Kind::Specification,
-            check: w.action.clone(),
-            expected: String::new(),
-            observed: e.0,
-        };
-        // Every line of every window, the lines that close first first, so that a line about to be judged
-        // keeps an event that a later line could also take.
-        let mut slots: Vec<(usize, usize)> = model
-            .windows
-            .iter()
-            .enumerate()
-            .flat_map(|(w, window)| (0..window.lines.len()).map(move |l| (w, l)))
-            .collect();
-        slots.sort_by_key(|&(w, l)| model.windows[w].lines[l].close);
-        let fits = |w: &Window, l: &WindowLine, e: &Event| -> Result<bool, EvalError> {
-            let env = w.env(defs);
-            let line = Line {
-                def: &l.def,
-                each: l.each.clone(),
-            };
-            let observed = Observed::Event(e.clone());
-            Ok(effect_matches(&line, &observed, &env, &w.kinds)?.is_some())
-        };
-        let mut candidates = Vec::new();
-        for &(w, l) in &slots {
-            let (window, line) = (&model.windows[w], &model.windows[w].lines[l]);
-            let mut row = Vec::new();
-            for (j, e) in model.unjudged.iter().enumerate() {
-                if window.start <= e.at
-                    && e.at <= line.close
-                    && fits(window, line, e).map_err(|e| mistake(window, e))?
-                {
-                    row.push(j);
-                }
-            }
-            candidates.push(row);
-        }
-        // A maximum matching, by augmenting paths: there are few lines and few events.
-        fn augment(
-            k: usize,
-            candidates: &[Vec<usize>],
-            seen: &mut [bool],
-            owner: &mut [Option<usize>],
-        ) -> bool {
-            for &j in &candidates[k] {
-                if !seen[j] {
-                    seen[j] = true;
-                    if owner[j].is_none_or(|o| augment(o, candidates, seen, owner)) {
-                        owner[j] = Some(k);
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        let mut owner = vec![None; model.unjudged.len()];
-        for k in 0..slots.len() {
-            augment(k, &candidates, &mut vec![false; owner.len()], &mut owner);
-        }
-        let mut paired = vec![None; slots.len()];
-        for (j, o) in owner.iter().enumerate() {
-            if let Some(k) = o {
-                paired[*k] = Some(j);
-            }
-        }
-
-        // What is settled and wrong, by the step it belongs to: an event belongs to the action during which
-        // it arrived, or the last one that started before it.
-        let mut lines_of: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
-        for (k, &(w, l)) in slots.iter().enumerate() {
-            if paired[k].is_none() && model.windows[w].lines[l].close <= now {
-                lines_of
-                    .entry(model.windows[w].step)
-                    .or_default()
-                    .push((w, l));
-            }
-        }
-        let mut events_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (j, e) in model.unjudged.iter().enumerate() {
-            let settled = model
-                .windows
-                .iter()
-                .filter(|w| w.start <= e.at && e.at <= w.close)
-                .all(|w| w.close <= now);
-            if owner[j].is_none() && settled {
-                let step = model
-                    .starts
-                    .iter()
-                    .rposition(|(_, start)| *start <= e.at)
-                    .map_or(1, |i| i + 1);
-                events_of.entry(step).or_default().push(j);
-            }
-        }
-        let first = lines_of.keys().chain(events_of.keys()).min().copied();
-        if let Some(step) = first {
-            let name = model.starts[step - 1].0.clone();
-            let lines = lines_of.remove(&step).unwrap_or_default();
-            let events = events_of.remove(&step).unwrap_or_default();
-            let show = |(w, l): (usize, usize)| -> Result<String, Violation> {
-                let window = &model.windows[w];
-                let line = &window.lines[l];
-                let env = window.env(defs);
-                let shown = Line {
-                    def: &line.def,
-                    each: line.each.clone(),
-                };
-                show_line(&shown, &env).map_err(|e| mistake(window, e))
-            };
-            // The step is named when it is not the one being checked.
-            let found = if step == model.step {
-                String::new()
-            } else {
-                format!(", in step {step}")
-            };
-            let violation = if events.is_empty()
-                && lines
-                    .iter()
-                    .all(|&(w, l)| model.windows[w].lines[l].within.is_some())
-            {
-                let (w, l) = lines[0];
-                let window = &model.windows[w];
-                let line = &window.lines[l];
-                let bound = line.within.expect("a bound");
-                let shown = value::duration(bound.as_millis() as i64);
-                // An event that would have matched, had it come in time.
-                let mut late = None;
-                for e in &model.unjudged {
-                    if e.at > line.close && fits(window, line, e).map_err(|e| mistake(window, e))? {
-                        late = Some(e.at.saturating_duration_since(window.start));
-                        break;
-                    }
-                }
-                Violation {
-                    kind: Kind::Timeout,
-                    check: name,
-                    expected: format!("{} within {shown}{found}", show((w, l))?),
-                    observed: match late {
-                        Some(t) => format!("it happened after {}", elapsed(t)),
-                        None => format!("none within {shown}"),
-                    },
-                }
-            } else {
-                let expected = if lines.is_empty() {
-                    "no other effects".to_string()
-                } else {
-                    lines
-                        .iter()
-                        .map(|&s| show(s))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .join("; ")
-                };
-                let observed = if events.is_empty() {
-                    "no such effect".to_string()
-                } else {
-                    let shown = events
-                        .iter()
-                        .map(|&j| show_effect(&Observed::Event(model.unjudged[j].clone())))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    format!("{shown}, during step {step}, `{name}`")
-                };
-                // An event no line takes is the same failure whichever action it arrived during, so the
-                // check is named after the action that opened its session, for shrinking to keep it.
-                let opener = events.first().and_then(|&j| {
-                    let handle = &model.unjudged[j].handle;
-                    model
-                        .opened_by
-                        .iter()
-                        .find(|(h, _)| h == handle)
-                        .map(|(_, a)| a.clone())
-                });
-                Violation {
-                    kind: Kind::Effect,
-                    check: opener.unwrap_or(name),
-                    expected: if events.is_empty() {
-                        format!("{expected}{found}")
-                    } else {
-                        expected
-                    },
-                    observed,
-                }
-            };
-            return Err(violation);
-        }
-
-        // Every closed line took an event: both are settled.
-        let mut taken = vec![false; model.unjudged.len()];
-        let mut done: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for (k, &(w, l)) in slots.iter().enumerate() {
-            if model.windows[w].lines[l].close <= now {
-                taken[paired[k].expect("a closed line took an event")] = true;
-                done.insert((w, l));
-            }
-        }
-        let mut j = 0;
-        model.unjudged.retain(|_| {
-            j += 1;
-            !taken[j - 1]
-        });
-        for (w, window) in model.windows.iter_mut().enumerate() {
-            let mut l = 0;
-            window.lines.retain(|_| {
-                l += 1;
-                !done.contains(&(w, l - 1))
-            });
-        }
-        model
-            .windows
-            .retain(|w| !w.lines.is_empty() || w.close > now);
-        Ok(())
-    }
-
     /// The changes a rule's postconditions and the action's make, evaluated in the state before the action.
     fn changes(
         &self,
@@ -2938,7 +3113,7 @@ impl Spec {
     ) -> Result<Vec<Change>, EvalError> {
         let mut changes: Vec<Change> = Vec::new();
         for update in rule.updates.iter().chain(&action.updates) {
-            change(model, update, env, &mut changes)?;
+            change(&model.state, update, env, &mut changes)?;
         }
         Ok(changes)
     }
@@ -2947,7 +3122,7 @@ impl Spec {
 /// The change one postcondition makes, evaluated in the state before the action, added to `changes`; for
 /// a line with `for each`, one for each element (ADR 0038).
 fn change(
-    model: &Model,
+    state: &BTreeMap<String, Value>,
     update: &Update,
     env: &Env,
     changes: &mut Vec<Change>,
@@ -2958,7 +3133,7 @@ fn change(
             for v in range(&each.name, &each.collection, each.filter.as_ref(), env)? {
                 let mut bindings = env.bindings.to_vec();
                 bindings.push((each.name.clone(), v));
-                change(model, inner, &env.with(&bindings), changes)?;
+                change(state, inner, &env.with(&bindings), changes)?;
             }
             return Ok(());
         }
@@ -2975,7 +3150,7 @@ fn change(
         Update::Put(x, k, e) => Change::Entry(x.clone(), value(k)?, Some(value(e)?)),
         Update::PutField(x, k, path, e) => {
             let key = value(k)?;
-            let entry = match &model.state[x] {
+            let entry = match &state[x] {
                 Value::Map(m) => m.get(&key).cloned(),
                 _ => None,
             };
@@ -3009,7 +3184,7 @@ fn change(
             }
             Change::Entry(x.clone(), key, Some(entry))
         }
-        Update::Remove(x, k) => match &model.state[x] {
+        Update::Remove(x, k) => match &state[x] {
             Value::Set(_) => Change::Member(x.clone(), value(k)?, false),
             _ => Change::Entry(x.clone(), value(k)?, None),
         },
@@ -3035,7 +3210,6 @@ impl Spec {
     ) -> Result<(), Violation> {
         let action = self.action(call);
         model.step += 1;
-        model.starts.push((action.name.clone(), response.start));
         if let Ok(fields) = &response.fields {
             for (_, v) in fields {
                 if matches!(v, Value::Handle(..)) {
@@ -3048,6 +3222,113 @@ impl Spec {
                 model.drawn[*random].push(value.clone());
             }
         }
+        let mistake = |e: EvalError| Violation {
+            kind: Kind::Specification,
+            check: action.name.clone(),
+            expected: String::new(),
+            observed: e.0,
+        };
+        let violation = |kind: Kind, expected: String, observed: String| Violation {
+            kind,
+            check: action.name.clone(),
+            expected,
+            observed,
+        };
+
+        // The calls to dependencies imitated from a specification outside the rules were answered before
+        // the service responded, so the rules may test what they bound (ADR 0031).
+        let extended;
+        let call = if action.call_bindings.is_empty() {
+            call
+        } else {
+            let env = Env {
+                args: &call.args,
+                bindings: &[],
+                state: &model.state,
+                defs: &self.program.randoms,
+                members: Some(&model.members),
+            };
+            let kinds: Vec<(String, Scalar)> = action
+                .call_bindings
+                .iter()
+                .map(|n| (n.clone(), Scalar::Any))
+                .collect();
+            let lines: Vec<&EffectDef> = action.effects.iter().filter(|d| is_call(d)).collect();
+            let mut args = call.args.clone();
+            for line in expand(&lines, &env).map_err(mistake)? {
+                let env = Env {
+                    args: &args,
+                    ..env.with(&[])
+                };
+                match self
+                    .claim(&line, step_calls, &env, &kinds)
+                    .map_err(mistake)?
+                {
+                    Some(b) => args.extend(b),
+                    None => {
+                        return Err(violation(
+                            Kind::Effect,
+                            show_line(&line, &env).map_err(mistake)?,
+                            self.calls_shown(step_calls),
+                        ));
+                    }
+                }
+            }
+            extended = Call {
+                args,
+                ..call.clone()
+            };
+            &extended
+        };
+        let env = Env {
+            args: &call.args,
+            bindings: &[],
+            state: &model.state,
+            defs: &self.program.randoms,
+            members: Some(&model.members),
+        };
+        let first = rule(action, &env).map_err(mistake)?;
+        let group: Vec<&check::Rule> = action
+            .rules
+            .iter()
+            .filter(|r| r.group == first.group)
+            .collect();
+        if group.len() == 1 {
+            return self.check_rule(model, call, response, calls, step_calls, first);
+        }
+        // Against a real service, what it did must be one of the alternatives, and that one's `afterwards`
+        // lines apply (ADR 0031).
+        let mut failures = Vec::new();
+        for r in group {
+            let (mut m, mut c, mut s) = (model.clone(), calls.clone(), step_calls.clone());
+            match self.check_rule(&mut m, call, response, &mut c, &mut s, r) {
+                Ok(()) => {
+                    *model = m;
+                    *calls = c;
+                    *step_calls = s;
+                    return Ok(());
+                }
+                Err(v) if v.kind == Kind::Specification => return Err(v),
+                Err(v) => failures.push(v),
+            }
+        }
+        let n = failures.len();
+        let mut first = failures.remove(0);
+        first.expected = format!("one of {n} alternatives; the first: {}", first.expected);
+        Err(first)
+    }
+
+    /// Checks one action's response and effects against one of its rules, and advances the model past it.
+    fn check_rule(
+        &self,
+        model: &mut Model,
+        call: &Call,
+        response: &Response,
+        calls: &mut Vec<ExpectedCall>,
+        step_calls: &mut StepCalls,
+        rule: &check::Rule,
+    ) -> Result<(), Violation> {
+        let action = self.action(call);
         let mistake = |e: EvalError| Violation {
             kind: Kind::Specification,
             check: action.name.clone(),
@@ -3086,7 +3367,6 @@ impl Spec {
             defs: &self.program.randoms,
             members: Some(&model.members),
         };
-        let rule = rule(action, &env).map_err(mistake)?;
 
         let fields = match &response.fields {
             Ok(fields) => fields,
@@ -3172,7 +3452,7 @@ impl Spec {
             .effects
             .iter()
             .chain(&action.effects)
-            .filter(|d| is_dependency(d))
+            .filter(|d| is_dependency(d) && !is_call(d))
             .collect();
         let mut created = Vec::new();
         for line in expand(&dependency_defs, &env).map_err(mistake)? {
@@ -3204,20 +3484,34 @@ impl Spec {
             }
             calls.push(call);
         }
-        if let Some(effects) = &response.effects {
-            let effects = effects.as_ref().map_err(|e| Violation {
-                kind: Kind::Effect,
-                check: action.name.clone(),
-                expected: "the request's effects".into(),
-                observed: format!("they could not be observed: {e}"),
-            })?;
-            let defs: Vec<&EffectDef> = rule
-                .effects
-                .iter()
-                .chain(&action.effects)
-                .filter(|d| !is_event(d) && !is_dependency(d))
-                .collect();
-            let lines = expand(&defs, &env).map_err(mistake)?;
+        // Which of the step's own `eventually` lines were met in the step itself (ADR 0052).
+        let own_met: Vec<bool>;
+        // Everything that arrived during the step is the step's (ADR 0053): the events on the sessions, and
+        // the services' effects, when they can be observed. Lines about effects that cannot be observed are
+        // not checked.
+        {
+            let effects = match &response.effects {
+                None => None,
+                Some(Ok(effects)) => Some(effects),
+                Some(Err(e)) => {
+                    return Err(Violation {
+                        kind: Kind::Effect,
+                        check: action.name.clone(),
+                        expected: "the request's effects".into(),
+                        observed: format!("they could not be observed: {e}"),
+                    });
+                }
+            };
+            let mut seen = effects.cloned().unwrap_or_default();
+            seen.extend(response.events.iter().cloned().map(Observed::Event));
+            let all = expand(&effect_defs(action, rule), &env).map_err(mistake)?;
+            let (lines, matched): (Vec<Line>, Vec<Option<Duration>>) = all
+                .into_iter()
+                .enumerate()
+                .filter(|(_, l)| effects.is_some() || is_event(l.def))
+                .map(|(i, l)| (l, response.matched.get(i).copied().flatten()))
+                .unzip();
+            let effects = &seen;
             // A line with a bound that nothing matched did not happen in time, when everything that did
             // happen is accounted for. When something else happened instead, that is what is wrong.
             let late = |i: usize| -> Result<Option<Violation>, Violation> {
@@ -3228,7 +3522,7 @@ impl Spec {
                     .with(&env, |env| positive(d, env))
                     .map_err(mistake)?;
                 let shown = value::duration(bound.as_millis() as i64);
-                let observed = match response.matched.get(i).copied().flatten() {
+                let observed = match matched[i] {
                     Some(t) if t <= bound => return Ok(None),
                     Some(t) => format!("it happened after {}", elapsed(t)),
                     None => format!("none within {shown}"),
@@ -3242,14 +3536,69 @@ impl Spec {
                     observed,
                 )))
             };
-            match match_effects(&lines, effects, &env, &rule.bindings).map_err(mistake)? {
-                Ok(more) => {
+            // What earlier steps still owe may be met by what arrived in this one, and so may what this
+            // step owes, seen with the state as it is after the action when that is known (ADR 0052).
+            let defs = &self.program.randoms;
+            let mut owed = Vec::new();
+            for o in &model.owed {
+                let env = o.env(defs);
+                let line = o.line();
+                let mut row = Vec::new();
+                for e in effects {
+                    let fits = effect_matches(&line, e, &env, &o.kinds)
+                        .map_err(|e| Violation {
+                            kind: Kind::Specification,
+                            check: o.action.clone(),
+                            expected: String::new(),
+                            observed: e.0,
+                        })?
+                        .is_some();
+                    row.push(fits);
+                }
+                owed.push(row);
+            }
+            let (state, members) = match &changes {
+                Some(changes) => {
+                    let (mut state, mut members) = (model.state.clone(), model.members.clone());
+                    for c in changes {
+                        c.clone().apply(&mut state, &mut members);
+                    }
+                    (state, members)
+                }
+                None => (model.state.clone(), model.members.clone()),
+            };
+            let after = Env {
+                state: &state,
+                members: Some(&members),
+                ..env.with(&bound)
+            };
+            let own = expand(&eventually_defs(action, rule), &after).map_err(mistake)?;
+            for line in &own {
+                let mut row = Vec::new();
+                for e in effects {
+                    row.push(
+                        effect_matches(line, e, &after, &rule.bindings)
+                            .map_err(mistake)?
+                            .is_some(),
+                    );
+                }
+                owed.push(row);
+            }
+            match match_effects(&lines, effects, &env, &rule.bindings, &owed).map_err(mistake)? {
+                Ok((more, met)) => {
                     for i in 0..lines.len() {
                         if let Some(v) = late(i)? {
                             return Err(v);
                         }
                     }
                     bound.extend(more);
+                    let earlier = model.owed.len();
+                    own_met = met[earlier..].to_vec();
+                    let mut k = 0;
+                    model.owed.retain(|_| {
+                        k += 1;
+                        !met[k - 1]
+                    });
                 }
                 Err(unpaired) => {
                     if !unpaired.unaccounted
@@ -3261,15 +3610,57 @@ impl Spec {
                     {
                         return Err(v);
                     }
-                    return Err(violation(
-                        Kind::Effect,
-                        unpaired.expected,
-                        unpaired.observed,
-                    ));
+                    // An event no line takes is the same failure whichever step it arrived during, so
+                    // the check is named after the action that opened its session, for shrinking to keep
+                    // it.
+                    let opener = match &unpaired.first_unaccounted {
+                        Some(Observed::Event(e)) => model
+                            .opened_by
+                            .iter()
+                            .find(|(h, _)| *h == e.handle)
+                            .map(|(_, a)| a.clone()),
+                        _ => None,
+                    };
+                    let mut v = violation(Kind::Effect, unpaired.expected, unpaired.observed);
+                    if let Some(opener) = opener {
+                        v.check = opener;
+                    }
+                    return Err(v);
                 }
             }
         }
         bound.extend(created);
+        // The rule's calls to dependencies imitated from a specification (ADR 0031).
+        let call_lines: Vec<&EffectDef> = rule.effects.iter().filter(|d| is_call(d)).collect();
+        if !call_lines.is_empty() {
+            let env = Env {
+                args: &call.args,
+                bindings: &bound,
+                state: &model.state,
+                defs: &self.program.randoms,
+                members: Some(&model.members),
+            };
+            let mut more = Vec::new();
+            for line in expand(&call_lines, &env).map_err(mistake)? {
+                let mut names = bound.clone();
+                names.extend(more.iter().cloned());
+                let env = env.with(&names);
+                match self
+                    .claim(&line, step_calls, &env, &rule.bindings)
+                    .map_err(mistake)?
+                {
+                    Some(b) => more.extend(b),
+                    None => {
+                        return Err(violation(
+                            Kind::Effect,
+                            show_line(&line, &env).map_err(mistake)?,
+                            self.calls_shown(step_calls),
+                        ));
+                    }
+                }
+            }
+            bound.extend(more);
+        }
         let env = Env {
             args: &call.args,
             bindings: &bound,
@@ -3282,16 +3673,362 @@ impl Spec {
             Some(changes) => changes,
             None => self.changes(model, action, rule, &env).map_err(mistake)?,
         };
-        let window = self
-            .window(model, action, rule, &env, response)
-            .map_err(mistake)?;
-        model.windows.extend(window);
-        self.judge(model, response.events.clone(), response.taken)?;
         for change in changes {
             change.apply(&mut model.state, &mut model.members);
         }
+        // What the step owes after later steps, seeing the state as it is after the action (ADR 0052).
+        let env = Env {
+            args: &call.args,
+            bindings: &bound,
+            state: &model.state,
+            defs: &self.program.randoms,
+            members: Some(&model.members),
+        };
+        let owed = expand(&eventually_defs(action, rule), &env).map_err(mistake)?;
+        let owed: Vec<Owed> = owed
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !own_met.get(*i).copied().unwrap_or(false))
+            .map(|(_, l)| Owed {
+                step: model.step,
+                action: action.name.clone(),
+                met: false,
+                def: l.def.clone(),
+                each: l.each,
+                args: call.args.clone(),
+                bindings: bound.clone(),
+                state: model.state.clone(),
+                members: model.members.clone(),
+                kinds: rule.bindings.clone(),
+            })
+            .collect();
+        model.owed.extend(owed);
+        // Which step made what the dependencies now owe, for reports (ADR 0052).
+        for (d, inst) in model.infra.iter().enumerate() {
+            if let Some(s) = spec_imitation(&**inst) {
+                for o in &s.owed {
+                    model.caused.entry((d, o.id)).or_insert_with(|| {
+                        (
+                            model.step,
+                            action
+                                .reaction
+                                .clone()
+                                .unwrap_or_else(|| action.name.clone()),
+                        )
+                    });
+                }
+            }
+        }
         for inv in &self.program.invariants {
             check_invariant(inv, &action.name, model, &self.program.randoms)?;
+        }
+        Ok(())
+    }
+}
+
+impl Spec {
+    /// Takes the first call of the step to a dependency imitated from a specification that `line` matches
+    /// and no other line has taken: what the line binds, or `None` when there is none (ADR 0031).
+    fn claim(
+        &self,
+        line: &Line,
+        step_calls: &mut StepCalls,
+        env: &Env,
+        kinds: &[(String, Scalar)],
+    ) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+        let deps = &self.program.dependencies;
+        for (k, (i, o)) in step_calls.observed.iter().enumerate() {
+            if step_calls.claimed.contains(&k) || deps[*i].spec.is_none() {
+                continue;
+            }
+            if let Some(b) = call_matches(line, &deps[*i].name, o, env, kinds)? {
+                step_calls.claimed.push(k);
+                return Ok(Some(b));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The step's calls to dependencies imitated from a specification that no line has taken, as a report
+    /// shows them.
+    fn calls_shown(&self, step_calls: &StepCalls) -> String {
+        let deps = &self.program.dependencies;
+        let shown: Vec<String> = step_calls
+            .observed
+            .iter()
+            .enumerate()
+            .filter(|(k, (i, _))| !step_calls.claimed.contains(k) && deps[*i].spec.is_some())
+            .map(|(_, (i, o))| show_spec_call(&deps[*i].name, o))
+            .collect();
+        if shown.is_empty() {
+            "no such call".to_string()
+        } else {
+            shown.join("; ")
+        }
+    }
+}
+
+/// How many obligations settling sends before it gives up, so that a service and a dependency that keep
+/// owing each other cannot hold a test case forever.
+const SETTLE_STEPS: usize = 100;
+
+/// What dependencies imitated from a specification owe the service (ADR 0052).
+impl Spec {
+    /// Everything they have owed so far, with how many times each has been sent.
+    fn owed_by_dependencies<'a>(
+        &self,
+        model: &'a Model,
+    ) -> Vec<(usize, &'a spec_imitation::Obligation, u32)> {
+        let mut out = Vec::new();
+        for (d, inst) in model.infra.iter().enumerate() {
+            if let Some(s) = spec_imitation(&**inst) {
+                for o in &s.owed {
+                    let n = model.sent.get(&(d, o.id)).copied().unwrap_or(0);
+                    out.push((d, o, n));
+                }
+            }
+        }
+        out
+    }
+
+    /// The obligation `id` of dependency `d`, as the model last saw it.
+    fn obligation(&self, model: &Model, d: usize, id: usize) -> spec_imitation::Obligation {
+        spec_imitation(&*model.infra[d])
+            .and_then(|s| s.owed.iter().find(|o| o.id == id))
+            .cloned()
+            .expect("an obligation the model knows")
+    }
+
+    /// The randoms of dependency `d`'s specification.
+    fn spec_defs(&self, d: usize) -> &[RandomDef] {
+        &self.program.dependencies[d]
+            .spec
+            .as_ref()
+            .expect("a dependency imitated from its specification")
+            .program
+            .randoms
+    }
+
+    /// A step in which dependency `d` sends obligation `o`, as a report names it, such as
+    /// `provider: POST /webhooks/provider (from create#1)`.
+    fn owed_call(&self, model: &Model, d: usize, o: &spec_imitation::Obligation, now: i64) -> Call {
+        let dep = &self.program.dependencies[d];
+        let shown = match o.sending(self.spec_defs(d), now) {
+            Ok(s) => format!("{} {}", s.method, s.path),
+            Err(_) => o.action.clone(),
+        };
+        let cause = match model.caused.get(&(d, o.id)) {
+            Some((step, action)) => format!(" (from {action}#{step})"),
+            None => String::new(),
+        };
+        Call {
+            action: format!("{}: {shown}{cause}", dep.name),
+            args: Vec::new(),
+            index: 0,
+            now,
+            delivery: None,
+            new_environment: false,
+            routing: Vec::new(),
+            chosen: Vec::new(),
+            departures: Vec::new(),
+            disconnect: 0,
+            owed: Some((d, o.id)),
+            reaction: None,
+        }
+    }
+
+    /// Sends what the step's dependency owes to the port its URL names, and takes what the service did.
+    fn run_owed(&self, ports: &mut Ports, model: &Model, call: &Call) -> Response {
+        let (d, id) = call.owed.expect("an obligation");
+        let o = self.obligation(model, d, id);
+        let sending = o
+            .sending(self.spec_defs(d), call.now)
+            .unwrap_or_else(|e| spec_error(&call.action, EvalError(e)));
+        let Ports {
+            by_name,
+            sessions,
+            infra,
+            ..
+        } = ports;
+        if let Some(infra) = infra.as_ref() {
+            infra.advance(call.now);
+        }
+        let args = vec![
+            ("METHOD".to_string(), Arg::Word(sending.method.clone())),
+            ("path".to_string(), Arg::Text(sending.path.clone())),
+            ("headers".to_string(), Arg::Headers(sending.headers.clone())),
+            ("body".to_string(), Arg::Text(sending.body.clone())),
+        ];
+        let mut start = Instant::now();
+        if !by_name.contains_key(&sending.host) {
+            spec_error(
+                &call.action,
+                EvalError(format!(
+                    "`{}` sends to `{}`, which is not a port of a service; its URL names one as `{{<service>.<port>}}`",
+                    self.program.dependencies[d].name, sending.host
+                )),
+            );
+        }
+        let fields = match set_clocks(by_name, call.now) {
+            Err(e) => Err(NoResponse::Failed(format!(
+                "the service's clock could not be set: {e}"
+            ))),
+            Ok(()) => match by_name
+                .get_mut(&sending.host)
+                .expect("found above")
+                .connect()
+            {
+                Err(e) => Err(NoResponse::Failed(e.to_string())),
+                Ok(mut stream) => {
+                    start = Instant::now();
+                    exchange(
+                        &mut *stream,
+                        "http",
+                        &args,
+                        &self.program.settings,
+                        start + IO_TIMEOUT,
+                    )
+                    .map_err(NoResponse::Failed)
+                }
+            },
+        };
+        let elapsed = start.elapsed();
+        wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);
+        let env = Env {
+            args: &[],
+            bindings: &[],
+            state: &model.state,
+            defs: &self.program.randoms,
+            members: Some(&model.members),
+        };
+        let arrived = await_step(by_name, sessions, (&[], &[], None), &env, &[], start);
+        let out_of_memory = killed(by_name);
+        let infra = infra.as_ref().map(|infra| {
+            self.infra_step(
+                infra,
+                Instant::now() + IO_TIMEOUT,
+                IO_TIMEOUT,
+                Vec::new(),
+                None,
+            )
+        });
+        Response {
+            fields,
+            elapsed,
+            effects: arrived.effects,
+            matched: Vec::new(),
+            out_of_memory,
+            start,
+            events: arrived.events,
+            infra,
+            platform: Vec::new(),
+        }
+    }
+
+    /// Checks a step in which a dependency sent what it owes: it meets the service's `eventually … from`
+    /// line for it, whose block says what the service does each time it comes (ADR 0052).
+    fn check_owed(
+        &self,
+        model: &mut Model,
+        call: &Call,
+        response: &Response,
+    ) -> Result<(), Violation> {
+        let (d, id) = call.owed.expect("an obligation");
+        *model.sent.entry((d, id)).or_default() += 1;
+        let dep = &self.program.dependencies[d];
+        let o = self.obligation(model, d, id);
+        let mistake = |observed: String| Violation {
+            kind: Kind::Specification,
+            check: call.action.clone(),
+            expected: String::new(),
+            observed,
+        };
+        let sending = o.sending(self.spec_defs(d), call.now).map_err(mistake)?;
+        let occurrence = Observed::Effect(Effect::Connection {
+            destination: sending.host.clone(),
+            received: Received::Http {
+                method: sending.method.clone(),
+                path: sending.path.clone(),
+                headers: sending.headers.clone(),
+                body: sending.body.clone().into_bytes(),
+            },
+            at: None,
+        });
+        let defs = &self.program.randoms;
+        let mut found = None;
+        for (k, owed) in model.owed.iter().enumerate() {
+            let from_dep = matches!(
+                &owed.def.kind,
+                EffectDefKind::Http { from: Some(f), .. } if *f == dep.name
+            );
+            if !from_dep {
+                continue;
+            }
+            let env = owed.env(defs);
+            if let Some(b) = effect_matches(&owed.line(), &occurrence, &env, &owed.kinds)
+                .map_err(|e| mistake(e.0))?
+            {
+                found = Some((k, b));
+                break;
+            }
+        }
+        // What a dependency owes and no line expects: the specifications disagree (ADR 0052).
+        let Some((k, bound)) = found else {
+            return Err(mistake(format!(
+                "`{}` sent {} {} to `{}` with body {}, which no `eventually … from {}` line of the specification expects; the two specifications must agree",
+                dep.name, sending.method, sending.path, sending.host, sending.body, dep.name
+            )));
+        };
+        model.owed[k].met = true;
+        let owed = model.owed[k].clone();
+        let Some(r) = owed.def.block else {
+            return Ok(());
+        };
+        let mut args = owed.args.clone();
+        args.extend(owed.bindings.iter().cloned());
+        args.extend(owed.each.iter().cloned());
+        args.extend(bound);
+        let reaction = Call {
+            args,
+            owed: None,
+            reaction: Some(r),
+            ..call.clone()
+        };
+        let name = self.program.reactions[r].name.clone();
+        self.check_step(model, &reaction, response)
+            .map_err(|mut v| {
+                if v.check == name {
+                    v.check = owed.action.clone();
+                }
+                v
+            })
+    }
+
+    /// Sends, in order, everything the dependencies still owe and have never sent, as steps of their own,
+    /// when the test case has run its last step (ADR 0052).
+    fn send_owed(&self, ports: &mut Ports, model: &mut Model) -> Result<(), Violation> {
+        for _ in 0..SETTLE_STEPS {
+            let next = self
+                .owed_by_dependencies(model)
+                .into_iter()
+                .find(|(_, _, n)| *n == 0)
+                .map(|(d, o, _)| (d, o.clone()));
+            let Some((d, o)) = next else {
+                return Ok(());
+            };
+            let Value::Time(now) = model.state[NOW] else {
+                unreachable!("checked: `now` is a time")
+            };
+            let call = self.owed_call(model, d, &o, now);
+            let mut c = Choices::replay(&[]);
+            let response = self.run(ports, model, &call, &mut c);
+            self.check(model, &call, &response).map_err(|mut v| {
+                v.observed = format!(
+                    "{}, when `{}` was sent at settling",
+                    v.observed, call.action
+                );
+                v
+            })?;
         }
         Ok(())
     }
@@ -3490,6 +4227,9 @@ impl Spec {
 
     /// What dependency `i`'s handles are called, such as `message`.
     fn handle_word(&self, i: usize) -> &'static str {
+        if self.program.dependencies[i].spec.is_some() {
+            return "call";
+        }
         crate::imitation::imitation(&self.program.dependencies[i].imitation)
             .expect("checked: a known imitation")
             .declaration()
@@ -3499,6 +4239,13 @@ impl Spec {
     /// Puts what each dependency holds of each resource in `state`, as `<dependency>.<resource>`.
     fn read_infra(&self, infra: &[Box<dyn Instance>], state: &mut BTreeMap<String, Value>) {
         for (i, d) in self.program.dependencies.iter().enumerate() {
+            // A dependency imitated from its specification holds its states (ADR 0031).
+            if let Some(imitation) = spec_imitation(&*infra[i]) {
+                for (name, v) in imitation.states() {
+                    state.insert(format!("{}.{name}", d.name), v.clone());
+                }
+                continue;
+            }
             let handle = self.handle_word(i);
             for r in &d.resources {
                 let v = from_val(&infra[i].read(&r.name), handle);
@@ -3620,6 +4367,8 @@ impl Spec {
                     chosen: Vec::new(),
                     departures: Vec::new(),
                     disconnect: 0,
+                    owed: None,
+                    reaction: None,
                 }
             })
             .collect();
@@ -3814,20 +4563,28 @@ impl Spec {
             by_name, sessions, ..
         } = ports;
         wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);
-        let effects = all_effects(by_name, false)
-            .map(|e| e.map(observed))
-            .map_err(|e| e.to_string())
-            .transpose();
+        let elapsed = start.elapsed();
+        // The step lasts until the bounds of its effect lines have passed (ADR 0053). Lines that read what
+        // the operation bound are not known here, and wait only for the service.
+        let (lines, defs) = match rule(action, &env) {
+            Ok(r) => {
+                let defs = effect_defs(action, r);
+                (expand(&defs, &env).unwrap_or_default(), defs)
+            }
+            Err(_) => (Vec::new(), Vec::new()),
+        };
+        let (each, end) = deadlines(&defs, &lines, &env, start);
+        let kinds = rule(action, &env).map_or(&[][..], |r| &r.bindings);
+        let arrived = await_step(by_name, sessions, (&lines, &each, end), &env, kinds, start);
         let out_of_memory = killed(by_name);
         Response {
             fields,
-            elapsed: start.elapsed(),
-            effects,
-            matched: Vec::new(),
+            elapsed,
+            effects: arrived.effects,
+            matched: arrived.matched,
             out_of_memory,
             start,
-            events: sessions.take(),
-            taken: Instant::now(),
+            events: arrived.events,
             infra: Some(step),
             platform: Vec::new(),
         }
@@ -4001,7 +4758,7 @@ fn enter(members: &mut BTreeMap<String, Vec<Value>>, name: &str, v: &Value) {
 }
 
 /// One change to the state, with its values evaluated.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Change {
     Set(String, Value),
     /// A map's entry, set to a value or removed.
@@ -4096,6 +4853,9 @@ impl Spec {
         call: &Call,
         response: &Response,
     ) -> Result<(), Violation> {
+        if call.owed.is_some() {
+            return self.check_owed(model, call, response);
+        }
         let Some(step) = &response.infra else {
             return self.check_one(
                 model,
@@ -4136,16 +4896,59 @@ impl Spec {
                 observed: format!("a TLS handshake failed: {why}"),
             });
         }
+        // A mistake in a dependency's specification, found while imitating it, is not the service's
+        // (ADR 0031).
+        for (i, d) in deps.iter().enumerate() {
+            if let Some(mistake) =
+                spec_imitation(&*step.snapshot[i]).and_then(|s| s.mistakes.last())
+            {
+                return Err(Violation {
+                    kind: Kind::Specification,
+                    check: step_check,
+                    expected: String::new(),
+                    observed: format!("in `{}`'s specification: {mistake}", d.name),
+                });
+            }
+        }
         if let Some((i, what)) = step.unsupported.first() {
-            return Err(Violation {
-                kind: Kind::Imitation,
-                check: format!("{} imitation", deps[*i].name),
-                expected: format!(
-                    "the service uses `{}` within what the `{}` imitation implements",
-                    deps[*i].name, deps[*i].imitation
-                ),
-                observed: format!("it sent {what}, which the imitation does not implement"),
+            let d = &deps[*i];
+            return Err(match &d.spec {
+                // A request no action of the dependency's specification reads (ADR 0031).
+                Some(spec) => Violation {
+                    kind: Kind::Imitation,
+                    check: format!("{} imitation", d.name),
+                    expected: format!(
+                        "the service sends `{}` requests that `{}` describes",
+                        d.name, spec.file
+                    ),
+                    observed: format!("it sent {what}"),
+                },
+                None => Violation {
+                    kind: Kind::Imitation,
+                    check: format!("{} imitation", d.name),
+                    expected: format!(
+                        "the service uses `{}` within what the `{}` imitation implements",
+                        d.name, d.imitation
+                    ),
+                    observed: format!("it sent {what}, which the imitation does not implement"),
+                },
             });
+        }
+        // A call with arguments the dependency's specification does not hold (ADR 0031).
+        for (i, o) in &step.observed {
+            if let Some((_, pbt_imitation::Val::Text(why))) =
+                o.fields.iter().find(|(n, _)| n == "outside")
+            {
+                return Err(Violation {
+                    kind: Kind::Effect,
+                    check: step_check,
+                    expected: format!(
+                        "the service uses `{}` within its specification",
+                        deps[*i].name
+                    ),
+                    observed: format!("{}: {why}", show_spec_call(&deps[*i].name, o)),
+                });
+            }
         }
         if let Err(waited) = step.settled {
             let shown = value::duration(waited.as_millis() as i64);
@@ -4196,7 +4999,29 @@ impl Spec {
                 self.check_one(model, sub, &sub_response, &mut expected, &mut step_calls),
             )?;
         }
-        self.check_dependency_calls(&step_check, &expected, &step.observed)
+        // Every call to a dependency imitated from a specification is one a line took (ADR 0031).
+        let untaken: Vec<String> = step_calls
+            .observed
+            .iter()
+            .enumerate()
+            .filter(|(k, (i, _))| deps[*i].spec.is_some() && !step_calls.claimed.contains(k))
+            .map(|(_, (i, o))| show_spec_call(&deps[*i].name, o))
+            .collect();
+        if let Some(first) = untaken.first() {
+            return Err(Violation {
+                kind: Kind::Effect,
+                check: step_check,
+                expected: "no other call to a dependency".to_string(),
+                observed: first.clone(),
+            });
+        }
+        let others: Vec<(usize, pbt_imitation::Observed)> = step
+            .observed
+            .iter()
+            .filter(|(i, _)| deps[*i].spec.is_none())
+            .cloned()
+            .collect();
+        self.check_dependency_calls(&step_check, &expected, &others)
     }
 }
 
@@ -4265,7 +5090,13 @@ impl Spec {
             defs: &self.program.randoms,
             members: Some(&model.members),
         };
-        let rule = rule(action, &env).ok();
+        // Rules that test what a call to a dependency answered are chosen once the call is known
+        // (ADR 0031).
+        let rule = if action.call_bindings.is_empty() {
+            rule(action, &env).ok()
+        } else {
+            None
+        };
         let limit = rule
             .filter(|r| !r.within_reads_response)
             .and_then(|r| r.within.as_ref())
@@ -4358,20 +5189,10 @@ impl Spec {
         // The services may still be at work between themselves (ADR 0041).
         wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);
 
-        // Event lines are judged in windows, while later actions run, so the action does not wait for them
-        // (ADR 0036).
-        let defs: Vec<&EffectDef> = rule
-            .map(|r| {
-                r.effects
-                    .iter()
-                    .chain(&action.effects)
-                    .filter(|d| !is_event(d) && !is_dependency(d))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // The effect lines with a bound may be matched after the response, until their bound has passed.
-        // Their bounds, and what they match, may read the response's bindings. A wrong response is reported
-        // before any effect, so there is nothing to wait for then.
+        // The effect lines may be matched after the response, until the step ends. Their bounds, and what
+        // they match, may read the response's bindings. A wrong response is reported before any effect, so
+        // there is nothing to wait for then.
+        let defs: Vec<&EffectDef> = rule.map(|r| effect_defs(action, r)).unwrap_or_default();
         let bound = match (rule, &fields) {
             (Some(r), Ok(f)) => {
                 match match_fields(&r.fields, &r.bindings, f, self.fields_of(action), &env) {
@@ -4381,75 +5202,16 @@ impl Spec {
             }
             _ => None,
         };
-        let lines = match &bound {
-            Some(b) => expand(&defs, &env.with(b)).unwrap_or_default(),
-            None => Vec::new(),
+        let (lines, defs) = match &bound {
+            Some(b) => (expand(&defs, &env.with(b)).unwrap_or_default(), defs),
+            None => (Vec::new(), Vec::new()),
         };
-        let mut matched = vec![None; lines.len()];
-        let effects = (|| {
-            let waits = lines.iter().any(|l| l.def.within.is_some());
-            let bound = bound.as_deref().unwrap_or_default();
-            let env = env.with(bound);
-            let deadlines: Vec<Option<Instant>> = lines
-                .iter()
-                .map(|l| {
-                    let d = l.with(&env, |env| positive(l.def.within.as_ref()?, env).ok())?;
-                    Some(start + d)
-                })
-                .collect();
-            // When each line first matched: an outbound request's or an event's own time, or the time of the
-            // check that saw a file so.
-            let note = |seen: &[Observed], checked: Instant, matched: &mut [Option<Duration>]| {
-                for (i, line) in lines.iter().enumerate() {
-                    if deadlines[i].is_none() || matched[i].is_some() {
-                        continue;
-                    }
-                    for o in seen {
-                        if effect_matches(line, o, &env, &rule.expect("bound").bindings)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                        {
-                            let t = o.at().unwrap_or(checked).saturating_duration_since(start);
-                            matched[i] = Some(matched[i].map_or(t, |m: Duration| m.min(t)));
-                        }
-                    }
-                }
-            };
-            // A runner that cannot look without taking is checked once, below, unless events can come.
-            if waits {
-                loop {
-                    let checked = Instant::now();
-                    let Some(effects) = all_effects(by_name, true)? else {
-                        break;
-                    };
-                    let seen = observed(effects);
-                    note(&seen, checked, &mut matched);
-                    let now = Instant::now();
-                    let waiting = deadlines
-                        .iter()
-                        .zip(matched.iter())
-                        .any(|(d, m)| m.is_none() && d.is_some_and(|d| now < d));
-                    if !waiting {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-            let checked = Instant::now();
-            let Some(effects) = all_effects(by_name, false)? else {
-                return Ok(None);
-            };
-            let seen = observed(effects);
-            if waits {
-                note(&seen, checked, &mut matched);
-            }
-            Ok::<_, std::io::Error>(Some(seen))
-        })()
-        .map_err(|e| e.to_string())
-        .transpose();
+        let bound = bound.unwrap_or_default();
+        let env = env.with(&bound);
+        let (each, end) = deadlines(&defs, &lines, &env, start);
+        let kinds = rule.map_or(&[][..], |r| &r.bindings);
+        let arrived = await_step(by_name, sessions, (&lines, &each, end), &env, kinds, start);
         let out_of_memory = killed(by_name);
-        let events = sessions.take();
         // The service may use its dependencies in answering (ADR 0038).
         let infra = infra.as_ref().map(|infra| {
             self.infra_step(
@@ -4463,16 +5225,20 @@ impl Spec {
         Response {
             fields,
             elapsed,
-            effects,
-            matched,
+            effects: arrived.effects,
+            matched: arrived.matched,
             out_of_memory,
             start,
-            events,
-            taken: Instant::now(),
+            events: arrived.events,
             infra,
             platform: Vec::new(),
         }
     }
+}
+
+/// The imitation of a dependency from its specification, if `instance` is one (ADR 0031).
+fn spec_imitation(instance: &dyn Instance) -> Option<&SpecImitation> {
+    instance.as_any()?.downcast_ref::<SpecImitation>()
 }
 
 /// Whether the imitation `name` declares the `disconnect` choice (ADR 0048).

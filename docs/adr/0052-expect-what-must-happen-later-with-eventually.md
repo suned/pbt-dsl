@@ -42,7 +42,7 @@ stay few.
 
 `within <duration>` is not this. It bounds how fast the service does what its step caused, in real time
 ([ADR 0030](0030-resources-in-the-dsl.md)), and
-[ADR 0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) (proposed) makes every step
+[ADR 0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) makes every step
 wait until the bounds of its effect lines have passed, so that everything that arrives in a step was caused
 by it. An obligation is about order, not speed: something owed after later steps have happened.
 
@@ -304,5 +304,5 @@ How this combines with faults is left to the record on faults.
   can meet one whose pattern does not tell them apart.
 - Every test case ends with settling, which costs the time the service takes to deal with what was owed. A
   failure found there is reported at the step that made the obligation.
-- If accepted, ADR 0031's provider and `deposits` specifications use it, and the open question on rules
+- ADR 0031's provider and `deposits` specifications use it, and the open question on rules
   over the whole run (its obligations) is settled in part.

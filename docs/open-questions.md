@@ -201,7 +201,9 @@ starting points, not recommendations.
   found at a later `get_balance`, it cannot reach its smallest case, which fails at the order itself,
   because shrinking keeps only cases that fail the same check
   ([ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md)), and the balance that
-  would move the failure there is the next value down.
+  would move the failure there is the next value down. `deposits`' `late-processing` stalls likewise when
+  it is found at `balance`, after the succeeded report was sent again behind the processing one: its
+  smallest case fails at `get`, a check of its own.
 - **Deleting a step that a later value refers to.** An `earlier` value is drawn as an index into the values
   drawn so far, so deleting the step that drew one shifts what later choices mean: deleting
   `delete-keeps-pixels`' harmless first step, a `fill` of a canvas that does not exist, turned the steps
@@ -234,10 +236,6 @@ starting points, not recommendations.
 - **Schema import.** Deriving generators and baseline properties from OpenAPI and GraphQL schemas.
   [ADR 0033](adr/0033-graphql-in-the-dsl.md) reads a GraphQL schema only to check documents, variables and
   `data` patterns, not to draw values.
-- **Functions for providers' protocols.** A specification of a third-party API used as a fake
-  ([ADR 0017](adr/0017-test-services-that-depend-on-other-services.md)) needs computations the model
-  language does not have, such as an HMAC signature over a webhook's body. Which functions, and whether
-  they are built in or come with an adapter. ADR 0031 adds `json` and `hmac_sha256`, built in.
 - **Bounding the number of calls.** A service that retries a failed call to a dependency without limit
   passes an effect line for the call, since a call and its retries after failed attempts are one effect
   ([ADR 0040](adr/0040-make-the-dsl-s-syntax-consistent.md)). Whether a line can bound how many attempts
@@ -420,7 +418,8 @@ starting points, not recommendations.
   actions and the state they keep, and for "hears nothing more" partly over a framework rule (an event
   nobody expected is a violation, [ADR 0034](adr/0034-graphql-subscriptions-in-the-dsl.md)), so a reviewer
   has to rebuild it from several places. In `fulfilment`, a shipment cannot be expected at the action that
-  reserved the order, because it may happen at a later delivery.
+  reserved the order, because it may happen at a later delivery; [ADR 0052](adr/0052-expect-what-must-happen-later-with-eventually.md)'s
+  `eventually` lines now state it there.
 
   The direction discussed is to extend `invariant`
   ([ADR 0019](adr/0019-check-invariants-after-every-action.md)) rather than add a construct. Today an
@@ -432,11 +431,10 @@ starting points, not recommendations.
   - **scope**: a rule that holds from some event on ("once a subscription is closed"), so that the history
     is part of the rule. The alternative is to keep history in the model, as `rooms` keeps `listening`,
     which is smaller but leaves the rule's meaning spread over the actions that change that state;
-  - **obligations**: something that must follow, within a bound
-    ([ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)'s windows, tied to a
-    rule rather than an action) or once the system has settled. An unbounded "eventually" can only be
-    checked at a point where the run has settled, so it is decided with settled state above and
-    [ADR 0027](adr/0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md).
+  - **obligations**: something that must follow, within a bound or once the system has settled.
+    [ADR 0052](adr/0052-expect-what-must-happen-later-with-eventually.md) decides them in an action, as
+    `eventually` lines checked when the test case settles; a deadline on one, and obligations in a rule
+    that belongs to no action, are still open.
 
   Constraints: the forms should stay few. A small fixed set (always, never after, only after, followed by
   within a bound, followed by once settled) covers most rules written in practice (Dwyer, Avrunin and

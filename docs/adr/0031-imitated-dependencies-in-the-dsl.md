@@ -836,6 +836,6 @@ both:
   without a value, `any` in an `afterwards` line's target outside a dependency's specification, a
   request to a URL outside one, and, for each action of a dependency's specification, that its request
   can be read back into its arguments (ADR 0017).
-- If accepted, the open questions on answers to the service's requests and on functions for providers'
+- The open questions on answers to the service's requests and on functions for providers'
   protocols are settled for HTTP, and ADR 0017 can be accepted with it. New open question: a step a
   dependency takes on its own.

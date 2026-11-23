@@ -333,24 +333,7 @@ impl Lexer<'_> {
                         parts.push(StrTok::Lit(std::mem::take(&mut lit)));
                     }
                     let inner = self.pos;
-                    loop {
-                        match self.bump() {
-                            Some('}') => break,
-                            Some('"') => {
-                                return Err(Diagnostic::new(
-                                    self.pos - 1..self.pos,
-                                    "strings inside `{…}` are not supported. `{` starts an interpolation, such as `{key}`; for a literal `{`, write `\\{`",
-                                ));
-                            }
-                            None | Some('\n') => {
-                                return Err(Diagnostic::new(
-                                    at..self.pos,
-                                    "this `{` has no closing `}`. `{` starts an interpolation, such as `{key}`; for a literal `{`, write `\\{`",
-                                ));
-                            }
-                            Some(_) => {}
-                        }
-                    }
+                    self.interpolation(at)?;
                     parts.push(StrTok::Interp(inner..self.pos - 1));
                 }
                 None | Some('\n') => {
@@ -367,6 +350,42 @@ impl Lexer<'_> {
         }
         self.push(Tok::Str(parts), start);
         Ok(())
+    }
+}
+
+impl Lexer<'_> {
+    /// Skips the expression inside a string's `{…}`, after the `{` at byte `at`, up to and including its
+    /// closing `}`. The expression may hold objects, with braces of their own, and strings, with
+    /// interpolations of their own (ADR 0031).
+    fn interpolation(&mut self, at: usize) -> Result<(), Diagnostic> {
+        let unclosed = |end: usize| {
+            Diagnostic::new(
+                at..end,
+                "this `{` has no closing `}`. `{` starts an interpolation, such as `{key}`; for a literal `{`, write `\\{`",
+            )
+        };
+        let mut depth = 0;
+        loop {
+            match self.bump() {
+                Some('}') if depth == 0 => return Ok(()),
+                Some('}') => depth -= 1,
+                Some('{') => depth += 1,
+                Some('"') => loop {
+                    let quote = self.pos;
+                    match self.bump() {
+                        Some('"') => break,
+                        Some('\\') => {
+                            self.bump();
+                        }
+                        Some('{') => self.interpolation(quote)?,
+                        None | Some('\n') => return Err(unclosed(self.pos)),
+                        Some(_) => {}
+                    }
+                },
+                None | Some('\n') => return Err(unclosed(self.pos)),
+                Some(_) => {}
+            }
+        }
     }
 }
 

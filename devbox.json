@@ -49,7 +49,7 @@
         "npm ci --prefix crates/pbt/tests/cognito --no-audit --no-fund",
         "cargo build -p pbt-vmm",
         "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
-        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm --test fulfilment_vm --test shop_vm --test referrals_vm --test notes_vm --test loyalty_vm --test notices_vm -- --ignored --nocapture --test-threads=3",
+        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm --test fulfilment_vm --test shop_vm --test deposits_vm --test referrals_vm --test notes_vm --test loyalty_vm --test notices_vm -- --ignored --nocapture --test-threads=3",
         "cargo test -p pbt --test tls_vm --test cognito_vm --test gateway_vm -- --ignored --nocapture --test-threads=1"
       ],
       "lint": [
