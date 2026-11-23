@@ -94,6 +94,13 @@ faults; the acceptance tests leave it out. Its bugs are caught with plain proces
 in a VM of its own (`shop_vm`, one bug in each service). Its self-check runs the three services as
 processes, with a proxy between checkout and payments that loses that answer when a step says so.
 
+`shop` is also specified one service at a time ([ADR 0031](../docs/adr/0031-imitated-dependencies-in-the-dsl.md)):
+`inventory/inventory.pbt` and `payments/payments.pbt` test those services on their own, and
+`checkout/checkout.pbt` tests checkout against imitations of the other two made from those specifications.
+Each bug is then found by the specification of the service it lives in, and checkout's are `effect`
+violations at the line for the call it got wrong, a price it did not ask for or a release it did not send.
+The test that runs them is `crates/pbt/tests/shop_imitated.rs`.
+
 `referrals` is specified in `referrals.pbt`. It is the target for running services packaged as AWS
 Lambda functions ([ADR 0043](../docs/adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)): two functions in
 Go with `aws-lambda-go`, `api` behind a function URL and `events` behind an SQS event source, with `store`

@@ -35,9 +35,15 @@ fn run(variant: &str, cases: usize) -> stateful::Report<pbt_dsl::Call> {
 
 #[test]
 fn correct() {
-    match run("correct", 20).result {
+    let report = run("correct", 20);
+    let steps: Vec<String> = report
+        .steps
+        .iter()
+        .map(|c| format!("{} {:?}", c.action, c.args))
+        .collect();
+    match report.result {
         RunResult::Passed { .. } => {}
-        other => panic!("{other:#?}"),
+        other => panic!("{other:#?}\n{steps:#?}"),
     }
 }
 

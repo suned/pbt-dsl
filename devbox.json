@@ -55,7 +55,7 @@
       "lint": [
         "cargo fmt --check",
         "cargo clippy --workspace --all-targets -- -D warnings",
-        "cargo run -q -p pbt -- fmt --check corpus/*/*.pbt",
+        "cargo run -q -p pbt -- fmt --check corpus/*/*.pbt corpus/shop/*/*.pbt",
         "cd guest && cargo fmt --check && cargo clippy -- -D warnings"
       ],
       "build-guest": [

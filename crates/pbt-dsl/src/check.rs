@@ -3398,7 +3398,64 @@ impl Checker {
                 }
             }
             let mut bound: Vec<(String, Ty, Span)> = Vec::new();
-            let mut fields = self.expect(decl, r.expect, &scope, &param_types, &mut bound);
+            // The rule's calls to dependencies imitated from a specification come first: they were answered
+            // before the service responded, so the response and the rule's other lines may use what they
+            // bind (ADR 0031).
+            self.used.clear();
+            let is_call = |e: &&&Effect| {
+                matches!(
+                    &e.kind,
+                    EffectKind::Http { destination: Some(d), .. }
+                        if matches!(&d.kind, ExprKind::Read(dep, _) if self.spec_deps.contains_key(&dep.name))
+                )
+            };
+            let (calls, others): (Vec<&Effect>, Vec<&Effect>) =
+                r.effects.iter().copied().partition(|e| is_call(&e));
+            let mut call_defs = Vec::new();
+            let mut call_wheres = Vec::new();
+            for e in &calls {
+                let names: BTreeMap<String, Ty> = bound
+                    .iter()
+                    .map(|(n, t, _)| (n.clone(), t.clone()))
+                    .collect();
+                let call_scope = Scope {
+                    params: &param_types,
+                    bindings: Some(&names),
+                    states: true,
+                    context: "",
+                };
+                let start = bound.len();
+                if let Some(def) = self.effect(e, &call_scope, &param_types, &mut bound) {
+                    call_defs.push(def);
+                }
+                if let Some(w) = &e.where_ {
+                    call_wheres.push((w, start..bound.len()));
+                }
+            }
+            for (w, range) in call_wheres {
+                let names: BTreeMap<String, Ty> = bound[..range.end]
+                    .iter()
+                    .map(|(n, t, _)| (n.clone(), t.clone()))
+                    .collect();
+                let where_scope = Scope {
+                    params: &param_types,
+                    bindings: Some(&names),
+                    states: true,
+                    context: "",
+                };
+                self.condition(w, &where_scope, "`where`");
+            }
+            let called: BTreeMap<String, Ty> = bound
+                .iter()
+                .map(|(n, t, _)| (n.clone(), t.clone()))
+                .collect();
+            let expect_scope = Scope {
+                params: &param_types,
+                bindings: Some(&called),
+                states: true,
+                context: "",
+            };
+            let mut fields = self.expect(decl, r.expect, &expect_scope, &param_types, &mut bound);
             for (field, value) in &fields {
                 if let Some((_, shape)) = shapes.iter().find(|(f, _)| f == field) {
                     self.shape(value, shape, field);
@@ -3451,11 +3508,9 @@ impl Checker {
                 states: true,
                 context: "",
             };
-            // Uses of the response's bindings in effect lines count.
-            self.used.clear();
-            let mut effects = Vec::new();
+            let mut effects = call_defs;
             let mut effect_wheres = Vec::new();
-            for e in &r.effects {
+            for e in &others {
                 let start = bound.len();
                 if let Some(def) = self.effect(e, &effect_scope, &param_types, &mut bound) {
                     effects.push(def);

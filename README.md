@@ -199,7 +199,7 @@ corpus/              reference services with planted bugs, the framework's accep
   projects/          projects and tasks over GraphQL (Node, Apollo Server), specified in projects.pbt; its bugs need GraphQL's data and errors
   rooms/             chat rooms over GraphQL (Node, Apollo Server, graphql-ws), specified in rooms.pbt; its bugs show only in subscriptions
   fulfilment/        a warehouse fed by an SQS queue (Node, AWS SDK v3), specified in fulfilment.pbt; its bugs need an imitated queue
-  shop/              three services that call each other (Node and Python), specified in shop.pbt; its bugs show only across services
+  shop/              three services that call each other (Node and Python), specified in shop.pbt; its bugs show only across services, or in each service's own specification, with the others imitated
   referrals/         two AWS Lambda functions and two services they use (Go, aws-lambda-go), specified in referrals.pbt; its bugs show only on Lambda
   notes/             notes in DynamoDB, run from DynamoDB Local's image (Node, AWS SDK v3), specified in notes.pbt; its bugs need DynamoDB itself
   loyalty/           orders and a loyalty function that talk through an EventBridge bus (Go), specified in loyalty.pbt; needs a VM for its clock
