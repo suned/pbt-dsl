@@ -348,28 +348,98 @@ struct StepCalls {
 }
 
 /// A call the specification expects the service to have made to a dependency (ADR 0038): an effect line,
-/// with its values.
+/// and which of the step's calls it describes.
 #[derive(Debug, Clone)]
 struct ExpectedCall {
     dependency: String,
-    observation: String,
-    resource: Option<String>,
-    fields: Vec<(String, Value)>,
-    /// The parts of the observation's head that name what the call created, and the names (ADR 0047).
-    binds: Vec<(String, String)>,
+    /// Whether the line describes each call of the step, by its place among them; a line that binds
+    /// describes only the call it took.
+    fits: Vec<bool>,
     shown: String,
 }
 
-impl ExpectedCall {
-    fn matches(&self, dependency: &str, o: &pbt_imitation::Observed, handle: &str) -> bool {
-        self.dependency == dependency
-            && self.observation == o.name
-            && self.resource.as_ref().is_none_or(|r| *r == o.resource)
-            && self.fields.iter().all(|(n, v)| {
-                o.fields
-                    .iter()
-                    .any(|(m, ov)| m == n && from_val(ov, handle) == *v)
-            })
+/// What an effect line about an imitated dependency binds when it describes call `o`, which the imitation
+/// of dependency `dependency` reported, with its handles called `handle`, or `None` when it does not
+/// (ADR 0038). Its fields are patterns, as every effect line's are (ADR 0040, 0053).
+fn observation_matches(
+    def: &EffectDef,
+    dependency: &str,
+    o: &pbt_imitation::Observed,
+    handle: &str,
+    env: &Env,
+    kinds: &[(String, Scalar)],
+) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+    let EffectDefKind::Dependency {
+        dependency: d,
+        observation,
+        resource,
+        fields,
+        ..
+    } = &def.kind
+    else {
+        unreachable!("a line about a dependency")
+    };
+    if d != dependency
+        || *observation != o.name
+        || resource.as_ref().is_some_and(|r| *r != o.resource)
+    {
+        return Ok(None);
+    }
+    let mut bound = Vec::new();
+    for (n, e) in fields {
+        let Some((_, v)) = o.fields.iter().find(|(m, _)| m == n) else {
+            return Ok(None);
+        };
+        if !field_matches(e, &from_val(v, handle), env, kinds, &mut bound)? {
+            return Ok(None);
+        }
+    }
+    where_holds(def, bound, env)
+}
+
+/// Whether a value an imitation reported matches a field's pattern, collecting what it binds.
+fn field_matches(
+    e: &Expr,
+    actual: &Value,
+    env: &Env,
+    kinds: &[(String, Scalar)],
+    bound: &mut Vec<(String, Value)>,
+) -> Result<bool, EvalError> {
+    let json = |v: &Value| match v {
+        Value::Bool(_)
+        | Value::Num(_)
+        | Value::Text(_)
+        | Value::Null
+        | Value::Fraction(_)
+        | Value::List(_)
+        | Value::Object(_) => Some(v.to_json()),
+        _ => None,
+    };
+    match &e.kind {
+        // A whole field takes any value the imitation reports, a handle or a duration as well.
+        ExprKind::Any(id, _) => {
+            bound.push((id.name.clone(), actual.clone()));
+            Ok(true)
+        }
+        ExprKind::Object { .. } | ExprKind::List { .. } => match json(actual) {
+            Some(j) => matches(e, &j, env, kinds, bound),
+            None => Ok(false),
+        },
+        ExprKind::Str(parts) if check::binds_in_text(e) => {
+            let Value::Text(text) = actual else {
+                return Ok(false);
+            };
+            Ok(
+                match match_text(parts, text, env, &|s| s.to_string(), false, false)? {
+                    Some(b) => {
+                        bound.extend(b);
+                        true
+                    }
+                    None => false,
+                },
+            )
+        }
+        _ => Ok(eval(e, env)? == *actual),
     }
 }
 
@@ -2420,7 +2490,12 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
             }
             for (i, (n, e)) in fields.iter().enumerate() {
                 s.push_str(if i == 0 { " with " } else { ", " });
-                s.push_str(&format!("{n} {}", eval(e, env)?));
+                let shown = if is_pattern(e) {
+                    show_pattern(e, env)?
+                } else {
+                    eval(e, env)?.to_string()
+                };
+                s.push_str(&format!("{n} {shown}"));
             }
             s
         }
@@ -2468,30 +2543,30 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
     })
 }
 
-/// The call an effect line about a dependency expects, with its values (ADR 0038).
-fn expected_call(def: &EffectDef, env: &Env) -> Result<ExpectedCall, EvalError> {
-    let EffectDefKind::Dependency {
-        dependency,
-        observation,
-        resource,
-        fields,
-        binds,
-    } = &def.kind
-    else {
-        unreachable!("a line about a dependency")
-    };
-    let mut values = Vec::new();
-    for (n, e) in fields {
-        values.push((n.clone(), eval(e, env)?));
+/// Whether a field of an effect line about a dependency is a pattern rather than the value it must have.
+fn is_pattern(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Any(..) | ExprKind::Object { .. } | ExprKind::List { .. }
+    ) || check::binds_in_text(e)
+}
+
+/// Whether an effect line about a dependency binds anything with `any` or `new`, and so takes one call
+/// when its rule is checked (ADR 0047).
+fn binds_any(def: &EffectDef) -> bool {
+    fn any_in(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Any(..) => true,
+            ExprKind::Object { fields, .. } => fields.iter().any(|f| any_in(&f.value)),
+            ExprKind::List { items, .. } => items.iter().any(any_in),
+            ExprKind::Str(_) => check::binds_in_text(e),
+            _ => false,
+        }
     }
-    Ok(ExpectedCall {
-        dependency: dependency.clone(),
-        observation: observation.clone(),
-        resource: resource.clone(),
-        fields: values,
-        binds: binds.clone(),
-        shown: show_def(def, env)?,
-    })
+    let EffectDefKind::Dependency { fields, binds, .. } = &def.kind else {
+        return false;
+    };
+    !binds.is_empty() || fields.iter().any(|(_, e)| any_in(e))
 }
 
 /// What was observed, as a report shows it.
@@ -3494,33 +3569,60 @@ impl Spec {
             .collect();
         let mut created = Vec::new();
         for line in expand(&dependency_defs, &env).map_err(mistake)? {
-            let call = line
-                .with(&env, |env| expected_call(line.def, env))
+            let EffectDefKind::Dependency {
+                dependency, binds, ..
+            } = &line.def.kind
+            else {
+                unreachable!("a line about a dependency")
+            };
+            let deps = &self.program.dependencies;
+            let shown = line
+                .with(&env, |env| show_def(line.def, env))
                 .map_err(mistake)?;
-            // A line that names what the call created binds it now, from the first call of the step it
-            // describes that no other such line took, so that the rule's `afterwards` lines can read it
-            // (ADR 0047). Whether every call has its line is checked with the whole step.
-            if !call.binds.is_empty() {
-                let deps = &self.program.dependencies;
-                let found = step_calls.observed.iter().enumerate().find(|(k, (i, o))| {
-                    !step_calls.claimed.contains(k)
-                        && call.matches(&deps[*i].name, o, self.handle_word(*i))
-                });
-                let Some((k, (i, o))) = found else {
+            let mut described = Vec::new();
+            for (i, o) in &step_calls.observed {
+                let b = line
+                    .with(&env, |env| {
+                        observation_matches(
+                            line.def,
+                            &deps[*i].name,
+                            o,
+                            self.handle_word(*i),
+                            env,
+                            &rule.bindings,
+                        )
+                    })
+                    .map_err(mistake)?;
+                described.push(b);
+            }
+            let mut fits: Vec<bool> = described.iter().map(Option::is_some).collect();
+            // A line that binds, with `any` or by naming what the call created, binds now, from the first
+            // call of the step it describes that no other such line took, so that the rule's `afterwards`
+            // lines can read it (ADR 0047). Whether every call has its line is checked with the whole step.
+            if binds_any(line.def) {
+                let found = (0..fits.len()).find(|k| fits[*k] && !step_calls.claimed.contains(k));
+                let Some(k) = found else {
                     return Err(violation(
                         Kind::Effect,
-                        call.shown.clone(),
-                        format!("no call to `{}` that it describes", call.dependency),
+                        shown,
+                        format!("no call to `{dependency}` that it describes"),
                     ));
                 };
                 step_calls.claimed.push(k);
-                for (slot, name) in &call.binds {
+                let (i, o) = &step_calls.observed[k];
+                created.extend(described[k].take().unwrap_or_default());
+                for (slot, name) in binds {
                     if let Some((_, Val::Handle(h))) = o.fields.iter().find(|(n, _)| n == slot) {
                         created.push((name.clone(), self.handle_of(&model.routing, *i, *h)));
                     }
                 }
+                fits = (0..fits.len()).map(|j| j == k).collect();
             }
-            calls.push(call);
+            calls.push(ExpectedCall {
+                dependency: dependency.clone(),
+                fits,
+                shown,
+            });
         }
         // Which of the step's own `eventually` lines were met in the step itself (ADR 0052).
         let own_met: Vec<bool>;
@@ -4678,7 +4780,7 @@ impl Spec {
         &self,
         action: &str,
         expected: &[ExpectedCall],
-        observed: &[(usize, pbt_imitation::Observed)],
+        observed: &[(usize, &(usize, pbt_imitation::Observed))],
     ) -> Result<(), Violation> {
         let deps = &self.program.dependencies;
         let violation = |expected: String, observed: String| Violation {
@@ -4690,7 +4792,7 @@ impl Spec {
         let shown_calls = || {
             observed
                 .iter()
-                .map(|(i, o)| show_call(&deps[*i].name, o, self.handle_word(*i)))
+                .map(|(_, (i, o))| show_call(&deps[*i].name, o, self.handle_word(*i)))
                 .collect::<Vec<_>>()
                 .join("; ")
         };
@@ -4699,15 +4801,12 @@ impl Spec {
             .map(|e| {
                 observed
                     .iter()
-                    .map(|(i, o)| {
-                        deps[*i].name == e.dependency
-                            && e.matches(&deps[*i].name, o, self.handle_word(*i))
-                    })
+                    .map(|(k, _)| e.fits.get(*k).copied().unwrap_or(false))
                     .collect()
             })
             .collect();
         let (line_of, call_of) = pairing(&fits, observed.len());
-        for (k, (i, o)) in observed.iter().enumerate() {
+        for (k, (_, (i, o))) in observed.iter().enumerate() {
             let handle = self.handle_word(*i);
             if line_of[k].is_none() {
                 let lines = expected
@@ -5054,11 +5153,12 @@ impl Spec {
                 observed: first.clone(),
             });
         }
-        let others: Vec<(usize, pbt_imitation::Observed)> = step
+        // The calls to the other dependencies, by their place among the step's calls.
+        let others: Vec<(usize, &(usize, pbt_imitation::Observed))> = step
             .observed
             .iter()
-            .filter(|(i, _)| deps[*i].spec.is_none())
-            .cloned()
+            .enumerate()
+            .filter(|(_, (i, _))| deps[*i].spec.is_none())
             .collect();
         self.check_dependency_calls(&step_check, &expected, &others)
     }
