@@ -48,7 +48,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0009](0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md) | Pin the Rust toolchain with rustup inside devbox | Accepted |
 | [0010](0010-package-suts-as-oci-images.md) | Package SUTs as OCI images | Accepted |
 | [0011](0011-form-of-the-dsl-and-its-model-language.md) | Form of the DSL and its model language | Accepted |
-| [0012](0012-syntax-of-the-dsl-version-1.md) | Syntax of the DSL, version 1 | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md), [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) |
+| [0012](0012-syntax-of-the-dsl-version-1.md) | Syntax of the DSL, version 1 | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md), [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md), [0054](0054-name-expressions-with-let.md) |
 | [0013](0013-run-configuration.md) | Run configuration | Accepted; amended by [0043](0043-run-every-service-on-a-platform-and-add-aws-lambda.md) |
 | [0014](0014-command-line-interface.md) | Command-line interface | Accepted |
 | [0015](0015-syntax-of-the-dsl-version-2.md) | Syntax of the DSL, version 2 | Accepted |
@@ -90,3 +90,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0051](0051-interpolate-strings-the-same-way-everywhere.md) | Interpolate strings the same way everywhere | Accepted |
 | [0052](0052-expect-what-must-happen-later-with-eventually.md) | Expect what must happen later with eventually | Accepted |
 | [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) | Wait out every effect line's bound before the next step | Accepted |
+| [0054](0054-name-expressions-with-let.md) | Name expressions with `let` | Accepted |

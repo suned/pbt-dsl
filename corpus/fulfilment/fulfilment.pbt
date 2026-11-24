@@ -128,66 +128,58 @@ action send_text(body from not_json) {
 // shipments queue.
 action placement(m from one of placed_order) {
   do sqs deliver m from sqs.orders
+  let id = placed_order[m]
+  let order = orders[id]
+  let lines = placed_lines[m]
+  let shipments = placed_shipments[m]
   // An order already reserved, by this message or another: nothing is taken, and its shipments are sent
   // again; the FIFO queue drops those it has. The message is deleted once they are all in the queue.
-  when placed_order[m] in orders and orders[placed_order[m]]["status"] = "reserved"              -> {
-    expect response with
-      deleted all(s in sqs.shipments for each s in orders[placed_order[m]]["shipments"])
-    for each s in orders[placed_order[m]]["shipments"] {
-      expect sqs send to sqs.shipments with body s, group placed_order[m]
+  when id in orders and order["status"] == "reserved"                                  -> {
+    expect response with deleted all(s in sqs.shipments for each s in order["shipments"])
+    for each s in order["shipments"] {
+      expect sqs send to sqs.shipments with body s, group id
     }
   }
   // Rejected, or cancelled before or after it was placed.
-  when placed_order[m] in orders                                                                 -> {
+  when id in orders                                                                    -> {
     expect response with deleted true
   }
   // Every line's quantity is available: the stock is taken, and a shipment sent for each line.
-  when all(l["sku"] in stock and l["quantity"] <= stock[l["sku"]] for each l in placed_lines[m]) -> {
+  when all(l["sku"] in stock and l["quantity"] <= stock[l["sku"]] for each l in lines) -> {
     // Deleted exactly when every shipment of the order is in the shipments queue.
-    expect response with deleted all(s in sqs.shipments for each s in placed_shipments[m])
-    for each s in placed_shipments[m] {
-      expect sqs send to sqs.shipments with body s, group placed_order[m]
+    expect response with deleted all(s in sqs.shipments for each s in shipments)
+    for each s in shipments {
+      expect sqs send to sqs.shipments with body s, group id
     }
-    for each l in placed_lines[m] {
+    for each l in lines {
       afterwards stock[l["sku"]] becomes stock[l["sku"]] - l["quantity"]
     }
-    afterwards orders[placed_order[m]] becomes {
-      "status": "reserved",
-      "lines": placed_lines[m],
-      "shipments": placed_shipments[m],
-    }
+    afterwards orders[id] becomes {"status": "reserved", "lines": lines, "shipments": shipments}
   }
-  otherwise                                                                                      -> {
+  otherwise                                                                            -> {
     expect response with deleted true
-    afterwards orders[placed_order[m]] becomes {
-      "status": "rejected",
-      "lines": placed_lines[m],
-      "shipments": [],
-    }
+    afterwards orders[id] becomes {"status": "rejected", "lines": lines, "shipments": []}
   }
 }
 
 // A cancellation that comes before its placement is remembered, and the placement ignored.
 action cancellation(m from one of cancelled_order) {
   do sqs deliver m from sqs.orders
-  when cancelled_order[m] not in orders                  -> {
+  let id = cancelled_order[m]
+  when id not in orders                   -> {
     expect response with deleted true
-    afterwards orders[cancelled_order[m]] becomes {
-      "status": "cancelled",
-      "lines": [],
-      "shipments": [],
-    }
+    afterwards orders[id] becomes {"status": "cancelled", "lines": [], "shipments": []}
   }
-  when orders[cancelled_order[m]]["status"] = "reserved" -> {
+  when orders[id]["status"] == "reserved" -> {
     expect response with deleted true
-    for each l in orders[cancelled_order[m]]["lines"] {
+    for each l in orders[id]["lines"] {
       afterwards stock[l["sku"]] becomes stock[l["sku"]] + l["quantity"]
     }
-    afterwards orders[cancelled_order[m]]["status"] becomes "cancelled"
+    afterwards orders[id]["status"] becomes "cancelled"
   }
-  otherwise                                              -> {
+  otherwise                               -> {
     expect response with deleted true
-    afterwards orders[cancelled_order[m]]["status"] becomes "cancelled"
+    afterwards orders[id]["status"] becomes "cancelled"
   }
 }
 

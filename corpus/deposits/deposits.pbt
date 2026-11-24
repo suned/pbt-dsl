@@ -36,7 +36,7 @@ random forged_events = {
 invariant one_intent_per_deposit {
   all(
     all(
-      i = j or provider.intents[i]["metadata"] != provider.intents[j]["metadata"]
+      i == j or provider.intents[i]["metadata"] != provider.intents[j]["metadata"]
       for each j in provider.intents
     )
     for each i in provider.intents
@@ -51,7 +51,7 @@ action create(amount from amounts) {
     headers {"Idempotency-Key": any id where id not in deposits, ...},
     body {"amount": amount, "currency": "dkk", "metadata": {"deposit": id}}
   answered with status any answer
-  when answer = 402           -> {
+  when answer == 402          -> {
     expect response with status 201, body {"id": id, "amount": amount, "status": "failed"}
     expect http POST "/capture" to "analytics.test:80" with
       body {"event": "deposit_created", "properties": {"amount": amount, "status": "failed"}}
@@ -60,7 +60,7 @@ action create(amount from amounts) {
   // The provider created the intent, whether or not deposits got its answer, which only faults lose.
   when id in provider.replies -> {
     expect response with
-      status any status where status = 201 and answer = 200 or status = 202 and answer = null,
+      status any status where status == 201 and answer == 200 or status == 202 and answer == null,
       body {"id": id, "amount": amount, "status": "pending"}
     expect http POST "/capture" to "analytics.test:80" with
       body {"event": "deposit_created", "properties": {"amount": amount, "status": "pending"}}
@@ -70,19 +70,19 @@ action create(amount from amounts) {
     eventually expect http POST "/webhooks/provider" to deposits.api from provider with
       body {"type": any type, "data": {"object": {"metadata": {"deposit": id}, ...}}, ...}
     -> {
-      when deposits[id]["status"] != "pending"    -> expect response with status 204
-      when type = "payment_intent.succeeded"      -> {
+      when deposits[id]["status"] != "pending"     -> expect response with status 204
+      when type == "payment_intent.succeeded"      -> {
         expect response with status 204
         expect http POST "/capture" to "analytics.test:80" with
           body {"event": "deposit_succeeded", "properties": {"amount": amount}}
         afterwards deposits[id]["status"] becomes "succeeded"
         afterwards total becomes total + amount
       }
-      when type = "payment_intent.payment_failed" -> {
+      when type == "payment_intent.payment_failed" -> {
         expect response with status 204
         afterwards deposits[id]["status"] becomes "failed"
       }
-      otherwise                                   -> expect response with status 204
+      otherwise                                    -> expect response with status 204
     }
   }
   // Both attempts failed, which only faults cause, and the provider created nothing.

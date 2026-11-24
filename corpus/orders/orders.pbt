@@ -51,7 +51,7 @@ action create(order from orders or invalid orders) {
         "id": any id where id not in placed,
         "status": "open",
         "total": any total
-          where total = sum(item["quantity"] * item["unit_price"] for each item in order["items"]),
+          where total == sum(item["quantity"] * item["unit_price"] for each item in order["items"]),
       }
     afterwards placed[id] becomes {...order, "id": id, "status": "open", "total": total}
   }
@@ -65,13 +65,13 @@ action get(id from ids) {
 
 action cancel(id from ids) {
   do http POST "/orders/{id}/cancel" to orders.api
-  when id not in placed                   -> {
+  when id not in placed                    -> {
     expect response with status 404, body {"error": "not_found"}
   }
-  when placed[id]["status"] = "cancelled" -> {
+  when placed[id]["status"] == "cancelled" -> {
     expect response with status 409, body {"error": "already_cancelled"}
   }
-  otherwise                               -> {
+  otherwise                                -> {
     expect response with status 200, body {"id": id, "status": "cancelled"}
     afterwards placed[id]["status"] becomes "cancelled"
   }

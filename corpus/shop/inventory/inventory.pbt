@@ -70,9 +70,11 @@ action reserve(order from orders, sku from skus, quantity from quantities) {
 // Releasing returns a held reservation's units; releasing again changes nothing.
 action release(order from orders) {
   do http DELETE "/reservations/{order}" to inventory.api
+  let reservation = reservations[order]
+  let sku = reservation["sku"]
   when order in held -> {
     expect response with status 204
-    afterwards stock[reservations[order]["sku"]]["available"] becomes stock[reservations[order]["sku"]]["available"] + reservations[order]["quantity"]
+    afterwards stock[sku]["available"] becomes stock[sku]["available"] + reservation["quantity"]
     afterwards order not in held
   }
   otherwise          -> expect response with status 204

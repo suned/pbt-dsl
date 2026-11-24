@@ -291,14 +291,9 @@ starting points, not recommendations.
   ([ADR 0028](adr/0028-generate-structured-and-invalid-input.md)). It is what makes part of a text
   (a line in a log) and values with a known shape (tokens, ids) checkable. A corpus bug that only it
   catches is needed, such as a log line written without its newline.
-- **Naming values.** Whether a specification can give a value a name once and use it in several places,
-  like a local variable or a constant: a destination several actions expect a connection to
-  ([ADR 0021](adr/0021-effects-in-the-dsl.md) writes it in each), a path prefix, a limit. Undecided:
-  where such a name is declared and what it may stand for (a literal only, or an expression over the
-  model), and how it differs from a `state` that never changes.
-  [ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)'s worked example is the strongest case so far:
-  the deposit an event is for is written out in full five times in one action, and the webhook secret
-  twice.
+- **Names in the `service` block.** [ADR 0054](adr/0054-name-expressions-with-let.md) names values in the
+  model language with `let`. Whether a name can stand in the `service` block too, such as an image digest
+  two services share or a secret written in `command` and in a `dependency` block, is open.
 
   The port names of [ADR 0013](adr/0013-run-configuration.md) (`port api = 8080`, now in
   `platform server`, `to <service>.api` in a request, `"{api}"` in `command`) are the same kind of name,
@@ -306,7 +301,7 @@ starting points, not recommendations.
   of the same kind that ADR 0021 avoided with endpoints: the number is the service's, but the name is one
   the specification gives a value for its own reading, and belongs in the mechanism that holds named
   values, not in the service's configuration. The framework still needs to know the port, to wait for it
-  and to forward requests to it. The ADR on naming values should supersede ADR 0013's port declarations
+  and to forward requests to it. A record on names in the `service` block should supersede ADR 0013's port declarations
   (and the `{api}` interpolation, which `--no-isolation --free-ports` relies on) rather than add a second
   way. [ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md) argues the
   other way: it moves `port` lines into `platform server`, where a port's name is the name of an entry
@@ -442,19 +437,15 @@ starting points, not recommendations.
   extension is for. A report must name the rule that failed, since it is no longer at the action. Model
   state is still needed to draw values, such as the subscription to close. Related: invariants over the
   environment above. `fulfilment` is the entry that needs this first.
-- **Named conditions.** Whether a specification can name a condition once and use it in several actions,
-  as naming values above would do for values. This is about reading, not writing: an agent writes most
-  specifications, so repetition costs nothing to write, and an action that holds everything it needs can
-  be read without the rest of the file. A name helps the reviewer only where it states a rule the inline
-  conditions leave implicit, where the reviewer would otherwise have to check that copies are the same,
-  or where copies could drift apart when an agent edits some of them. In `rooms`, a room that does not
-  exist and a room the viewer does not own give the same answer in four actions; the rule behind it (a
-  room the viewer does not own looks like one that does not exist) is stated nowhere. Copies that are the
-  same by coincidence should stay inline, and so should values the service sends: the reviewer should see
-  what is on the wire. Undecided: whether merging the guards of one outcome within an action, which keeps
-  everything in the action, is enough; and, if names are added, what keeps them readable (short
-  definitions, few or no parameters, no nesting, a language server and failure reports that show the
-  condition expanded).
+- **Conditions and values shared across actions.** [ADR 0054](adr/0054-name-expressions-with-let.md)
+  names a condition or a value with `let`, without parameters, so a rule that differs by the action's
+  arguments is named once in each action: in `rooms` and `projects`, the rule that a room or project the
+  viewer does not own looks like one that does not exist; the `Authorization` header of every GraphQL
+  action; a condition on each element of a list. ADR 0054 records the direction discussed, functions as
+  values that `let` names, written `(viewer, room) { … }`, and leaves it until the corpus shows what is
+  still copied. This is about reading, not writing: a name helps the reviewer only where it states a rule
+  the inline conditions leave implicit, where the reviewer would otherwise have to check that copies are
+  the same, or where copies could drift apart.
 - **Expectations on traffic between services.** [ADR 0041](adr/0041-run-several-services-together.md)
   makes the calls between services run together not effects: no line states them, and nothing checks
   them. There are cases for stating some of them:

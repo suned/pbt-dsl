@@ -9,6 +9,7 @@ mod imitation;
 mod infra;
 mod interpret;
 mod lexer;
+mod names;
 pub mod parser;
 mod pattern;
 mod protocol;

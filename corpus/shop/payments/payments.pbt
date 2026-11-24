@@ -69,13 +69,15 @@ action charge(order from orders, account from accounts, amount from amounts) {
 // Refunding is idempotent: a charge is refunded at most once.
 action refund(order from orders) {
   do http POST "/refunds" to payments.api with body {"order": order}
+  let charge = charges[order]
+  let account = charge["account"]
   when order not in charges -> expect response with status 404, body {"error": "not_found"}
   when order in refunded    -> {
-    expect response with status 200, body {"order": order, "amount": charges[order]["amount"]}
+    expect response with status 200, body {"order": order, "amount": charge["amount"]}
   }
   otherwise                 -> {
-    expect response with status 200, body {"order": order, "amount": charges[order]["amount"]}
-    afterwards balances[charges[order]["account"]] becomes balances[charges[order]["account"]] + charges[order]["amount"]
+    expect response with status 200, body {"order": order, "amount": charge["amount"]}
+    afterwards balances[account] becomes balances[account] + charge["amount"]
     afterwards order in refunded
   }
 }

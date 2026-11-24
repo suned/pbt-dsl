@@ -1,6 +1,6 @@
 //! The canonical layout (ADR 0012): two-space indentation, a blank line between declarations (consecutive
-//! `state` lines and consecutive `random` lines stay together, unless the author separated them with a
-//! blank line), one rule per line or block with the `->` of an action's rules aligned, long lines broken
+//! `state` lines, consecutive `random` lines and consecutive `let` lines stay together, unless the author
+//! separated them with a blank line), one rule per line or block with the `->` of an action's rules aligned, long lines broken
 //! as calls are (ADR 0040), and comments kept on their own lines.
 
 use crate::syntax::*;
@@ -16,6 +16,7 @@ pub fn file(f: &File, src: &str) -> String {
                     (&p.kind, &item.kind),
                     (ItemKind::State { .. }, ItemKind::State { .. })
                         | (ItemKind::Random { .. }, ItemKind::Random { .. })
+                        | (ItemKind::Let { .. }, ItemKind::Let { .. })
                 )
                 && !src[p.span.end..item.span.start].contains("\n\n");
             if !grouped {
@@ -148,6 +149,10 @@ fn item(out: &mut String, kind: &ItemKind) {
         }
         ItemKind::Random { name, sources } => {
             out.push_str(&random(&format!("random {} = ", name.name), sources));
+            out.push('\n');
+        }
+        ItemKind::Let { name, value } => {
+            out.push_str(&let_line(name, value, 0));
             out.push('\n');
         }
         ItemKind::Action { name, params, body } => {
@@ -436,6 +441,7 @@ fn statement(kind: &StmtKind, indent: usize) -> String {
             s
         }
         StmtKind::Alternatives(blocks) => alternatives_of(blocks, indent),
+        StmtKind::Let(name, value) => let_line(name, value, indent),
         StmtKind::When(..) | StmtKind::Otherwise(_) => {
             unreachable!("rules are laid out by `statements`")
         }
@@ -480,6 +486,11 @@ fn each_head(each: &Each) -> String {
 /// The fields after `with`, by name.
 fn named(with: &[(Ident, Expr)]) -> Vec<(&str, &Expr)> {
     with.iter().map(|(n, v)| (n.name.as_str(), v)).collect()
+}
+
+/// `let <name> = <value>`, the value broken when it does not fit (ADR 0054).
+fn let_line(name: &Ident, value: &Expr, indent: usize) -> String {
+    value_item(&format!("let {} = ", name.name), value, "", indent)
 }
 
 /// `afterwards <target> becomes <value>`, the value broken when it does not fit.
@@ -1019,8 +1030,8 @@ mod tests {
 
     #[test]
     fn messy_input_becomes_canonical() {
-        let messy = "// A store.\nservice s{platform server{port api=1} image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){do http PUT \"/kv/{key}\" to s.api with body key\nwhen key in a->expect response with status 200,body \"\"\n// New keys.\notherwise->expect response with status 201\nafterwards a[key]=key}\ninvariant small{\n// At most one.\ncount(a)<=1\nall(b>= 0 for each k in a)}\n";
-        let want = "// A store.\nservice s {\n  image = \"i\"\n\n  platform server {\n    port api = 1\n  }\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  do http PUT \"/kv/{key}\" to s.api with body key\n  when key in a -> expect response with status 200, body \"\"\n  // New keys.\n  otherwise     -> expect response with status 201\n  afterwards a[key] = key\n}\n\ninvariant small {\n  // At most one.\n  count(a) <= 1\n  all(b >= 0 for each k in a)\n}\n";
+        let messy = "// A store.\nservice s{platform server{port api=1} image=\"i\"}\nstate a=empty map\nstate b = 0\nrandom k=earlier k or text matching /[a-z]{1,3}/\naction put( key from k ){do http PUT \"/kv/{key}\" to s.api with body key\nwhen key in a->expect response with status 200,body \"\"\n// New keys.\notherwise->expect response with status 201\nafterwards a[key]==key}\ninvariant small{\n// At most one.\ncount(a)<=1\nall(b>= 0 for each k in a)}\n";
+        let want = "// A store.\nservice s {\n  image = \"i\"\n\n  platform server {\n    port api = 1\n  }\n}\n\nstate a = empty map\nstate b = 0\n\nrandom k = earlier k or text matching /[a-z]{1,3}/\n\naction put(key from k) {\n  do http PUT \"/kv/{key}\" to s.api with body key\n  when key in a -> expect response with status 200, body \"\"\n  // New keys.\n  otherwise     -> expect response with status 201\n  afterwards a[key] == key\n}\n\ninvariant small {\n  // At most one.\n  count(a) <= 1\n  all(b >= 0 for each k in a)\n}\n";
         assert_eq!(fmt(messy), want);
         assert_eq!(fmt(want), want);
     }
@@ -1034,21 +1045,46 @@ mod tests {
 
     #[test]
     fn parentheses_only_where_needed() {
-        let src = "state x = (a or b) and not (c = d) and (e or f or g)\n";
+        let src = "state x = (a or b) and not (c == d) and (e or f or g)\n";
         assert_eq!(
             fmt(src),
-            "state x = (a or b) and not c = d and (e or f or g)\n"
+            "state x = (a or b) and not c == d and (e or f or g)\n"
         );
         let src = "state x = not (a and b)\n";
         assert_eq!(fmt(src), src);
     }
 
     #[test]
+    fn let_lines_stay_together_and_break_as_values_do() {
+        let src = "let a=1\nlet b = a+1\nstate s = empty map\naction x() {\ndo http GET \"/\" to s.api\nlet total = sum(s[k][\"quantity\"] * s[k][\"unit_price\"] for each k in s) + a + b\nlet o = {\"id\": total, \"name\": \"a name long enough to break the line\", \"status\": \"placed\", \"more\": b}\nwhen total == 0 -> expect response with status 200\notherwise -> expect response with status 201, body o\n}\n";
+        let want = r#"let a = 1
+let b = a + 1
+
+state s = empty map
+
+action x() {
+  do http GET "/" to s.api
+  let total = sum(s[k]["quantity"] * s[k]["unit_price"] for each k in s) + a + b
+  let o = {
+    "id": total,
+    "name": "a name long enough to break the line",
+    "status": "placed",
+    "more": b,
+  }
+  when total == 0 -> expect response with status 200
+  otherwise       -> expect response with status 201, body o
+}
+"#;
+        assert_eq!(fmt(src), want);
+        assert_eq!(fmt(want), want);
+    }
+
+    #[test]
     fn operations_are_calls() {
-        let src = "state x = unix_seconds((now + ttl)) = seconds(a) + 1 and (sum((m[k]) for each k in (m)) = n)\n";
+        let src = "state x = unix_seconds((now + ttl)) == seconds(a) + 1 and (sum((m[k]) for each k in (m)) == n)\n";
         assert_eq!(
             fmt(src),
-            "state x = unix_seconds(now + ttl) = seconds(a) + 1 and sum(m[k] for each k in m) = n\n"
+            "state x = unix_seconds(now + ttl) == seconds(a) + 1 and sum(m[k] for each k in m) == n\n"
         );
         let src = "state x = all(m[k] > 0 and k != 1 for each k in m if k != 0) and [k for each k in m]\n";
         assert_eq!(fmt(src), src);
@@ -1083,7 +1119,7 @@ mod tests {
 
     #[test]
     fn a_condition_too_long_for_its_value_goes_below_it() {
-        let src = "action a() {\ndo http GET \"/\" to s.api\nexpect response with status 201, body {\"id\": any id where id > 0 and id not in issued and id not in retired and id not in reserved and id not in held_elsewhere, \"total\": any total where total = sum(item[\"quantity\"] * item[\"unit_price\"] for each item in items)}\n}\n";
+        let src = "action a() {\ndo http GET \"/\" to s.api\nexpect response with status 201, body {\"id\": any id where id > 0 and id not in issued and id not in retired and id not in reserved and id not in held_elsewhere, \"total\": any total where total == sum(item[\"quantity\"] * item[\"unit_price\"] for each item in items)}\n}\n";
         let want = r#"action a() {
   do http GET "/" to s.api
   expect response with
@@ -1096,7 +1132,7 @@ mod tests {
         and id not in reserved
         and id not in held_elsewhere,
       "total": any total
-        where total = sum(item["quantity"] * item["unit_price"] for each item in items),
+        where total == sum(item["quantity"] * item["unit_price"] for each item in items),
     }
 }
 "#;
@@ -1131,10 +1167,10 @@ mod tests {
 
     #[test]
     fn events_close_and_for_each_blocks() {
-        let src = "action a(s from subs) {\n  do graphql close  s\n  afterwards s not in listening\n}\n\naction b() {\n  do http GET \"/\" to s.api\n  expect response with status 200\n  for each s in listening if listening[s] = 1 {\n  expect event on s within 100ms with data {\"a\": 1}\n  expect end on s }\n}\n";
+        let src = "action a(s from subs) {\n  do graphql close  s\n  afterwards s not in listening\n}\n\naction b() {\n  do http GET \"/\" to s.api\n  expect response with status 200\n  for each s in listening if listening[s] == 1 {\n  expect event on s within 100ms with data {\"a\": 1}\n  expect end on s }\n}\n";
         assert_eq!(
             fmt(src),
-            "action a(s from subs) {\n  do graphql close s\n  afterwards s not in listening\n}\n\naction b() {\n  do http GET \"/\" to s.api\n  expect response with status 200\n  for each s in listening if listening[s] = 1 {\n    expect event on s within 100ms with data {\"a\": 1}\n    expect end on s\n  }\n}\n"
+            "action a(s from subs) {\n  do graphql close s\n  afterwards s not in listening\n}\n\naction b() {\n  do http GET \"/\" to s.api\n  expect response with status 200\n  for each s in listening if listening[s] == 1 {\n    expect event on s within 100ms with data {\"a\": 1}\n    expect end on s\n  }\n}\n"
         );
         assert_eq!(
             fmt("action a(s from subs) {\n  do graphql   disconnect s\n}\n"),

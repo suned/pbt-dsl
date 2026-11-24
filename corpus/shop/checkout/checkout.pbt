@@ -44,8 +44,8 @@ action place(account from payments.accounts, sku from inventory.skus, quantity f
   do http POST "/orders" to checkout.api with
     body {"account": account, "sku": sku, "quantity": quantity}
   expect http GET "/stock/{sku}" to inventory.api answered with status any found
-  when found = 404 -> expect response with status 404, body {"error": "unknown_sku"}
-  otherwise        -> {
+  when found == 404 -> expect response with status 404, body {"error": "unknown_sku"}
+  otherwise         -> {
     expect http POST "/reservations" to inventory.api with
       body {"order": any id where id not in orders, "sku": sku, "quantity": quantity}
     answered with status 409

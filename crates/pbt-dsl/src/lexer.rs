@@ -35,7 +35,10 @@ pub enum Tok {
     Ellipsis,
     /// `.`, between a dependency and one of its resources (ADR 0038).
     Dot,
+    /// `=`, which gives a name or a setting its value (ADR 0054).
     Eq,
+    /// `==`, which compares (ADR 0054).
+    EqEq,
     Ne,
     Lt,
     Le,
@@ -213,6 +216,10 @@ impl Lexer<'_> {
                             Tok::Ellipsis
                         }
                         '.' => Tok::Dot,
+                        '=' if self.peek() == Some('=') => {
+                            self.bump();
+                            Tok::EqEq
+                        }
                         '=' => Tok::Eq,
                         '!' if self.peek() == Some('=') => {
                             self.bump();
@@ -520,7 +527,10 @@ mod tests {
 
     #[test]
     fn operators() {
-        assert_eq!(toks("= != ->"), [Tok::Eq, Tok::Ne, Tok::Arrow, Tok::Eof]);
+        assert_eq!(
+            toks("= == != ->"),
+            [Tok::Eq, Tok::EqEq, Tok::Ne, Tok::Arrow, Tok::Eof]
+        );
         assert_eq!(
             toks("< <= > >= + - -1 : ... *"),
             [
