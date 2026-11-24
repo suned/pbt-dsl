@@ -84,6 +84,12 @@ pub enum Plays {
         imitation: Ident,
         entries: Vec<BlockEntry>,
     },
+    /// `imitate "<file>" at …`, then a value for each `setting` the specification in the file declares
+    /// (ADR 0031).
+    Spec {
+        file: Expr,
+        settings: Vec<SettingLine>,
+    },
     /// `run "<image>" at …`, then the entries of a `service` block that say what runs, and a `setup`
     /// block (ADR 0045).
     Run {
@@ -184,6 +190,9 @@ pub enum EntryKind {
     ReadyTimeout(Expr),
     /// A hard limit on the service's memory (ADR 0030).
     MemoryLimit(Expr),
+    /// `setting <name>`: a value the user of the specification gives, when it imitates this service as a
+    /// dependency (ADR 0031).
+    Setting(Ident),
 }
 
 impl EntryKind {
@@ -198,6 +207,7 @@ impl EntryKind {
             EntryKind::Platform(_) => "platform",
             EntryKind::ReadyTimeout(_) => "ready_timeout",
             EntryKind::MemoryLimit(_) => "memory_limit",
+            EntryKind::Setting(_) => "setting",
         }
     }
 }
@@ -257,13 +267,15 @@ pub enum StmtKind {
     /// `expect response …`: what came back from the action's `do` line (ADR 0040).
     Expect(Expect),
     /// An `expect` line for an effect (ADR 0021).
-    Effect(Effect),
+    Effect(Box<Effect>),
     When(Expr, Outcome),
     Otherwise(Outcome),
     Afterwards(Post),
     /// `for each <name> in <collection> [if <condition>] { … }`: the `expect` and `afterwards` lines in its
     /// braces, once for each element (ADR 0040).
     ForEach(Each, Block),
+    /// `{ … } or { … }`: alternative outcomes, of which what happened must be one (ADR 0031).
+    Alternatives(Vec<Block>),
 }
 
 /// What follows a rule's `->`: one `expect response` line, or a block with an `expect response` line,
@@ -272,6 +284,8 @@ pub enum StmtKind {
 pub enum Outcome {
     Line(Expect),
     Block(Block),
+    /// `{ … } or { … }`: alternative outcomes (ADR 0031).
+    Alternatives(Vec<Block>),
 }
 
 /// An `afterwards` line.
@@ -346,6 +360,11 @@ pub struct Effect {
     pub within: Option<Expr>,
     pub where_: Option<Expr>,
     pub each: Option<Box<Each>>,
+    /// `eventually` before the line: what it matches may come after later steps (ADR 0052), with where
+    /// the word is.
+    pub eventually: Option<Span>,
+    /// `-> { … }` after an `eventually` line: what the receiver does each time it comes (ADR 0052).
+    pub block: Option<Block>,
 }
 
 /// `for each <name> in <collection> [if <condition>]` before a block of lines (ADR 0034, 0040).
@@ -364,12 +383,18 @@ pub enum EffectKind {
         path: Expr,
         contents: Option<Expr>,
     },
-    /// `expect http <METHOD> <path> to <destination> [with body <value>]`
+    /// `expect http <METHOD> <path> to <destination> [from <sender>] [with <field> <value>, …] [answered
+    /// with <field> <pattern>, …]`, or, in a dependency's specification, `expect http <METHOD> "<URL>"`
+    /// without `to` (ADR 0021, 0031, 0052). The destination is an address, `"<host>:<port>"`, or a port,
+    /// `<service>.<port>` or `<dependency>.<port>`, read as `ExprKind::Read`.
     Http {
         method: Ident,
         path: Expr,
-        destination: Expr,
-        body: Option<Expr>,
+        destination: Option<Expr>,
+        from: Option<Ident>,
+        fields: Vec<(Ident, Expr)>,
+        /// What the service got back, after `answered with` (ADR 0031).
+        answered: Vec<(Ident, Expr)>,
     },
     /// `expect connection to <destination> [with contents <value>]`
     Connection {
@@ -507,8 +532,14 @@ pub enum ExprKind {
     Sum(Box<Binder>),
     /// `[<body> for each <name> in <collection>]`: the list of the body's values (ADR 0028).
     Each(Box<Binder>),
-    /// `<dependency>.<resource>`: what an imitated dependency holds of a resource (ADR 0038).
+    /// `<dependency>.<resource>`: what an imitated dependency holds of a resource (ADR 0038); also a state
+    /// or a `random` of a dependency imitated from its specification, or a port, `<service>.<port>`
+    /// (ADR 0031).
     Read(Ident, Box<Ident>),
+    /// `json(<value>)`: the text of a JSON value, compact (ADR 0031).
+    Json(Box<Expr>),
+    /// `hmac_sha256(<key>, <text>)`: the lowercase hex HMAC-SHA256 of the text's UTF-8 bytes (ADR 0031).
+    HmacSha256(Box<Expr>, Box<Expr>),
 }
 
 /// The body of `[…]`, `sum(…)` or `all(…)`, with the name `for each` binds, what the name ranges over, and
@@ -704,6 +735,8 @@ pub const KEYWORDS: &[&str] = &[
     "if",
     "where",
     "within",
+    "eventually",
+    "answered",
     "true",
     "false",
     "null",

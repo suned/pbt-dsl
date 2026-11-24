@@ -41,13 +41,16 @@ its bugs are caught only in a VM.
 a body with a particular structure, such as an array at its length limit, a boolean where an integer
 belongs, or `null` for an optional field.
 
-`deposits` is not yet specified. It is the target for imitating a dependency
-([ADR 0017](../docs/adr/0017-test-services-that-depend-on-other-services.md), proposed). Every one of its
-bugs passes the happy path, where the payment provider accepts every payment and delivers every event once,
-in order and signed. Each shows only when the provider does something else its contract allows: a webhook
-delivered twice or late, event ids out of order, a request applied and its answer lost, a decline, a
-forged webhook, or analytics that are down. Its self-check stands in for the provider with a local
-server that answers each call as the step says.
+`deposits` imitates its payment provider from a specification of its own, `provider.pbt`
+([ADR 0031](../docs/adr/0031-imitated-dependencies-in-the-dsl.md)), and states the provider's webhooks as
+obligations of the call that caused them ([ADR 0052](../docs/adr/0052-expect-what-must-happen-later-with-eventually.md)).
+Every one of its bugs passes the happy path, where the payment provider accepts every payment and delivers
+every event once, in order and signed. Each shows only when the provider does something else its contract
+allows: a webhook delivered twice or late, event ids out of order, a decline, or a forged webhook; or, for
+`retry-new-key` and `analytics-blocking`, a request applied and its answer lost and analytics that are
+down, which wait for the record on faults. It expects its analytics as effects, so, like `attachments`,
+its bugs are caught only in a VM. Its self-check stands in for the provider with a local server that
+answers each call as the step says.
 
 `projects` is specified over GraphQL ([ADR 0033](../docs/adr/0033-graphql-in-the-dsl.md)), checked against
 its `schema.graphql` when the specification is loaded. It is the
@@ -90,6 +93,13 @@ checkout and payments to lose an answer after payments applied the charge, which
 faults; the acceptance tests leave it out. Its bugs are caught with plain processes, and with each service
 in a VM of its own (`shop_vm`, one bug in each service). Its self-check runs the three services as
 processes, with a proxy between checkout and payments that loses that answer when a step says so.
+
+`shop` is also specified one service at a time ([ADR 0031](../docs/adr/0031-imitated-dependencies-in-the-dsl.md)):
+`inventory/inventory.pbt` and `payments/payments.pbt` test those services on their own, and
+`checkout/checkout.pbt` tests checkout against imitations of the other two made from those specifications.
+Each bug is then found by the specification of the service it lives in, and checkout's are `effect`
+violations at the line for the call it got wrong, a price it did not ask for or a release it did not send.
+The test that runs them is `crates/pbt/tests/shop_imitated.rs`.
 
 `referrals` is specified in `referrals.pbt`. It is the target for running services packaged as AWS
 Lambda functions ([ADR 0043](../docs/adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)): two functions in

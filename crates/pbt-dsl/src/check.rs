@@ -15,6 +15,10 @@ use crate::random::Alt;
 use crate::syntax::*;
 use crate::value::Value;
 
+mod spec_dependency;
+pub use spec_dependency::SpecDef;
+use spec_dependency::SpecInfo;
+
 /// A checked specification.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -38,6 +42,10 @@ pub struct Program {
     pub dependencies: Vec<DependencyDef>,
     /// The dependencies run from their own images (ADR 0045).
     pub runs: Vec<RunDef>,
+    /// The values its user gives, when the specification is imitated as a dependency (ADR 0031).
+    pub setting_names: Vec<String>,
+    /// The blocks after `eventually … from` lines, as actions (ADR 0052).
+    pub reactions: Vec<ActionDef>,
 }
 
 /// A dependency run from its own image, in a VM of its own (ADR 0045).
@@ -82,6 +90,9 @@ pub struct DependencyDef {
     /// Its settings, with the defaults for those not given.
     pub settings: Vec<(String, pbt_imitation::Val)>,
     pub resources: Vec<pbt_imitation::Resource>,
+    /// For a dependency imitated from a specification, the specification (ADR 0031); `imitation` is then
+    /// empty.
+    pub spec: Option<std::sync::Arc<SpecDef>>,
 }
 
 impl DependencyDef {
@@ -320,8 +331,12 @@ pub struct ActionDef {
     pub rules: Vec<Rule>,
     pub updates: Vec<Update>,
     /// Effect lines outside the rules of an action with `when` rules, which apply whatever rule matched.
-    /// They bind nothing.
+    /// They bind nothing, but for calls to a dependency imitated from a specification, which bind
+    /// `call_bindings` for the rules (ADR 0031).
     pub effects: Vec<EffectDef>,
+    pub call_bindings: Vec<String>,
+    /// For the block after an `eventually … from` line, the action whose line it is (ADR 0052).
+    pub reaction: Option<String>,
 }
 
 /// A request, checked against its protocol's declaration (ADR 0032).
@@ -364,6 +379,20 @@ pub struct Rule {
     pub effects: Vec<EffectDef>,
     /// How many of `bindings` the response's patterns bind; the rest are bound by effect lines.
     pub response_bindings: usize,
+    /// The rules of one `when`, `otherwise` or `expect response` that are alternative outcomes,
+    /// `{ … } or { … }`, share a group, in order (ADR 0031).
+    pub group: usize,
+    /// What `any` names in the targets of the `afterwards` lines, which the imitation picks, in order
+    /// (ADR 0031).
+    pub picks: Vec<Pick>,
+}
+
+/// A value a dependency imitated from its specification picks that is not in its response, named with
+/// `any` in the target of an `afterwards` line, with the condition after `where` (ADR 0031).
+#[derive(Debug, Clone)]
+pub struct Pick {
+    pub name: String,
+    pub condition: Option<Expr>,
 }
 
 /// An effect line, checked (ADR 0021).
@@ -377,6 +406,11 @@ pub struct EffectDef {
     /// `for each <name> in <collection> [where <condition>]`: the line stands for one line for each element
     /// that meets the condition, with the element as `name` (ADR 0034).
     pub each: Option<EachDef>,
+    /// Whether the line is `eventually`: what it matches may come after later steps, and must have come
+    /// by the time the test case has settled (ADR 0052).
+    pub eventually: bool,
+    /// For a line `from` a dependency with a block, the block, by its index in `Program::reactions`.
+    pub block: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -393,10 +427,33 @@ pub enum EffectDefKind {
         path: PathPattern,
         contents: Option<Expr>,
     },
+    /// A request the service sent to a written-out destination; or, with `from`, one a dependency imitated
+    /// from a specification owes the service, to `destination`, a port written `<service>.<port>`
+    /// (ADR 0052).
     Http {
         method: String,
         path: PathPattern,
         destination: String,
+        from: Option<String>,
+        headers: Option<Expr>,
+        body: Option<Expr>,
+    },
+    /// A request the service sent to a dependency imitated from a specification, to its port, and the
+    /// patterns after `answered with` for what it got back (ADR 0031).
+    Call {
+        dependency: String,
+        method: String,
+        path: PathPattern,
+        headers: Option<Expr>,
+        body: Option<Expr>,
+        answered: Vec<(String, Expr)>,
+    },
+    /// In a dependency's specification: a request the dependency sends to a URL, with the values it sends
+    /// (ADR 0031, 0052).
+    Send {
+        method: String,
+        url: Expr,
+        headers: Option<Expr>,
         body: Option<Expr>,
     },
     Connection {
@@ -578,6 +635,29 @@ struct Checker {
     /// Values ranged over or tested with `in` before their kind of collection was known, with the type of
     /// their keys or elements.
     collections: Vec<(Ty, Ty)>,
+    /// Whether this specification is checked as one a dependency is imitated from (ADR 0031).
+    as_dependency: bool,
+    /// Whether a service has no image, so that the specification can only be imitated (ADR 0031).
+    imitated_only: bool,
+    /// The `setting` lines of the service (ADR 0031).
+    setting_names: Vec<String>,
+    /// The dependencies imitated from a specification, by name (ADR 0031).
+    spec_deps: BTreeMap<String, SpecInfo>,
+    /// Their `random` definitions, which come first in the user's own.
+    imported_randoms: Vec<RandomDef>,
+    /// The ports their settings name, checked once the services are known.
+    setting_ports: Vec<(String, String, Span)>,
+    /// Whether an `eventually` line is being checked (ADR 0052).
+    owing: bool,
+    /// The action being checked, by name.
+    current_action: String,
+    /// The names a reaction's block sees as arguments, for the next `action` (ADR 0052).
+    extra_params: Option<BTreeMap<String, Ty>>,
+    /// The blocks after `eventually … from` lines, checked as actions (ADR 0052).
+    reactions: Vec<ActionDef>,
+    /// The test case's choices while a step runs, which every dependency imitated from a specification
+    /// draws from (ADR 0031).
+    live: std::sync::Arc<std::sync::Mutex<Option<pbt_runtime::Choices>>>,
 }
 
 /// A check that waits until the types it needs are known.
@@ -648,6 +728,8 @@ struct RuleSource<'a> {
     expect: &'a Expect,
     effects: Vec<&'a Effect>,
     posts: Vec<(&'a Post, Span)>,
+    /// The alternatives of one rule share a group (ADR 0031).
+    group: usize,
 }
 
 /// The generators written after an argument's `from`, unless they are just the name of a `random`
@@ -848,6 +930,31 @@ fn is_json(e: &Expr) -> bool {
 }
 
 /// Whether an expression is a string that binds a value with `{any name}`: a text pattern.
+/// The lines of each alternative a block's lines stand for: a line `{ … } or { … }` among them stands for
+/// each of its blocks in turn, in order, so the first alternative is made of the first blocks (ADR 0031).
+fn flatten(stmts: &[Stmt]) -> Vec<Vec<&Stmt>> {
+    let mut out: Vec<Vec<&Stmt>> = vec![Vec::new()];
+    for stmt in stmts {
+        match &stmt.kind {
+            StmtKind::Alternatives(blocks) => {
+                let mut next = Vec::new();
+                for prefix in &out {
+                    for b in blocks {
+                        for tail in flatten(&b.stmts) {
+                            let mut lines = prefix.clone();
+                            lines.extend(tail);
+                            next.push(lines);
+                        }
+                    }
+                }
+                out = next;
+            }
+            _ => out.iter_mut().for_each(|lines| lines.push(stmt)),
+        }
+    }
+    out
+}
+
 pub(crate) fn binds_in_text(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Str(parts) if parts.iter().any(|p| matches!(p, StrPart::Interp(x) if matches!(x.kind, ExprKind::Any(..)))))
 }
@@ -857,10 +964,14 @@ fn mentions(e: &Expr, names: &BTreeMap<String, Ty>) -> bool {
     let sub = |x: &Expr| mentions(x, names);
     match &e.kind {
         ExprKind::Name(n) => names.contains_key(n),
-        ExprKind::Neg(x) | ExprKind::Count(x) | ExprKind::Not(x) | ExprKind::Convert(x, _) => {
-            sub(x)
+        ExprKind::Neg(x)
+        | ExprKind::Count(x)
+        | ExprKind::Not(x)
+        | ExprKind::Convert(x, _)
+        | ExprKind::Json(x) => sub(x),
+        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::HmacSha256(a, b) => {
+            sub(a) || sub(b)
         }
-        ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) => sub(a) || sub(b),
         ExprKind::All(b) | ExprKind::Sum(b) | ExprKind::Each(b) => {
             sub(&b.collection) || sub(&b.body) || b.filter.as_ref().is_some_and(sub)
         }
@@ -1068,6 +1179,11 @@ impl Checker {
                             self.runs.push(def);
                         }
                     }
+                    Plays::Spec { file, settings } => {
+                        if let Some(def) = self.spec_dependency(d, file, settings) {
+                            self.dependencies.push(def);
+                        }
+                    }
                 }
             }
         }
@@ -1113,6 +1229,14 @@ impl Checker {
                     ) {
                         self.functions.push(name.name.clone());
                     }
+                    // A setting is read by name, as a state that never changes (ADR 0031).
+                    for e in entries {
+                        if let EntryKind::Setting(s) = &e.kind {
+                            declare(self, s, "a setting");
+                            self.states.insert(s.name.clone(), Ty::Text);
+                            self.setting_names.push(s.name.clone());
+                        }
+                    }
                     self.services.push((name.name.clone(), ports));
                 }
                 ItemKind::State { name, .. } => {
@@ -1157,11 +1281,30 @@ impl Checker {
             }
         }
         self.check_references();
+        self.check_setting_ports();
 
         // States, then `random` definitions, then actions: each needs the types of the ones before.
-        let mut states = Vec::new();
-        let mut randoms = Vec::new();
-        let mut random_spans = Vec::new();
+        // Settings are states whose values the user gives (ADR 0031).
+        let mut states: Vec<(String, Expr)> = self
+            .setting_names
+            .iter()
+            .map(|s| {
+                let text = Expr {
+                    kind: ExprKind::Str(Vec::new()),
+                    span: 0..0,
+                };
+                (s.clone(), text)
+            })
+            .collect();
+        // The `random` definitions of dependencies imitated from a specification come first (ADR 0031).
+        let mut randoms = std::mem::take(&mut self.imported_randoms);
+        let mut random_spans: Vec<Ident> = randoms
+            .iter()
+            .map(|r| Ident {
+                name: r.name.clone(),
+                span: 0..0,
+            })
+            .collect();
         let mut actions = Vec::new();
         let mut action_spans = Vec::new();
         let mut invariants = Vec::new();
@@ -1225,7 +1368,11 @@ impl Checker {
         self.static_definitions(&randoms, &random_spans);
         self.event_shapes();
         self.solve_deferred();
+        // The reactions' bindings are resolved with the actions' (ADR 0052).
+        let count = actions.len();
+        actions.append(&mut self.reactions);
         self.resolve_bindings(&mut actions);
+        self.reactions = actions.split_off(count);
         for (action, field, ty) in std::mem::take(&mut self.body_types) {
             let json = matches!(self.resolve(&ty), Ty::Record(_) | Ty::List(_));
             if let Some(req) = actions
@@ -1319,6 +1466,8 @@ impl Checker {
             settings,
             dependencies: std::mem::take(&mut self.dependencies),
             runs: std::mem::take(&mut self.runs),
+            setting_names: std::mem::take(&mut self.setting_names),
+            reactions: std::mem::take(&mut self.reactions),
         }
     }
 
@@ -1637,7 +1786,12 @@ impl Checker {
                 ),
             );
         }
-        if config.image.is_empty() && !seen.contains(&"image") {
+        // A service with settings, or one checked as a dependency, may have no image: it is then only ever
+        // imitated (ADR 0031).
+        let imitated = self.as_dependency || !self.setting_names.is_empty();
+        if config.image.is_empty() && !seen.contains(&"image") && imitated {
+            self.imitated_only = true;
+        } else if config.image.is_empty() && !seen.contains(&"image") {
             self.error(
                 name.span.clone(),
                 format!(
@@ -1663,7 +1817,10 @@ impl Checker {
         let mut env_names: Vec<&str> = Vec::new();
         for e in entries {
             let word = e.kind.word();
-            if !matches!(e.kind, EntryKind::Layer { .. } | EntryKind::Env { .. }) {
+            if !matches!(
+                e.kind,
+                EntryKind::Layer { .. } | EntryKind::Env { .. } | EntryKind::Setting(_)
+            ) {
                 if seen.contains(&word) {
                     self.error(
                         e.span.clone(),
@@ -1674,6 +1831,8 @@ impl Checker {
                 seen.push(word);
             }
             match &e.kind {
+                // Declared with the other names (ADR 0031).
+                EntryKind::Setting(_) => {}
                 EntryKind::Image(v) => {
                     if let Some(image) = self.literal(v, "the image", "\"python:3.12-alpine\"") {
                         if image.is_empty() {
@@ -2132,6 +2291,16 @@ impl Checker {
                         };
                         self.error(inner.span.clone(), message);
                         ok = false;
+                    }
+                    // The port of a dependency imitated from a specification is reached where the
+                    // dependency is (ADR 0031).
+                    ExprKind::Read(dependency, port)
+                        if self
+                            .spec_deps
+                            .get(&dependency.name)
+                            .is_some_and(|i| i.port == port.name) =>
+                    {
+                        out.push(TemplatePart::Dependency(dependency.name.clone()))
                     }
                     // An entry point of an imitated dependency, such as an API of a gateway (ADR 0048).
                     ExprKind::Read(dependency, resource)
@@ -2735,7 +2904,9 @@ impl Checker {
         let errors_before = self.errors.len();
         let expanded = self.expand(body);
         let body = &expanded;
-        let mut param_types = BTreeMap::new();
+        self.current_action = name.name.clone();
+        // A reaction sees what its action saw as its arguments (ADR 0052).
+        let mut param_types = self.extra_params.take().unwrap_or_default();
         let mut checked_params = Vec::new();
         for p in params {
             if param_types.contains_key(&p.name.name) {
@@ -2940,6 +3111,7 @@ impl Checker {
                                 expect: e,
                                 effects: Vec::new(),
                                 posts: Vec::new(),
+                                group: rules.len(),
                             });
                         }
                         StmtKind::When(cond, outcome) => {
@@ -2951,12 +3123,14 @@ impl Checker {
                             } else if otherwise {
                                 self.error(span.clone(), "`otherwise` must be the last rule");
                             }
-                            if let Some((expect, effects, posts)) = self.outcome(outcome, &span) {
+                            let group = rules.last().map_or(0, |r: &RuleSource| r.group + 1);
+                            for (expect, effects, posts) in self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: Some(cond),
                                     expect,
                                     effects,
                                     posts,
+                                    group,
                                 });
                             }
                         }
@@ -2970,12 +3144,14 @@ impl Checker {
                                 self.error(span.clone(), "there is already an `otherwise` rule");
                             }
                             otherwise = true;
-                            if let Some((expect, effects, posts)) = self.outcome(outcome, &span) {
+                            let group = rules.last().map_or(0, |r: &RuleSource| r.group + 1);
+                            for (expect, effects, posts) in self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: None,
                                     expect,
                                     effects,
                                     posts,
+                                    group,
                                 });
                             }
                         }
@@ -2989,13 +3165,17 @@ impl Checker {
                             "expectations come before the `afterwards` lines",
                         );
                     }
-                    outside_effects.push((e, span));
+                    outside_effects.push((&**e, span));
                 }
                 StmtKind::Afterwards(p) => {
                     in_afterwards = true;
                     posts.push((p, span));
                 }
                 StmtKind::ForEach(..) => unreachable!("`for each` blocks are expanded"),
+                StmtKind::Alternatives(_) => self.error(
+                    span.clone(),
+                    "alternative outcomes, `{ … } or { … }`, go in a rule's block",
+                ),
             }
         }
 
@@ -3104,6 +3284,7 @@ impl Checker {
         // With one `expect`, the effect lines are that rule's. With `when` rules, those outside the rules apply
         // whatever rule matched, and so cannot bind values for a rule's `afterwards` lines.
         let mut action_effects = Vec::new();
+        let mut call_bound: Vec<(String, Ty, Span)> = Vec::new();
         if single_expect {
             if let Some(r) = rules.first_mut() {
                 r.effects.extend(outside_effects.iter().map(|(e, _)| *e));
@@ -3111,25 +3292,56 @@ impl Checker {
         } else {
             for (e, span) in &outside_effects {
                 let mut bound = Vec::new();
+                // A call to a dependency imitated from a specification, whether or not its line is right.
+                let call = matches!(
+                    &e.kind,
+                    EffectKind::Http { destination: Some(d), .. }
+                        if matches!(&d.kind, ExprKind::Read(dep, _) if self.spec_deps.contains_key(&dep.name))
+                );
                 if let Some(def) = self.effect(e, &scope, &param_types, &mut bound) {
                     action_effects.push(def);
                 }
-                if !bound.is_empty() {
+                // A call to a dependency is answered before the service responds, so the rules may test
+                // what its line binds (ADR 0031).
+                if !bound.is_empty() && !call {
                     self.error(
                         span.clone(),
                         "an effect line outside the `when` rules applies to every rule, so it cannot bind a value with `any`; move it into the rules that use the value",
                     );
                 }
+                let own: BTreeMap<String, Ty> = bound
+                    .iter()
+                    .map(|(n, t, _)| (n.clone(), t.clone()))
+                    .collect();
+                let own_scope = Scope {
+                    params: &param_types,
+                    bindings: Some(&own),
+                    states: true,
+                    context: "",
+                };
                 if e.each.is_none() {
                     if let Some(w) = &e.where_ {
-                        self.condition(w, &scope, "`where`");
+                        self.condition(w, &own_scope, "`where`");
                     }
                     if let Some(d) = &e.within {
                         self.duration(d, &scope);
                     }
                 }
+                if call {
+                    call_bound.extend(bound);
+                }
             }
         }
+        let mut param_types = param_types.clone();
+        for (n, ty, _) in &call_bound {
+            param_types.insert(n.clone(), ty.clone());
+        }
+        let scope = Scope {
+            params: &param_types,
+            bindings: None,
+            states: true,
+            context: "",
+        };
 
         // The response's fields are the protocol's (ADR 0032). The parser rejects unknown protocols.
         let protocol = body
@@ -3186,7 +3398,64 @@ impl Checker {
                 }
             }
             let mut bound: Vec<(String, Ty, Span)> = Vec::new();
-            let mut fields = self.expect(decl, r.expect, &scope, &param_types, &mut bound);
+            // The rule's calls to dependencies imitated from a specification come first: they were answered
+            // before the service responded, so the response and the rule's other lines may use what they
+            // bind (ADR 0031).
+            self.used.clear();
+            let is_call = |e: &&&Effect| {
+                matches!(
+                    &e.kind,
+                    EffectKind::Http { destination: Some(d), .. }
+                        if matches!(&d.kind, ExprKind::Read(dep, _) if self.spec_deps.contains_key(&dep.name))
+                )
+            };
+            let (calls, others): (Vec<&Effect>, Vec<&Effect>) =
+                r.effects.iter().copied().partition(|e| is_call(&e));
+            let mut call_defs = Vec::new();
+            let mut call_wheres = Vec::new();
+            for e in &calls {
+                let names: BTreeMap<String, Ty> = bound
+                    .iter()
+                    .map(|(n, t, _)| (n.clone(), t.clone()))
+                    .collect();
+                let call_scope = Scope {
+                    params: &param_types,
+                    bindings: Some(&names),
+                    states: true,
+                    context: "",
+                };
+                let start = bound.len();
+                if let Some(def) = self.effect(e, &call_scope, &param_types, &mut bound) {
+                    call_defs.push(def);
+                }
+                if let Some(w) = &e.where_ {
+                    call_wheres.push((w, start..bound.len()));
+                }
+            }
+            for (w, range) in call_wheres {
+                let names: BTreeMap<String, Ty> = bound[..range.end]
+                    .iter()
+                    .map(|(n, t, _)| (n.clone(), t.clone()))
+                    .collect();
+                let where_scope = Scope {
+                    params: &param_types,
+                    bindings: Some(&names),
+                    states: true,
+                    context: "",
+                };
+                self.condition(w, &where_scope, "`where`");
+            }
+            let called: BTreeMap<String, Ty> = bound
+                .iter()
+                .map(|(n, t, _)| (n.clone(), t.clone()))
+                .collect();
+            let expect_scope = Scope {
+                params: &param_types,
+                bindings: Some(&called),
+                states: true,
+                context: "",
+            };
+            let mut fields = self.expect(decl, r.expect, &expect_scope, &param_types, &mut bound);
             for (field, value) in &fields {
                 if let Some((_, shape)) = shapes.iter().find(|(f, _)| f == field) {
                     self.shape(value, shape, field);
@@ -3225,21 +3494,23 @@ impl Checker {
                 );
             }
             let response_bindings = bound.len();
-            let response_types: BTreeMap<String, Ty> = bound
+            // What the imitation picks in the targets of the `afterwards` lines, which the rule's other lines
+            // may name (ADR 0031).
+            let (picks, posts_read) = self.picks(&r.posts);
+            let mut response_types: BTreeMap<String, Ty> = bound
                 .iter()
                 .map(|(n, t, _)| (n.clone(), t.clone()))
                 .collect();
+            response_types.extend(picks.iter().map(|(n, t, _)| (n.clone(), t.clone())));
             let effect_scope = Scope {
                 params: &param_types,
                 bindings: Some(&response_types),
                 states: true,
                 context: "",
             };
-            // Uses of the response's bindings in effect lines count.
-            self.used.clear();
-            let mut effects = Vec::new();
+            let mut effects = call_defs;
             let mut effect_wheres = Vec::new();
-            for e in &r.effects {
+            for e in &others {
                 let start = bound.len();
                 if let Some(def) = self.effect(e, &effect_scope, &param_types, &mut bound) {
                     effects.push(def);
@@ -3311,18 +3582,24 @@ impl Checker {
                     "this bound is how long to wait for the subscription, so it cannot read what the opening binds",
                 );
             }
-            let bindings: BTreeMap<String, Ty> = bound
+            let mut bindings: BTreeMap<String, Ty> = bound
                 .iter()
                 .map(|(n, t, _)| (n.clone(), t.clone()))
                 .collect();
+            bindings.extend(picks.iter().map(|(n, t, _)| (n.clone(), t.clone())));
             let rule_scope = Scope {
                 params: &param_types,
                 bindings: Some(&bindings),
                 states: true,
                 context: "",
             };
+            for (_, _, condition) in &picks {
+                if let Some(c) = condition {
+                    self.condition(c, &rule_scope, "`where`");
+                }
+            }
             let mut updates = Vec::new();
-            for (p, span) in &r.posts {
+            for (p, span) in &posts_read {
                 if let Some(u) = self.afterwards(p, &rule_scope) {
                     updates.push((u, span.clone()));
                 }
@@ -3370,6 +3647,14 @@ impl Checker {
                 updates: updates.into_iter().map(|(u, _)| u).collect(),
                 effects,
                 response_bindings,
+                group: r.group,
+                picks: picks
+                    .into_iter()
+                    .map(|(n, _, c)| Pick {
+                        name: n,
+                        condition: c,
+                    })
+                    .collect(),
             });
         }
 
@@ -3394,9 +3679,13 @@ impl Checker {
                     updates: Vec::new(),
                     effects: Vec::new(),
                     response_bindings: 0,
+                    group: 0,
+                    picks: Vec::new(),
                 }],
                 updates: action_updates.into_iter().map(|(u, _)| u).collect(),
                 effects: action_effects,
+                call_bindings: Vec::new(),
+                reaction: None,
             });
         }
         let request = match (request, &operation) {
@@ -3414,6 +3703,8 @@ impl Checker {
             rules: checked_rules,
             updates: action_updates.into_iter().map(|(u, _)| u).collect(),
             effects: action_effects,
+            call_bindings: call_bound.into_iter().map(|(n, _, _)| n).collect(),
+            reaction: None,
         })
     }
 
@@ -3427,10 +3718,10 @@ impl Checker {
                 StmtKind::ForEach(each, inner) => {
                     for s in &inner.stmts {
                         let kind = match &s.kind {
-                            StmtKind::Effect(e) => StmtKind::Effect(Effect {
+                            StmtKind::Effect(e) => StmtKind::Effect(Box::new(Effect {
                                 each: Some(Box::new(each.clone())),
-                                ..e.clone()
-                            }),
+                                ..(**e).clone()
+                            })),
                             StmtKind::Afterwards(Post::Becomes(t, v)) => StmtKind::Afterwards(
                                 Post::BecomesEach(t.clone(), v.clone(), Box::new(each.clone())),
                             ),
@@ -3469,6 +3760,16 @@ impl Checker {
                 }
                 StmtKind::Otherwise(Outcome::Block(b)) => {
                     StmtKind::Otherwise(Outcome::Block(self.expand(b)))
+                }
+                StmtKind::When(c, Outcome::Alternatives(bs)) => StmtKind::When(
+                    c.clone(),
+                    Outcome::Alternatives(bs.iter().map(|b| self.expand(b)).collect()),
+                ),
+                StmtKind::Otherwise(Outcome::Alternatives(bs)) => StmtKind::Otherwise(
+                    Outcome::Alternatives(bs.iter().map(|b| self.expand(b)).collect()),
+                ),
+                StmtKind::Alternatives(bs) => {
+                    StmtKind::Alternatives(bs.iter().map(|b| self.expand(b)).collect())
                 }
                 other => other.clone(),
             };
@@ -3540,64 +3841,77 @@ impl Checker {
                 updates: Vec::new(),
                 effects: Vec::new(),
                 response_bindings: 0,
+                group: 0,
+                picks: Vec::new(),
             }],
             updates: updates.into_iter().map(|(u, _)| u).collect(),
             effects: Vec::new(),
+            call_bindings: Vec::new(),
+            reaction: None,
         })
     }
 
-    /// The `expect` line, effect lines and `afterwards` lines of a rule's outcome.
+    /// The `expect` line, effect lines and `afterwards` lines of a rule's outcome, one set for each of its
+    /// alternatives, `{ … } or { … }`, which may be nested (ADR 0031).
     #[allow(clippy::type_complexity)]
     fn outcome<'b>(
         &mut self,
         outcome: &'b Outcome,
         span: &Span,
-    ) -> Option<(&'b Expect, Vec<&'b Effect>, Vec<(&'b Post, Span)>)> {
-        let block = match outcome {
-            Outcome::Line(e) => return Some((e, Vec::new(), Vec::new())),
-            Outcome::Block(b) => b,
+    ) -> Vec<(&'b Expect, Vec<&'b Effect>, Vec<(&'b Post, Span)>)> {
+        let alternatives: Vec<Vec<&'b Stmt>> = match outcome {
+            Outcome::Line(e) => return vec![(e, Vec::new(), Vec::new())],
+            Outcome::Block(b) => flatten(&b.stmts),
+            Outcome::Alternatives(blocks) => {
+                blocks.iter().flat_map(|b| flatten(&b.stmts)).collect()
+            }
         };
-        let mut expect = None;
-        let mut effects = Vec::new();
-        let mut posts = Vec::new();
-        for stmt in &block.stmts {
-            match &stmt.kind {
-                StmtKind::Expect(_) if expect.is_some() => self.error(
-                    stmt.span.clone(),
-                    "a rule has one `expect response`; combine the fields after its `with`",
-                ),
-                StmtKind::Expect(e) => {
-                    if !posts.is_empty() {
-                        self.error(
-                            stmt.span.clone(),
-                            "expectations come before the `afterwards` lines",
-                        );
+        let mut out = Vec::new();
+        for stmts in alternatives {
+            let mut expect = None;
+            let mut effects = Vec::new();
+            let mut posts = Vec::new();
+            for stmt in stmts {
+                match &stmt.kind {
+                    StmtKind::Expect(_) if expect.is_some() => self.error(
+                        stmt.span.clone(),
+                        "a rule has one `expect response`; combine the fields after its `with`",
+                    ),
+                    StmtKind::Expect(e) => {
+                        if !posts.is_empty() {
+                            self.error(
+                                stmt.span.clone(),
+                                "expectations come before the `afterwards` lines",
+                            );
+                        }
+                        expect = Some(e);
                     }
-                    expect = Some(e);
-                }
-                StmtKind::Effect(e) => {
-                    if !posts.is_empty() {
-                        self.error(
-                            stmt.span.clone(),
-                            "expectations come before the `afterwards` lines",
-                        );
+                    StmtKind::Effect(e) => {
+                        // What is owed later may name what the `afterwards` lines picked (ADR 0031).
+                        if !posts.is_empty() && e.eventually.is_none() {
+                            self.error(
+                                stmt.span.clone(),
+                                "expectations come before the `afterwards` lines",
+                            );
+                        }
+                        effects.push(&**e);
                     }
-                    effects.push(e);
+                    StmtKind::Afterwards(p) => posts.push((p, stmt.span.clone())),
+                    _ => self.error(
+                        stmt.span.clone(),
+                        "a rule's block holds its `expect` lines, then any `afterwards` lines",
+                    ),
                 }
-                StmtKind::Afterwards(p) => posts.push((p, stmt.span.clone())),
-                _ => self.error(
-                    stmt.span.clone(),
-                    "a rule's block holds its `expect` lines, then any `afterwards` lines",
+            }
+            match expect {
+                Some(e) => out.push((e, effects, posts)),
+                None => self.error(
+                    span.clone(),
+                    "this rule's block needs an `expect response` line",
                 ),
             }
         }
-        if expect.is_none() {
-            self.error(
-                span.clone(),
-                "this rule's block needs an `expect response` line",
-            );
-        }
-        Some((expect?, effects, posts))
+        out
     }
 
     /// Reports each update in `new` that contradicts an update in `old` or an earlier one in `new`: each part
@@ -3773,6 +4087,7 @@ impl Checker {
             tls,
             settings,
             resources,
+            spec: None,
         })
     }
 
@@ -5168,14 +5483,10 @@ impl Checker {
         params: &BTreeMap<String, Ty>,
         bound: &mut Vec<(String, Ty, Span)>,
     ) -> Option<EffectDef> {
-        // Events are read from connections the framework holds, so they need no observing (ADR 0034).
-        // Nor are what the service does to an imitated dependency, which the imitation reports (ADR 0038).
-        if !matches!(
-            e.kind,
-            EffectKind::Event { .. } | EffectKind::End { .. } | EffectKind::Dependency(_)
-        ) {
-            self.uses_effects = true;
+        if e.eventually.is_some() {
+            return self.eventually(e, scope, params);
         }
+
         let start = bound.len();
         let errors = self.errors.len();
         // With `for each`, the line's values see each element by its name, and the line binds nothing.
@@ -5262,20 +5573,20 @@ impl Checker {
                 method,
                 path,
                 destination,
-                body,
-            } => {
-                let path = self.path_pattern(path, scope, bound);
-                let destination = self.destination(destination, true);
-                if let Some(b) = body {
-                    self.value_pattern(b, scope, bound, "a body");
-                }
-                EffectDefKind::Http {
-                    method: method.name.clone(),
-                    path: path?,
-                    destination: destination?,
-                    body: body.clone(),
-                }
-            }
+                from,
+                fields,
+                answered,
+            } => self.http_effect(
+                e,
+                method,
+                path,
+                destination.as_ref(),
+                from.as_ref(),
+                fields,
+                answered,
+                scope,
+                bound,
+            )?,
             EffectKind::Connection {
                 destination,
                 contents,
@@ -5290,6 +5601,17 @@ impl Checker {
                 }
             }
         };
+        // Events are read from connections the framework holds, so they need no observing (ADR 0034).
+        // Nor are what the service does to an imitated dependency, which the imitation reports (ADR 0038,
+        // 0031), and what a dependency imitated from its specification sends (ADR 0052).
+        if matches!(
+            kind,
+            EffectDefKind::File { .. }
+                | EffectDefKind::Connection { .. }
+                | EffectDefKind::Http { from: None, .. }
+        ) {
+            self.uses_effects = true;
+        }
         self.no_shadowing(&bound[start..], params);
         if each.is_some()
             && let Some((n, _, span)) = bound.get(start)
@@ -5298,16 +5620,6 @@ impl Checker {
                 span.clone(),
                 format!(
                     "a line in a `for each` block stands for several lines, so it cannot bind `{n}`; write the value each must have"
-                ),
-            );
-        } else if matches!(e.kind, EffectKind::Event { .. } | EffectKind::End { .. })
-            && let Some((n, _, span)) = bound.get(start)
-        {
-            // Events are judged after later actions have run, so the model cannot wait for them (ADR 0036).
-            self.error(
-                span.clone(),
-                format!(
-                    "events are checked while later actions run, so an event line cannot bind `{n}` with `any`; write the value the event must have"
                 ),
             );
         }
@@ -5319,7 +5631,139 @@ impl Checker {
             within: e.within.clone(),
             where_: e.where_.clone(),
             each,
+            eventually: false,
+            block: None,
         })
+    }
+
+    /// Checks an `eventually` line (ADR 0052). It is owed after later steps, so it says nothing about speed,
+    /// and what it binds can be used only in its block, which runs when it is met.
+    fn eventually(
+        &mut self,
+        e: &Effect,
+        scope: &Scope,
+        params: &BTreeMap<String, Ty>,
+    ) -> Option<EffectDef> {
+        if let Some(d) = &e.within {
+            self.error(
+                d.span.clone(),
+                "an `eventually` line is owed after later steps, so it has no `within`; `within` bounds what a step causes in the step itself (ADR 0052)",
+            );
+        }
+        let line = Effect {
+            eventually: None,
+            block: None,
+            ..e.clone()
+        };
+        let mut own = Vec::new();
+        self.owing = true;
+        let def = self.effect(&line, scope, params, &mut own);
+        self.owing = false;
+        let def = def?;
+        let mut block = None;
+        match (&e.block, &def.kind) {
+            // What the service does each time a dependency sends it this, read as an action whose
+            // stimulus is the request (ADR 0052).
+            (
+                Some(b),
+                EffectDefKind::Http {
+                    method,
+                    destination,
+                    from: Some(_),
+                    ..
+                },
+            ) => {
+                let mut names: BTreeMap<String, Ty> = scope.params.clone();
+                names.extend(
+                    scope
+                        .bindings
+                        .into_iter()
+                        .flatten()
+                        .map(|(n, t)| (n.clone(), t.clone())),
+                );
+                names.extend(own.iter().map(|(n, t, _)| (n.clone(), t.clone())));
+                block = self.reaction(method, destination, b, names);
+            }
+            (Some(b), _) => {
+                let span = b
+                    .stmts
+                    .first()
+                    .map_or(e.eventually.clone().unwrap_or_default(), |s| s.span.clone());
+                self.error(
+                    span,
+                    "a block after an `eventually` line says what the service does with a request a dependency sends it, `from <dependency>`; for the service's own effects it is not supported yet",
+                );
+            }
+            (None, _) => {
+                if let Some((n, _, span)) = own.first() {
+                    self.error(
+                        span.clone(),
+                        format!(
+                            "`{n}` is bound on an `eventually` line, which may be met after later steps, so it can be used only in the line's block, `-> {{ … }}`; write the value it must have (ADR 0052)"
+                        ),
+                    );
+                }
+            }
+        }
+        Some(EffectDef {
+            eventually: true,
+            block,
+            ..def
+        })
+    }
+
+    /// Checks the block after an `eventually` line for a request a dependency sends the service, as an
+    /// action whose stimulus is that request, which sees `names` as arguments (ADR 0052). The index of the
+    /// action among the reactions.
+    fn reaction(
+        &mut self,
+        method: &str,
+        destination: &str,
+        b: &Block,
+        names: BTreeMap<String, Ty>,
+    ) -> Option<usize> {
+        let (service, port) = destination.split_once('.')?;
+        let span = b.stmts.first().map_or(0..0, |s| s.span.clone());
+        let ident = |n: &str| Ident {
+            name: n.to_string(),
+            span: span.clone(),
+        };
+        let stimulus = Stmt {
+            comments: Vec::new(),
+            kind: StmtKind::Request(Request {
+                protocol: ident("http"),
+                head: vec![
+                    HeadArg::Word(ident(method)),
+                    HeadArg::Expr(Expr {
+                        kind: ExprKind::Str(vec![StrPart::Lit("/".into())]),
+                        span: span.clone(),
+                    }),
+                ],
+                service: ident(service),
+                port: Some(ident(port)),
+                with: Vec::new(),
+            }),
+            span: span.clone(),
+        };
+        let body = Block {
+            stmts: std::iter::once(stimulus)
+                .chain(b.stmts.iter().cloned())
+                .collect(),
+            trailing: Vec::new(),
+        };
+        let outer = self.current_action.clone();
+        let name = ident(&format!("{outer}#{}", self.reactions.len()));
+        let used = std::mem::take(&mut self.used);
+        let extra = self.extra_params.replace(names);
+        let def = self.action(&name, &[], &body);
+        self.extra_params = extra;
+        self.used = used;
+        self.current_action = outer.clone();
+        let mut def = def?;
+        def.request = None;
+        def.reaction = Some(outer);
+        self.reactions.push(def);
+        Some(self.reactions.len() - 1)
     }
 
     /// Checks an event line or an end line (ADR 0034): its handle, and its fields against those the
@@ -5895,6 +6339,22 @@ impl Checker {
                     );
                     return self.fresh();
                 }
+                // A state of a dependency imitated from a specification, as it is once the step has ended
+                // (ADR 0031).
+                if let Some(info) = self.spec_deps.get(&dependency.name) {
+                    if let Some(ty) = info.states.get(&resource.name) {
+                        return ty.clone();
+                    }
+                    let known = protocol::names(info.states.keys().map(String::as_str));
+                    self.error(
+                        resource.span.clone(),
+                        format!(
+                            "`{}` is not a state of `{}`; its states are {known}",
+                            resource.name, dependency.name
+                        ),
+                    );
+                    return self.fresh();
+                }
                 let Some(dep) = self.dependencies.iter().find(|d| d.name == dependency.name) else {
                     // A dependency whose block has a mistake is reported there.
                     if !self.dependency_names.contains(&dependency.name) {
@@ -6017,6 +6477,26 @@ impl Checker {
                     "a size can only be used in the `service` block, as in `memory_limit = 40MiB`",
                 );
                 self.fresh()
+            }
+            ExprKind::Json(inner) => {
+                let ty = self.infer(inner, scope);
+                self.wire(ty, inner);
+                Ty::Text
+            }
+            ExprKind::HmacSha256(key, text) => {
+                for (x, what) in [(key, "key"), (text, "text")] {
+                    let ty = self.infer(x, scope);
+                    if !self.unify(&ty, &Ty::Text) {
+                        let found = self.describe(&ty);
+                        self.error(
+                            x.span.clone(),
+                            format!(
+                                "`hmac_sha256` signs text with a text {what}, but this is {found}"
+                            ),
+                        );
+                    }
+                }
+                Ty::Text
             }
             ExprKind::Convert(inner, form) => {
                 let want = match form {

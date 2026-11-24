@@ -660,6 +660,12 @@ pub trait Instance: Send + fmt::Debug {
     fn route(&mut self, _now: i64, _c: &mut dyn Chooser) -> Vec<Forward> {
         Vec::new()
     }
+
+    /// The imitation as `Any`, for a framework that knows its type: one the framework implements itself,
+    /// such as a dependency imitated from its specification (ADR 0031). `None` for any other.
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 impl Clone for Box<dyn Instance> {

@@ -18,12 +18,14 @@ pub trait StateMachine {
     fn gen_command(&self, model: &Self::Model, c: &mut Choices) -> Option<Self::Command>;
 
     /// Runs a command against the SUT. The model is the state before the command, which the machine may
-    /// read to decide how to run it, such as how long to wait for a response (ADR 0030).
+    /// read to decide how to run it, such as how long to wait for a response (ADR 0030). What the machine
+    /// draws while it runs, such as an imitated dependency's answers (ADR 0031), belongs to the command.
     fn run(
         &self,
         sut: &mut Self::Sut,
         model: &Self::Model,
         command: &Self::Command,
+        c: &mut Choices,
     ) -> Self::Response;
 
     /// Checks a response against the model, and advances the model past the command.
@@ -34,8 +36,8 @@ pub trait StateMachine {
         response: &Self::Response,
     ) -> Result<(), Violation>;
 
-    /// Checks what can only be checked once the test case has run its last command, such as effects that
-    /// may still come after it (ADR 0036). It runs after every test case that no command has failed.
+    /// Checks what can only be checked once the test case has run its last command, such as what is still
+    /// owed then (ADR 0052). It runs after every test case that no command has failed.
     fn finish(&self, _sut: &mut Self::Sut, _model: &mut Self::Model) -> Result<(), Violation> {
         Ok(())
     }
@@ -89,14 +91,17 @@ fn run_case<M: StateMachine>(
     let mut model = machine.init_model();
     let mut sut = new_sut();
     for _ in 0..max_steps {
-        // The "one more command?" choice is inside the command's span, so deleting the span deletes the
-        // whole command.
-        let Some(command) =
-            c.span(|c| more(c, 9).then(|| machine.gen_command(&model, c)).flatten())
-        else {
+        // The "one more command?" choice is inside the command's span, and so is what the command draws
+        // while it runs, so deleting the span deletes the whole command.
+        let Some((command, response)) = c.span(|c| {
+            let command = more(c, 9)
+                .then(|| machine.gen_command(&model, c))
+                .flatten()?;
+            let response = machine.run(&mut sut, &model, &command, c);
+            Some((command, response))
+        }) else {
             break;
         };
-        let response = machine.run(&mut sut, &model, &command);
         steps.push(command.clone());
         if let Err(v) = machine.check(&mut model, &command, &response) {
             return Outcome::Fail(v);

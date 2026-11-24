@@ -195,6 +195,24 @@ pub const FULFILMENT: Entry = Entry {
 
 /// shop: each action as `expected.json` names the request, and orders, whose ids checkout chooses, are
 /// references.
+/// deposits: a webhook is one the provider owes, or a forged one; `create_invalid` is a create.
+#[allow(dead_code)]
+pub const DEPOSITS: Entry = Entry {
+    name: "deposits",
+    references: &["id"],
+    to_step: |call| {
+        if call.owed.is_some() {
+            return step("webhook", call, &[]);
+        }
+        let op = match call.action.as_str() {
+            "create_invalid" => "create",
+            "forged" => "webhook",
+            other => other,
+        };
+        step(op, call, &[("amount", "amount"), ("id", "id")])
+    },
+};
+
 #[allow(dead_code)]
 pub const SHOP: Entry = Entry {
     name: "shop",

@@ -724,6 +724,12 @@ impl Drop for Infra {
 
 /// A dependency's imitation at the start of a test case.
 pub fn create(d: &DependencyDef) -> Result<Box<dyn Instance>, String> {
+    // A dependency imitated from its specification (ADR 0031).
+    if let Some(spec) = &d.spec {
+        return Ok(Box::new(crate::interpret::SpecImitation::new(Arc::clone(
+            spec,
+        ))?));
+    }
     crate::imitation::imitation(&d.imitation)
         .expect("checked: a known imitation")
         .create(&d.at(), &d.settings, &d.resources)
@@ -739,6 +745,11 @@ fn route(inner: &mut Inner, answers: Vec<(u64, Answer)>) {
 
 /// The resources of a dependency that are entry points (ADR 0048).
 pub fn entry_points(d: &DependencyDef) -> Vec<String> {
+    // A dependency imitated from its specification is reached at its port, by the services and by the
+    // specification's request lines (ADR 0031).
+    if let Some(spec) = &d.spec {
+        return vec![spec.port.clone()];
+    }
     let decl = crate::imitation::imitation(&d.imitation)
         .expect("checked: a known imitation")
         .declaration();

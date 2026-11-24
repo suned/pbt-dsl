@@ -859,11 +859,6 @@ fn subscription_mistakes() {
             "rooms.pbt:103:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other`; write the value each must have",
         ),
         (
-            "    expect response within 100ms with subscription new s\n",
-            "    expect response within 100ms with subscription new s\n    expect event on s within 100ms with data {\"messageChanged\": {\"id\": any other, \"text\": \"x\"}}\n",
-            "rooms.pbt:73:76: error: events are checked while later actions run, so an event line cannot bind `other` with `any`; write the value the event must have",
-        ),
-        (
             "expect end on s within 100ms",
             "expect end on room within 100ms",
             "rooms.pbt:156:21: error: an event is on a subscription, but this is text",
@@ -1355,4 +1350,64 @@ fn eventbridge_mistakes() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const DEPOSITS: &str = include_str!("../../../corpus/deposits/deposits.pbt");
+const PROVIDER: &str = include_str!("../../../corpus/deposits/provider.pbt");
+
+/// The first line of the error after replacing `from` with `to` in deposits.pbt, which imitates its
+/// provider from provider.pbt (ADR 0031).
+fn deposits_error(from: &str, to: &str) -> String {
+    assert!(DEPOSITS.contains(from), "{from:?} is not in deposits.pbt");
+    let src = DEPOSITS.replacen(from, to, 1);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/deposits");
+    Spec::parse_in("deposits.pbt", &src, &dir)
+        .expect_err("the specification has a mistake")
+        .lines()
+        .next()
+        .expect("an error")
+        .to_string()
+}
+
+#[test]
+fn imitated_dependency_errors() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/deposits");
+    Spec::parse_in("deposits.pbt", DEPOSITS, &dir).unwrap();
+    Spec::parse_in("provider.pbt", PROVIDER, &dir).unwrap();
+    assert_eq!(
+        deposits_error(
+            "  secret = \"whsec_test\"\n",
+            "  secret = \"whsec_test\"\n  colour = \"red\"\n"
+        ),
+        "deposits.pbt:19:3: error: `colour` is not a setting of `provider.pbt`; its settings are `webhook_url` and `secret`"
+    );
+    assert_eq!(
+        deposits_error("  secret = \"whsec_test\"\n", ""),
+        "deposits.pbt:15:12: error: `provider.pbt` needs a value for its setting `secret`, as in `secret = \"…\"`"
+    );
+    assert_eq!(
+        deposits_error("to provider.api with", "to provider.apii with"),
+        "deposits.pbt:50:54: error: `apii` is not a port of `provider`; its port is `api`"
+    );
+    assert_eq!(
+        deposits_error(
+            "expect http POST \"/capture\" to \"analytics.test:80\" with\n      body {\"event\": \"deposit_created\", \"properties\": {\"amount\": amount, \"status\": \"failed\"}}",
+            "expect http POST \"/capture\" to \"analytics.test:80\" with\n      body {\"event\": \"deposit_created\", \"properties\": {\"amount\": amount, \"status\": \"failed\"}}\n    answered with status 204"
+        ),
+        "deposits.pbt:58:19: error: `answered with` checks the answer of a dependency imitated from its specification, whose port the line goes `to`; the framework answers a written-out destination `204` (ADR 0031)"
+    );
+    assert_eq!(
+        deposits_error(
+            "eventually expect http POST \"/webhooks/provider\" to deposits.api from provider",
+            "eventually expect http POST \"/webhooks/provider\" to deposits.api"
+        ),
+        "deposits.pbt:70:57: error: a request to `deposits.api` comes from a dependency, named with `from`, on an `eventually` line (ADR 0052)"
+    );
+    assert_eq!(
+        deposits_error(
+            "afterwards deposits[id] becomes {\"amount\": amount, \"status\": \"failed\"}",
+            "afterwards deposits[any other] becomes {\"amount\": amount, \"status\": \"failed\"}"
+        ),
+        "deposits.pbt:58:25: error: `any` in an `afterwards` line's target is a value a dependency picks, in the specification it is imitated from (ADR 0031)"
+    );
 }

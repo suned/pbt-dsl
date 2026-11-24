@@ -361,8 +361,11 @@ Besides the response, `expect` lines can state what a request does to files and 
 
 ## Expectations
 
-Every `expect` line is `expect <head> [within <duration>] [with <field> <value>, …]`: its head says what
-it checks, and a comma only separates the items of a list.
+Every `expect` line is `expect <head> [within <duration>] [with <field> <value>, …] [answered with <field>
+<pattern>, …]`: its head says what it checks, and a comma only separates the items of a list. `answered
+with` is for a call to a dependency imitated from its specification (see
+[Calls to the dependency](#calls-to-the-dependency)), and `eventually` before the line for what may come
+after later steps (see [Eventually](#eventually)).
 
 `expect response [within <duration>] [with <field> <value>, …]` checks what came back from the action's
 `do` line. An action, or a rule, has at most one, and it may stand anywhere among the rule's `expect`
@@ -393,7 +396,8 @@ expect response with status 200, body {"id": id, "balance": balances[id]}
   element has that `path`. `...` is for patterns only, not for values sent.
 - An integer matches only a JSON number with that value, and text only a JSON string: `1000` does not
   match `"1,000"` or `"1000"`.
-- A string's `{…}` interpolates; write `\{` for a literal brace in a string.
+- A string's `{…}` interpolates any expression, including one that holds text of its own, as in
+  `"t={hmac_sha256(secret, "{body}")}"`; write `\{` for a literal brace in a string.
 
 ### Values from the response
 
@@ -668,26 +672,22 @@ action unsubscribe(s from subscriptions) {
 - **A handle** is a value of its own kind: it can be compared, kept in the state and drawn with `one of`,
   and reports show it as `subscription#0`, `subscription#1`, in the order they were opened. It is never
   sent.
-- **Events are effects** (see [Effects](#effects)), checked while later actions run
-  ([ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)). The framework reads
-  every open subscription for the whole test case. An action does not wait for its events: each event line
-  is open from the start of its action until its bound, and an event can satisfy a line of any action whose
-  window was open when it arrived. A line still unmatched when its window closes is a `timeout` violation of
-  its action. An event or an end that no line takes, once every window it could have joined has closed, is
-  an `effect` violation; the report says during which step it arrived, and the check is named after the
-  action that opened its subscription, so that shrinking keeps it however it was revealed. Such a violation
-  may be found while a later step runs. At the end of a test case, the framework waits until the last
-  window has closed; nothing that arrives after that is checked.
+- **Events are effects** (see [Effects](#effects)), judged at the step during which they arrive, as every
+  effect is ([ADR 0053](adr/0053-wait-out-every-effect-line-s-bound-before-the-next-step.md)). The
+  framework reads every open subscription for the whole test case. A step with event lines lasts until
+  their bounds have passed. A line still unmatched then is a `timeout` violation of its step; an event or an
+  end that no line of the step takes is an `effect` violation of the step during which it arrived. Its check
+  is named after the action that opened its subscription, so that shrinking keeps it however it was
+  revealed.
 
   | Line | Matches one |
   |---|---|
   | `expect event on <handle> [within <duration>] [with data <pattern>, errors <pattern>]` | event on that subscription |
   | `expect end on <handle> [within <duration>] [with errors <pattern>]` | end of that subscription by the service: `complete`, or `error` with its errors |
 
-  Event lines take `within` as other effect lines do; without it, the event must have arrived by the time
-  the response has, which an event rarely has. `data` patterns are checked against the subscription's
-  selection. An event line cannot bind a value with `any`, since the model has moved on by the time its
-  event is checked; write the value the event must have.
+  Event lines take `within` as other effect lines do; without it, the event must arrive before the step
+  ends, once the service is done, which a service that sends events asynchronously may not have. `data` patterns are checked against the subscription's
+  selection. An event line may bind a value with `any`, as any effect line may.
 - **`do graphql close <handle>`** takes the place of an action's request. It sends `complete`, and gets no
   response, so the action has only effect lines and `afterwards` lines. The subscription's connection stays
   open, so that anything the service still sends on it is seen. Closing a subscription that has ended does
@@ -776,7 +776,7 @@ action put(key from keys, value from values) {
 | `expect file created at <path> [with contents <value>]` | file that did not exist before the request and does after |
 | `expect file changed at <path> [with contents <value>]` | file that existed before and after, and changed |
 | `expect file deleted at <path>` | file that existed before the request and does not after |
-| `expect http <METHOD> <path> to "<host>:<port>" [with body <value>]` | HTTP request the service sent |
+| `expect http <METHOD> <path> to "<host>:<port>" [with headers <pattern>, body <value>]` | HTTP request the service sent |
 | `expect connection to "<host>:<port>" [with contents <value>]` | TCP connection, for a protocol other than HTTP |
 
 Each takes `within <duration>` after its head, as every `expect` line does.
@@ -797,6 +797,10 @@ Each takes `within <duration>` after its head, as every `expect` line does.
 - **Contents and bodies** are matched like a response's body: text, a JSON pattern, or text with
   `{any name}`, which here matches any characters. Without `with contents` or `with body`, they are not
   checked.
+- **Headers** of a request the service sent are matched like a response's: an object of the headers it
+  must have, each text, `any name` or text with `{any name}`, names compared without case. The object is
+  closed, so one that ends with `...` allows the others, such as `Host` and `Content-Length`. Without
+  `headers`, they are not checked.
 - **Destinations** are written out: a host name or an IPv4 address and a port. The framework answers every
   name the service looks up, so connections are matched by the name the service used, however it learned
   it. A connection to a destination that no line names is refused, and is still an effect. A destination
@@ -814,6 +818,41 @@ Each takes `within <duration>` after its head, as every `expect` line does.
   effect of any request.
 
 `{any name}` in text also works in a response's `body`, such as `body "created {any id}"`.
+
+### Eventually
+
+Some effects of a step may come after later steps, such as a shipment a service sends when it gets round
+to it. `eventually` before an effect line says so, in the action that causes it
+([ADR 0052](adr/0052-expect-what-must-happen-later-with-eventually.md)):
+
+```text
+action place(id from ids) {
+  do http POST "/orders/{id}" to shop.api
+  when id in orders -> expect response with status 409
+  otherwise         -> {
+    expect response with status 201
+    eventually expect http POST "/shipments" to "ship.test:80" with body {"order": id}
+    afterwards id in orders
+  }
+}
+```
+
+- **What it matches** must happen at least once after the step's stimulus, at this step or a later one,
+  and by the time the test case has settled. It matches one effect, as every effect line does, so a second
+  shipment is an effect no line expects.
+- **No `within`.** `within` bounds how fast a step's effects come, in the step itself; an `eventually` line
+  is about order, not speed.
+- **Which effect meets it.** An effect in a later step is paired with that step's own lines first, and
+  with the lines earlier steps still owe after them, by one matching. The line's pattern should name what
+  identifies its cause, such as the order a shipment is for, or an effect a later step caused can meet it.
+- **Names and state.** The line sees the action's arguments and the response's values as the action saw
+  them, and the state as it is after the action. A name it binds can be used only in a block after it,
+  `-> { … }`, which is for what a dependency sends the service (see
+  [What the dependency sends](#what-the-dependency-sends)); a line for the service's own effects binds
+  nothing.
+- **Settling.** After a test case's last step, the framework waits until the service is done, and reports
+  a line that nothing has met as a `timeout` violation of the step that made it, "owed since step N". What
+  else arrives then is not checked.
 
 ## Resources
 
@@ -851,12 +890,19 @@ action put(name from names, w from sides, h from sides) {
   does not come within it is a `timeout` violation, and the test case ends there. Without a bound, or with
   one that reads the response, the framework waits up to 5 s, and a request that takes longer is a
   `timeout` violation too.
-- **`within` on an effect line** is the longest from the start of the request to the effect: an
-  outbound HTTP request received in full, a connection opened, or a file in the state the line expects,
-  contents included. A line with a bound may be matched after the response: the action ends only when every
-  such line has matched or its bound has passed. Files are checked again, one check after another, until
-  then; a file's time is when the first check that saw it so was sent. A bound sees the arguments, the state
-  and the response's values, not its own line's.
+- **`within` on an effect line** is the longest from the start of the step to the effect: an
+  outbound HTTP request received in full, a connection opened, an event on a subscription, or a file in the
+  state the line expects, contents included. **A step lasts until every bound of its effect lines has
+  passed**, whether or not they have matched, and the service is done; the next step starts only then
+  ([ADR 0053](adr/0053-wait-out-every-effect-line-s-bound-before-the-next-step.md)). Everything that
+  arrives during a step is that step's, so an effect that comes late, or a second one that comes just after
+  the first, is judged at the step that caused it. A `for each` line that stands for no line still holds
+  its step for its bound, when the bound is the same for every element. Files are checked again, one check
+  after another, until the line has matched; a file's time is when the first check that saw it so was sent.
+  A bound sees the arguments, the state and the response's values, not its own line's. `within` on the
+  `expect response` line does not hold the step: once the response has come, nothing more about it can
+  arrive. Every step with a bounded effect line costs its largest bound in real time, so bounds should be
+  as tight as the service allows.
 - **Late or missing.** A bounded line that matched too late, or that nothing matched while everything the
   request did is accounted for, is a `timeout` violation naming the line. When something else happened
   instead, such as a file at another path, it is an `effect` violation, as without a bound. A line without
@@ -1366,16 +1412,135 @@ action write_elsewhere(user from users, id from ids, content from texts) {
   the setup left it and the services found it. Every VM has the test case's clock.
 - `pbt run --no-isolation` refuses a specification with one, which needs a VM.
 
+## Dependencies imitated from their specification
+
+A dependency with a specification of its own, such as a third party's API or another of a team's
+services, is imitated from that specification
+([ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)). The examples are from
+[`deposits`](../corpus/deposits/deposits.pbt), whose payment provider is imitated from
+[`provider.pbt`](../corpus/deposits/provider.pbt).
+
+```text
+dependency provider {
+  imitate "provider.pbt" at "provider.test:80"
+  webhook_url = "http://{deposits.api}/webhooks/provider"
+  secret = "whsec_test"
+}
+```
+
+- **`imitate "<file>" at "<host>:<port>"`** names the specification, relative to this one, and where the
+  service reaches it, as for any imitation: on the host, over TLS at an `https://` address, and at
+  `{<dependency>}` in `command` and `env`, or `{<dependency>.<port>}`, which stands for the same address.
+  The other lines give each `setting` of the specification a value. A setting's value is text, in which
+  `{<service>.<port>}` stands for where that port is reached. A setting the specification does not
+  declare, and one it declares without a value, are mistakes.
+- **The dependency's specification** is an ordinary one, with one `service` block and one port. Its
+  `service` block declares `setting <name>` for each value its user gives, read by name in its actions as
+  text. A service with settings may have no `image`: it can then only be imitated.
+- **What is imitated**: its request lines, rules, `expect response` lines and `afterwards` lines. Its effect
+  lines are not performed, and its own `dependency` blocks are not imitated with it.
+- **A request the service sends it** is answered by the action whose request line reads it back: the
+  method, the path with each argument where `{…}` writes it, each header the line gives, and a body built
+  from the arguments as they are. Every argument must be read back. The imitation applies the rule that
+  holds, answers what its `expect response` line says, and applies its `afterwards` lines. A request no
+  action reads is an `imitation` finding, answered `501`. One that two actions read is a mistake in the
+  dependency's specification. One whose arguments the action's `random` definitions cannot draw is an
+  `effect` violation: the service used the dependency outside its specification.
+- **Values the dependency picks** are `any` in its `expect response` line, and, for a value that is not in
+  its response, in the target of an `afterwards` line: `afterwards events[any p where p in event_ids and p
+  not in events] becomes …`. The imitation draws each from the `random` definition its condition says it
+  is `in`, until the condition holds. Later lines of the rule may use the name.
+- **`{ … } or { … }`**, after a rule's `->` or among a rule's lines, are alternative outcomes. The imitation
+  draws one, from the test case's choices, so that shrinking tends to the first. Against a real service,
+  what it did, its response and its effects, must be one of them, tried in order, and that one's
+  `afterwards` lines apply.
+- **`<dependency>.<state>`** reads a state of the dependency in rules, `expect` lines and invariants, as it
+  is once the step has ended; only the dependency's own actions change it. **`<dependency>.<random>`**
+  draws from one of its `random` definitions, as in `sku from inventory.skus`.
+
+### Calls to the dependency
+
+The service's requests to the dependency are effect lines, to the dependency's port:
+
+```text
+expect http POST "/v1/payment_intents" to provider.api with
+  headers {"Idempotency-Key": any id where id not in deposits, ...},
+  body {"amount": amount, "currency": "dkk", "metadata": {"deposit": id}}
+answered with status any answer
+```
+
+- **Each line matches one call**, under the closed world of effects: a call no line takes is an `effect`
+  violation, and so is a line no call matches. A call does not need a VM to be observed: the imitation
+  reports it.
+- **`answered with <field> <pattern>, …`** checks what the service got back, with the response's own
+  fields, `status`, `headers` and `body`, as `expect response` checks what pbt got. A field left out is not
+  checked. When the line breaks, `answered` goes on a line of its own at the head's indentation.
+- **A name bound earlier on the line** may be used later on it, as a value it must have, such as `id` in
+  the body after the header that bound it.
+- **A call line outside the rules may bind values**, which the rules may test, as `when answer = 402`: the
+  call was answered before the service responded.
+- **`do http … to <dependency>.<port>`** sends the imitation a request as another part of the system would,
+  such as an operator stocking inventory. It is answered as the action that reads it back says, and is not
+  a call of the service.
+
+### What the dependency sends
+
+What a dependency sends the service later, such as a webhook, is an obligation of the call that caused it
+([ADR 0052](adr/0052-expect-what-must-happen-later-with-eventually.md)). In the dependency's
+specification, an `eventually` line sends it to a URL, with the values it sends:
+
+```text
+for each e in [p, f] {
+  eventually expect http POST "{webhook_url}" with
+    headers {
+      "Content-Type": "application/json",
+      "Provider-Signature": "t={unix_seconds(now)},v1={hmac_sha256(secret, "{unix_seconds(now)}.{json(events[e])}")}",
+    },
+    body json(events[e])
+}
+```
+
+In the service's specification, the same request is expected from the dependency, in the rule that caused
+it, with a block for what the service does each time it comes:
+
+```text
+eventually expect http POST "/webhooks/provider" to deposits.api from provider with
+  body {"type": any type, "data": {"object": {"metadata": {"deposit": id}, ...}}, ...}
+-> {
+  when deposits[id]["status"] != "pending" -> expect response with status 204
+  …
+}
+```
+
+- **The URL** must be the address of a port of a service, which a setting gives as `{<service>.<port>}`.
+  `now` in the line is the time it is sent.
+- **When it is sent** is a choice of the test case: at a step boundary after the step that caused it,
+  perhaps more than once. The choice is among everything owed so far, and shrinks towards a test case
+  without it. A report shows it as a step of its own, with its cause, such as
+  `provider: POST /webhooks/provider (from create#1)`. What is never sent in a step is sent, once, when the
+  test case settles.
+- **The block** is read as an action whose stimulus is the request: `expect response` checks the
+  service's answer, effect lines what it does in reaction, `afterwards` lines change the model, and `when`
+  rules are tried against the state when it comes. It sees what its action saw, and what its line binds.
+  A violation in it is named after its action.
+- **The two specifications must agree.** A request the dependency sends that no `eventually … from` line
+  expects, and a line for a request it never sent by the time the test case settles, are mistakes in the
+  specifications.
+
+Not yet: a rule of the dependency's specification that tests what its own effect lines bound; faults of
+the dependency; several ports; protocols other than HTTP.
+
 ## Expressions
 
 | Kind | Forms |
 |---|---|
 | Values | text `"…"` with `{…}` interpolation; text `"""…"""` without escapes or interpolation, which may span lines and loses the indentation its lines have in common (a first and a last line that are blank are dropped); integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
 | Names | arguments, bound values, states, and `now` |
-| Infrastructure | `sqs.shipments`, `eventbridge.shop`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)); `dynamodb.table`: an output of a run dependency's setup (see [Infrastructure run from an image](#infrastructure-run-from-an-image)) |
+| Infrastructure | `sqs.shipments`, `eventbridge.shop`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)); `dynamodb.table`: an output of a run dependency's setup (see [Infrastructure run from an image](#infrastructure-run-from-an-image)); `provider.replies`: a state of a dependency imitated from its specification (see [Dependencies imitated from their specification](#dependencies-imitated-from-their-specification)) |
 | Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Conversion | `seconds(d)`, `unix_seconds(t)` (see [Time](#time)) |
+| Text of values | `json(v)`: the compact JSON text of a value; `hmac_sha256(key, text)`: the lowercase hex HMAC-SHA256 of the text's UTF-8 bytes, keyed with the key's (see [Dependencies imitated from their specification](#dependencies-imitated-from-their-specification)) |
 | Collections | `x[k]` (a map's entry), `o["f"]` (an object's field), `xs[i]` (a list's element, from 0), `k in x`, `k not in x` (a map's key, a set's element, or a list's element equal to `k`), `count(x)` |
 | Objects | `{...o, "f": e}`: the fields of `o`, with those written after it replacing fields of the same name |
 | Membership | `v in <random>`, `v not in <random>`: whether the definition can draw the value (see [Invalid input](#invalid-input)) |
@@ -1385,7 +1550,7 @@ action write_elsewhere(user from users, id from ids, content from texts) {
 | Sum | `sum(<integer> for each k in x)`: the integers added up, one for each key or element |
 
 Every operation on values is a call, `<name>(<argument>, …)`, with positional arguments: `count`,
-`seconds`, `unix_seconds`, `sum` and `all`. Their names stay free for states, arguments and bound values: a
+`seconds`, `unix_seconds`, `sum`, `all`, `json` and `hmac_sha256`. Their names stay free for states, arguments and bound values: a
 name followed by `(` is a call.
 
 `<expr> for each k in x if <condition>` counts only the keys or elements for which the condition holds, in

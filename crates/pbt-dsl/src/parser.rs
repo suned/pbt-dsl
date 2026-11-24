@@ -316,6 +316,9 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected("`imitate <imitation> at \"<host>:<port>\"` or `run \"<image>\" at \"<host>:<port>\"`"));
         }
         self.expect_word("imitate")?;
+        if matches!(self.peek().tok, Tok::Str(_)) {
+            return self.spec_dependency(name);
+        }
         let imitation = self.ident("an imitation, such as `sqs`")?;
         if self.is_word("on") {
             return Err(Diagnostic::new(
@@ -338,6 +341,34 @@ impl<'a> Parser<'a> {
                 })));
             }
             entries.push(self.block_entry(comments)?);
+        }
+    }
+
+    /// A dependency imitated from a specification, after `imitate` (ADR 0031): the file, where it is reached,
+    /// and a value for each of its settings.
+    fn spec_dependency(&mut self, name: Ident) -> Result<ItemKind> {
+        let file = self.expr()?;
+        self.expect_word("at")?;
+        let at = self.expr()?;
+        let mut settings = Vec::new();
+        loop {
+            let comments = self.comments();
+            if self.peek().tok == Tok::RBrace {
+                self.next();
+                return Ok(ItemKind::Dependency(Box::new(Dependency {
+                    name,
+                    plays: Plays::Spec { file, settings },
+                    at,
+                    trailing: comments,
+                })));
+            }
+            let setting = self.ident("a setting of the specification, or `}`")?;
+            self.expect_tok(Tok::Eq, "`=`")?;
+            settings.push(SettingLine {
+                comments,
+                name: setting,
+                value: self.expr()?,
+            });
         }
     }
 
@@ -555,9 +586,13 @@ impl<'a> Parser<'a> {
                 self.next();
                 EntryKind::MemoryLimit(value(self)?)
             }
+            "setting" => {
+                self.next();
+                EntryKind::Setting(self.ident("the setting's name")?)
+            }
             _ => {
                 return Err(self.unexpected(
-                    "`image`, `layer`, `workdir`, `command`, `env`, `ready_timeout`, `memory_limit`, `platform` or `}`",
+                    "`image`, `layer`, `workdir`, `command`, `env`, `ready_timeout`, `memory_limit`, `setting`, `platform` or `}`",
                 ));
             }
         };
@@ -662,7 +697,17 @@ impl<'a> Parser<'a> {
         } else if let Some(literal) = self.literal_source()? {
             SourceKind::Literal(literal)
         } else if matches!(&self.peek().tok, Tok::Ident(w) if !KEYWORDS.contains(&w.as_str())) {
-            SourceKind::Ref(self.ident("a `random` definition")?)
+            let mut name = self.ident("a `random` definition")?;
+            // A dependency's own definition, `<dependency>.<random>` (ADR 0031).
+            if self.peek().tok == Tok::Dot {
+                self.next();
+                let inner = self.ident("a `random` definition of the dependency")?;
+                name = Ident {
+                    name: format!("{}.{}", name.name, inner.name),
+                    span: name.span.start..inner.span.end,
+                };
+            }
+            SourceKind::Ref(name)
         } else {
             return Err(self.unexpected(
                 "a generator, such as `text`, `integer between 1 and 10`, `one of <state>`, a literal or the name of a `random` definition",
@@ -836,6 +881,8 @@ impl<'a> Parser<'a> {
             self.stimulus()
         } else if self.eat_word("expect") {
             self.expectation()
+        } else if self.is_word("eventually") {
+            self.eventually()
         } else if self.eat_word("when") {
             let cond = self.expr()?;
             self.no_trailing_for_each()?;
@@ -852,6 +899,8 @@ impl<'a> Parser<'a> {
             } else {
                 Ok(StmtKind::Afterwards(Post::Fact(e)))
             }
+        } else if self.peek().tok == Tok::LBrace {
+            Ok(StmtKind::Alternatives(self.alternative_blocks()?))
         } else if self.is_word("for") {
             let each = self.each()?;
             if self.peek().tok != Tok::LBrace {
@@ -862,8 +911,9 @@ impl<'a> Parser<'a> {
             }
             Ok(StmtKind::ForEach(each, self.block()?))
         } else {
-            Err(self
-                .unexpected("`do`, `expect`, `when`, `otherwise`, `afterwards`, `for each` or `}`"))
+            Err(self.unexpected(
+                "`do`, `expect`, `eventually`, `when`, `otherwise`, `afterwards`, `for each` or `}`",
+            ))
         }
     }
 
@@ -1021,10 +1071,38 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `{ … } or { … } …`: alternative outcomes (ADR 0031).
+    fn alternative_blocks(&mut self) -> Result<Vec<Block>> {
+        let mut blocks = vec![self.block()?];
+        while self.eat_word("or") {
+            if self.peek().tok != Tok::LBrace {
+                return Err(self.unexpected("`{`, another alternative"));
+            }
+            blocks.push(self.block()?);
+        }
+        if blocks.len() == 1 {
+            return Err(self.unexpected(
+                "`or` and another block: braces among a block's lines are alternatives, `{ … } or { … }`",
+            ));
+        }
+        Ok(blocks)
+    }
+
     /// What follows a rule's `->`.
     fn outcome(&mut self) -> Result<Outcome> {
         if self.peek().tok == Tok::LBrace {
-            return Ok(Outcome::Block(self.block()?));
+            let block = self.block()?;
+            if !self.is_word("or") {
+                return Ok(Outcome::Block(block));
+            }
+            let mut blocks = vec![block];
+            while self.eat_word("or") {
+                if self.peek().tok != Tok::LBrace {
+                    return Err(self.unexpected("`{`, another alternative"));
+                }
+                blocks.push(self.block()?);
+            }
+            return Ok(Outcome::Alternatives(blocks));
         }
         if !self.is_word("expect") {
             return Err(self.unexpected("`expect response` or `{`"));
@@ -1057,6 +1135,36 @@ impl<'a> Parser<'a> {
         matches!(&self.peek().tok, Tok::Ident(w) if self.imitations.contains(w) || self.dependencies.contains(w))
     }
 
+    /// `eventually <expect line> [-> { … }]` (ADR 0052).
+    fn eventually(&mut self) -> Result<StmtKind> {
+        let word = self.expect_word("eventually")?;
+        if !self.eat_word("expect") {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "`eventually` comes before an `expect` line for an effect, as in `eventually expect http POST \"/hooks\" to \"hooks.test:80\"` (ADR 0052)",
+            ));
+        }
+        self.conditions.clear();
+        if self.is_word("response") || !self.effect_follows() {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "`eventually` is for an effect that may come after later steps; a response comes in its own step (ADR 0052)",
+            ));
+        }
+        let mut effect = self.effect()?;
+        effect.eventually = Some(word);
+        if self.peek().tok == Tok::Arrow {
+            self.next();
+            if self.peek().tok != Tok::LBrace {
+                return Err(
+                    self.unexpected("`{`, the lines for what the receiver does each time it comes")
+                );
+            }
+            effect.block = Some(self.block()?);
+        }
+        Ok(StmtKind::Effect(Box::new(effect)))
+    }
+
     /// The line after `expect`.
     fn expectation(&mut self) -> Result<StmtKind> {
         self.conditions.clear();
@@ -1064,7 +1172,7 @@ impl<'a> Parser<'a> {
             return Ok(StmtKind::Expect(self.response()?));
         }
         if self.effect_follows() {
-            return Ok(StmtKind::Effect(self.effect()?));
+            return Ok(StmtKind::Effect(Box::new(self.effect()?)));
         }
         Err(Diagnostic::new(
             self.peek().span.clone(),
@@ -1074,7 +1182,18 @@ impl<'a> Parser<'a> {
 
     /// `expect response`'s line, after its head.
     fn response(&mut self) -> Result<Expect> {
-        let (within, fields, where_) = self.tail()?;
+        let Tail {
+            within,
+            with: fields,
+            answered,
+            where_,
+        } = self.tail()?;
+        if let Some((name, _)) = answered.first() {
+            return Err(Diagnostic::new(
+                name.span.clone(),
+                "`answered with` checks what the service got back for a request it sent; `expect response` itself checks what came back to pbt (ADR 0031)",
+            ));
+        }
         Ok(Expect {
             fields,
             within,
@@ -1082,10 +1201,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `[within <duration>] [with <field> <value>, …]` after an `expect` line's head (ADR 0040), with the
-    /// conditions after the line's `any`s, joined with `and` (ADR 0042).
-    #[allow(clippy::type_complexity)]
-    fn tail(&mut self) -> Result<(Option<Expr>, Vec<(Ident, Expr)>, Option<Expr>)> {
+    /// `[within <duration>] [with <field> <value>, …] [answered with <field> <pattern>, …]` after an `expect`
+    /// line's head (ADR 0031, 0040), with the conditions after the line's `any`s, joined with `and`
+    /// (ADR 0042).
+    fn tail(&mut self) -> Result<Tail> {
         if self.peek().tok == Tok::Comma {
             return Err(Diagnostic::new(
                 self.peek().span.clone(),
@@ -1104,6 +1223,14 @@ impl<'a> Parser<'a> {
                 "`within` comes after the line's head, before `with`, as in `expect response within 50ms with status 200` (ADR 0040)",
             ));
         }
+        let answered = if self.eat_word("answered") {
+            if !self.is_word("with") {
+                return Err(self.unexpected("`with` after `answered`"));
+            }
+            self.with_fields()?
+        } else {
+            Vec::new()
+        };
         if self.is_word("where") {
             return Err(Diagnostic::new(
                 self.peek().span.clone(),
@@ -1119,7 +1246,12 @@ impl<'a> Parser<'a> {
                     span,
                 }
             });
-        Ok((within, with, where_))
+        Ok(Tail {
+            within,
+            with,
+            answered,
+            where_,
+        })
     }
 
     /// An effect line, after `expect`.
@@ -1138,7 +1270,7 @@ impl<'a> Parser<'a> {
         };
         enum Head {
             File(pbt_runner::FileChange, Expr),
-            Http(Ident, Expr, Expr),
+            Http(Ident, Expr, Option<Expr>, Option<Ident>),
             Connection(Expr),
             Event(Expr, bool),
             Dependency(Operation),
@@ -1175,9 +1307,31 @@ impl<'a> Parser<'a> {
             else {
                 unreachable!("http's head is a method and a path")
             };
-            Head::Http(method, path, to(self, "a request")?)
+            // A dependency's specification sends to a URL, without `to` (ADR 0031).
+            let destination = if self.is_word("to") || self.is_word("on") {
+                Some(to(self, "a request")?)
+            } else {
+                None
+            };
+            let from = if self.eat_word("from") {
+                Some(self.ident("who sends it: a service or a dependency")?)
+            } else {
+                None
+            };
+            Head::Http(method, path, destination, from)
         };
-        let (within, with, where_) = self.tail()?;
+        let Tail {
+            within,
+            with,
+            answered,
+            where_,
+        } = self.tail()?;
+        if let (Some((name, _)), false) = (answered.first(), matches!(head, Head::Http(..))) {
+            return Err(Diagnostic::new(
+                name.span.clone(),
+                "`answered with` checks the answer to a request the service sent, on an `expect http` line (ADR 0031)",
+            ));
+        }
         // The one field a line of this kind has, if it is given.
         let only = |with: Vec<(Ident, Expr)>, field: &str, what: &str| -> Result<Option<Expr>> {
             let mut out = None;
@@ -1215,11 +1369,13 @@ impl<'a> Parser<'a> {
                 destination,
                 contents: only(with, "contents", "a connection")?,
             },
-            Head::Http(method, path, destination) => EffectKind::Http {
+            Head::Http(method, path, destination, from) => EffectKind::Http {
                 method,
                 path,
                 destination,
-                body: only(with, "body", "a request the service sends yet")?,
+                from,
+                fields: with,
+                answered,
             },
             Head::Event(handle, false) => EffectKind::Event {
                 handle,
@@ -1235,6 +1391,8 @@ impl<'a> Parser<'a> {
             within,
             where_,
             each: None,
+            eventually: None,
+            block: None,
         })
     }
 
@@ -1671,6 +1829,31 @@ impl<'a> Parser<'a> {
                     _ => ExprKind::Convert(arg, Form::UnixSeconds),
                 }
             }
+            "json" => {
+                let arg = Box::new(self.expr()?);
+                self.no_trailing_for_each()?;
+                if self.peek().tok == Tok::Comma {
+                    return Err(Diagnostic::new(
+                        self.peek().span.clone(),
+                        "`json` takes one argument",
+                    ));
+                }
+                ExprKind::Json(arg)
+            }
+            "hmac_sha256" => {
+                let key = Box::new(self.expr()?);
+                self.no_trailing_for_each()?;
+                if self.peek().tok != Tok::Comma {
+                    return Err(Diagnostic::new(
+                        self.peek().span.clone(),
+                        "`hmac_sha256` takes a key and a text, as in `hmac_sha256(secret, body)`",
+                    ));
+                }
+                self.next();
+                let text = Box::new(self.expr()?);
+                self.no_trailing_for_each()?;
+                ExprKind::HmacSha256(key, text)
+            }
             "sum" | "all" => {
                 let body = self.expr()?;
                 if !self.is_word("for") {
@@ -1698,7 +1881,7 @@ impl<'a> Parser<'a> {
                 return Err(Diagnostic::new(
                     name.span,
                     format!(
-                        "`{}` is not an operation; the operations are `count`, `seconds`, `unix_seconds`, `sum` and `all`",
+                        "`{}` is not an operation; the operations are `count`, `seconds`, `unix_seconds`, `sum`, `all`, `json` and `hmac_sha256`",
                         name.name
                     ),
                 ));
@@ -1718,6 +1901,14 @@ impl<'a> Parser<'a> {
         let mut tokens = lex(inner).map_err(shift)?;
         for t in &mut tokens {
             t.span = t.span.start + span.start..t.span.end + span.start;
+            // A string inside the interpolation has interpolations of its own (ADR 0031).
+            if let Tok::Str(parts) = &mut t.tok {
+                for part in parts {
+                    if let StrTok::Interp(s) = part {
+                        *s = s.start + span.start..s.end + span.start;
+                    }
+                }
+            }
         }
         let mut p = Parser::new(self.src, tokens);
         p.imitations = self.imitations.clone();
@@ -1744,6 +1935,14 @@ impl<'a> Parser<'a> {
         self.conditions.append(&mut p.conditions);
         Ok(e)
     }
+}
+
+/// What follows an `expect` line's head.
+struct Tail {
+    within: Option<Expr>,
+    with: Vec<(Ident, Expr)>,
+    answered: Vec<(Ident, Expr)>,
+    where_: Option<Expr>,
 }
 
 #[cfg(test)]

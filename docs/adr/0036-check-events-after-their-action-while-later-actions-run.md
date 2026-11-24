@@ -1,6 +1,6 @@
 # 0036. Check events after their action, while later actions run
 
-- **Status:** Accepted
+- **Status:** Superseded by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md)
 - **Date:** 2026-10-31
 - **Deciders:** project owner
 - **Related:** [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md), [0021](0021-effects-in-the-dsl.md),
