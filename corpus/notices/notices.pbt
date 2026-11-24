@@ -209,13 +209,13 @@ action follow(token from one of tokens, topic from topics) {
   do graphql """mutation($topic: String!) { follow(topic: $topic) }""" to gateway.graphql with
     variables {"topic": topic},
     headers {"Authorization": token}
-  when users[tokens[token]] = "false" -> {
+  when users[tokens[token]] == "false" -> {
     expect response with
       status 200,
       data {"follow": null},
       errors [{"path": ["follow"], "extensions": {"code": "FORBIDDEN"}, ...}]
   }
-  otherwise                           -> {
+  otherwise                            -> {
     expect response with status 200, data {"follow": true}
     afterwards {"user": tokens[token], "topic": topic} in follows
   }

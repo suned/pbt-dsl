@@ -176,9 +176,9 @@ fn effect_errors() {
             "attachments.pbt:63:3: error: an effect line outside the `when` rules applies to every rule, so it cannot bind a value with `any`; move it into the rules that use the value",
         ),
         (
-            "when store[key] = value -> expect response with status 200, body \"\"",
-            "when store[key] = value -> expect file changed at \"/a\"",
-            "attachments.pbt:34:37: error: a rule written on one line expects only the response; put effects in a block, `-> { … }`",
+            "when store[key] == value -> expect response with status 200, body \"\"",
+            "when store[key] == value -> expect file changed at \"/a\"",
+            "attachments.pbt:34:38: error: a rule written on one line expects only the response; put effects in a block, `-> { … }`",
         ),
     ] {
         let errors = attachments_errors(from, to);
@@ -221,9 +221,9 @@ fn postcondition_that_determines_no_state() {
     assert_eq!(
         errors(
             "afterwards store[key] becomes value",
-            "afterwards count(store) = 3"
+            "afterwards count(store) == 3"
         ),
-        "kv-store.pbt:23:14: error: this does not determine a single next state; an `afterwards` line is `x becomes …`, `x[k] becomes …`, `k in s` or `k not in x`, where `x` and `s` are states\n   |\n23 |   afterwards count(store) = 3\n   |              ^^^^^^^^^^^^^^^^\n"
+        "kv-store.pbt:23:14: error: this does not determine a single next state; an `afterwards` line is `x becomes …`, `x[k] becomes …`, `k in s` or `k not in x`, where `x` and `s` are states\n   |\n23 |   afterwards count(store) == 3\n   |              ^^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -369,7 +369,7 @@ fn equality_in_a_postcondition() {
             "afterwards balances[id] becomes 0",
             "afterwards balances[id] = 0"
         ),
-        "accounts.pbt:30:14: error: `=` states that two things are equal; to say what `balances[id]` is after the action, write `balances[id] becomes 0`\n   |\n30 |   afterwards balances[id] = 0\n   |              ^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:30:14: error: `=` gives a value, and an `afterwards` line says what a state becomes; write `balances[id] becomes 0`\n   |\n30 |   afterwards balances[id] = 0\n   |              ^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -497,10 +497,10 @@ fn invariant_line_that_is_not_a_condition() {
 fn for_each_over_an_integer() {
     assert_eq!(
         accounts_errors(
-            "for each id in balances) = net",
-            "for each id in net) = net"
+            "for each id in balances) == net",
+            "for each id in net) == net"
         ),
-        "accounts.pbt:107:35: error: `for each` needs a map, a set or a list after `in`, but this is an integer\n    |\n107 |   sum(balances[id] for each id in net) = net\n    |                                   ^^^\n"
+        "accounts.pbt:107:35: error: `for each` needs a map, a set or a list after `in`, but this is an integer\n    |\n107 |   sum(balances[id] for each id in net) == net\n    |                                   ^^^\n"
     );
 }
 
@@ -519,7 +519,7 @@ fn for_each_name_already_defined() {
 fn sum_of_a_condition() {
     assert_eq!(
         accounts_errors("sum(balances[id] for each", "sum(balances[id] > 0 for each"),
-        "accounts.pbt:107:7: error: `sum` needs integers, but this is a condition\n    |\n107 |   sum(balances[id] > 0 for each id in balances) = net\n    |       ^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:107:7: error: `sum` needs integers, but this is a condition\n    |\n107 |   sum(balances[id] > 0 for each id in balances) == net\n    |       ^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -527,7 +527,7 @@ fn sum_of_a_condition() {
 fn invariant_false_at_the_start() {
     assert_eq!(
         accounts_errors("state net = 0", "state net = 1"),
-        "accounts.pbt:107:3: error: `balances_add_up` does not hold at the start of a test case, where balances is {}, net is 1\n    |\n107 |   sum(balances[id] for each id in balances) = net\n    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
+        "accounts.pbt:107:3: error: `balances_add_up` does not hold at the start of a test case, where balances is {}, net is 1\n    |\n107 |   sum(balances[id] for each id in balances) == net\n    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n"
     );
 }
 
@@ -698,7 +698,7 @@ fn an_effect_bound_cannot_read_its_own_line() {
 fn a_bound_may_read_the_response() {
     let src = CANVASES.replacen(
         "expect response within 50ms with status 200, body {\"colour\": colour[name]}",
-        "expect response within 50ms with status 200, body {\"colour\": any c where c = colour[name]}",
+        "expect response within 50ms with status 200, body {\"colour\": any c where c == colour[name]}",
         1,
     );
     assert_ne!(src, CANVASES);
@@ -1410,4 +1410,124 @@ fn imitated_dependency_errors() {
         ),
         "deposits.pbt:58:25: error: `any` in an `afterwards` line's target is a value a dependency picks, in the specification it is imitated from (ADR 0031)"
     );
+}
+
+/// The first line of the error after replacing `from` with `to` in accounts.pbt.
+fn accounts_error(from: &str, to: &str) -> String {
+    accounts_errors(from, to)
+        .lines()
+        .next()
+        .expect("an error")
+        .to_string()
+}
+
+const WITHDRAW: &str =
+    "do http POST \"/accounts/{id}/withdraw\" to accounts.api with body {\"amount\": amount}\n";
+
+#[test]
+fn comparisons_are_written_with_two_equals_signs() {
+    assert_eq!(
+        accounts_error("when source == target", "when source = target"),
+        "accounts.pbt:78:15: error: `=` gives a value; to compare, write `==` (ADR 0054)"
+    );
+}
+
+#[test]
+fn names_errors() {
+    // A name for an expression is used, and covers the lines after it (ADR 0054).
+    assert_eq!(
+        accounts_error(
+            WITHDRAW,
+            &format!("{WITHDRAW}  let balance = balances[id]\n")
+        ),
+        "accounts.pbt:58:7: error: `balance` is never used; remove the `let`, or use the name"
+    );
+    let src = ACCOUNTS
+        .replacen(
+            "  when amount > balances[id] -> {",
+            "  when amount > balance -> {",
+            1,
+        )
+        .replacen(
+            "    afterwards net becomes net - amount\n  }\n",
+            "    afterwards net becomes net - amount\n  }\n  let balance = balances[id]\n",
+            1,
+        );
+    assert_eq!(
+        Spec::parse("accounts.pbt", &src)
+            .expect_err("a mistake")
+            .lines()
+            .next(),
+        Some(
+            "accounts.pbt:59:17: error: `balance` is used before its `let`; a name covers the lines after it"
+        )
+    );
+    // An `afterwards` line names the state it changes.
+    assert_eq!(
+        accounts_error(
+            "    afterwards balances[id] becomes balances[id] - amount",
+            "    let balance = balances[id]\n    afterwards balance becomes balance - amount"
+        ),
+        "accounts.pbt:65:16: error: an `afterwards` line starts with the state it changes, and `balance` is a `let`; write the state, with the `let` in its keys if it helps"
+    );
+    // A name stands for a value, not a pattern.
+    assert_eq!(
+        accounts_error(
+            "    expect response with status 200, body {\"balance\": balances[id] - amount}\n    afterwards balances[id] becomes balances[id] - amount",
+            "    let after = {\"balance\": balances[id] - amount, ...}\n    expect response with status 200, body after\n    afterwards balances[id] becomes balances[id] - amount"
+        ),
+        "accounts.pbt:63:17: error: a `let` names a value, and `...` belongs in a pattern; write the pattern where it is expected"
+    );
+    // Names do not shadow each other, or anything else.
+    assert_eq!(
+        accounts_error("state net = 0", "state net = 0\n\nlet issued = 1"),
+        "accounts.pbt:21:5: error: `issued` is already defined as a state"
+    );
+    assert_eq!(
+        accounts_error("state net = 0", "state net = 0\n\nlet id = 1"),
+        "accounts.pbt:31:21: error: `id` is already defined by a `let`; `any` needs a name of its own"
+    );
+    // A top-level name sees what every action sees, and an action's name what is defined before it.
+    assert!(
+        accounts_errors("state net = 0", "state net = 0\n\nlet half = amount").contains(
+            "accounts.pbt:21:12: error: a `let` at the top level sees states, `random` definitions, `now` and other top-level names, and `amount` is none of them; to use an action's names, write the `let` in the action"
+        )
+    );
+    assert_eq!(
+        accounts_error("state net = 0", "state net = 0\n\nlet a = b + 1\nlet b = a"),
+        "accounts.pbt:21:5: error: `a` refers to itself, through `a` → `b` → `a`"
+    );
+    assert_eq!(
+        accounts_error(
+            "  do http POST \"/accounts\" to accounts.api\n",
+            "  do http POST \"/accounts\" to accounts.api\n  let fresh = id not in issued\n"
+        ),
+        "accounts.pbt:27:7: error: `fresh` is never used; remove the `let`, or use the name"
+    );
+    assert!(
+        accounts_errors(
+            "  do http POST \"/accounts\" to accounts.api\n",
+            "  do http POST \"/accounts\" to accounts.api\n  let fresh = id not in issued\n"
+        )
+        .contains(
+            "accounts.pbt:27:15: error: `id` is bound after this line; a `let` sees what is defined before it"
+        )
+    );
+}
+
+#[test]
+fn a_name_stands_for_its_expression() {
+    // Written with names, withdraw is the same specification: the run of the corpus checks the same.
+    let src = ACCOUNTS.replacen(
+        "  when id not in balances    -> expect response with status 404, body {\"error\": \"not_found\"}\n  when amount > balances[id] -> {",
+        "  let balance = balances[id]\n  let after = balance - amount\n  when id not in balances    -> expect response with status 404, body {\"error\": \"not_found\"}\n  when amount > balance -> {",
+        1,
+    )
+    .replacen(
+        "    expect response with status 200, body {\"balance\": balances[id] - amount}\n    afterwards balances[id] becomes balances[id] - amount",
+        "    expect response with status 200, body {\"balance\": after}\n    afterwards balances[id] becomes after",
+        1,
+    );
+    assert!(src.contains("let after"));
+    Spec::parse("accounts.pbt", &src).unwrap();
 }

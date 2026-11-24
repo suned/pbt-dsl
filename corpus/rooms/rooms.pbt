@@ -99,7 +99,7 @@ action post(viewer from viewers, room from room_ids, body from texts) {
     expect response with
       status 200,
       data {"post": {"id": any id where id not in room_of, "text": body}}
-    for each s in listening if listening[s] = room {
+    for each s in listening if listening[s] == room {
       expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}
     }
     afterwards room_of[id] becomes room
@@ -135,7 +135,7 @@ action edit(viewer from viewers, message from message_ids, body from texts) {
   }
   otherwise                              -> {
     expect response with status 200, data {"edit": {"id": message, "text": body}}
-    for each s in listening if listening[s] = room_of[message] {
+    for each s in listening if listening[s] == room_of[message] {
       expect event on s within 100ms with data {"messageChanged": {"id": message, "text": body}}
     }
   }
@@ -152,7 +152,7 @@ action delete_room(viewer from viewers, room from room_ids) {
   when owner[room] != viewer -> expect response with status 200, data {"deleteRoom": false}
   otherwise                  -> {
     expect response with status 200, data {"deleteRoom": true}
-    for each s in listening if listening[s] = room {
+    for each s in listening if listening[s] == room {
       expect end on s within 100ms
     }
     afterwards room not in owner

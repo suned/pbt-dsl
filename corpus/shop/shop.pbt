@@ -130,11 +130,11 @@ action get_order(id from order_ids) {
 // second cancellation changes nothing.
 action cancel(id from order_ids) {
   do http POST "/orders/{id}/cancel" to checkout.api
-  when id not in orders                   -> {
+  when id not in orders                    -> {
     expect response with status 404, body {"error": "not_found"}
   }
-  when orders[id]["status"] = "cancelled" -> expect response with status 200, body orders[id]
-  otherwise                               -> {
+  when orders[id]["status"] == "cancelled" -> expect response with status 200, body orders[id]
+  otherwise                                -> {
     expect response with
       status 200,
       body {

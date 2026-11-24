@@ -75,7 +75,7 @@ action transfer(source from ids, target from ids, amount from amounts) {
     expect response with status 409, body {"error": "insufficient_funds"}
   }
   // A transfer to the same account changes nothing.
-  when source = target           -> {
+  when source == target          -> {
     expect response with
       status 200,
       body {"from_balance": balances[source], "to_balance": balances[source]}
@@ -104,5 +104,5 @@ invariant no_negative_balance {
 }
 
 invariant balances_add_up {
-  sum(balances[id] for each id in balances) = net
+  sum(balances[id] for each id in balances) == net
 }

@@ -14,9 +14,9 @@ ADRs: [0011](adr/0011-form-of-the-dsl-and-its-model-language.md) (why a language
 [0038](adr/0038-imitated-infrastructure-in-the-dsl.md) (imitated infrastructure) and
 [0039](adr/0039-mark-an-action-s-stimulus-with-do.md) (`do`),
 [0040](adr/0040-make-the-dsl-s-syntax-consistent.md) (consistent syntax),
-[0041](adr/0041-run-several-services-together.md) (several services) and
+[0041](adr/0041-run-several-services-together.md) (several services),
 [0045](adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md) (infrastructure run from an
-image). The examples come from the corpus:
+image) and [0054](adr/0054-name-expressions-with-let.md) (names). The examples come from the corpus:
 [`kv-store.pbt`](../corpus/kv-store/kv-store.pbt), [`accounts.pbt`](../corpus/accounts/accounts.pbt),
 [`sessions.pbt`](../corpus/sessions/sessions.pbt), [`attachments.pbt`](../corpus/attachments/attachments.pbt),
 [`orders.pbt`](../corpus/orders/orders.pbt), [`canvases.pbt`](../corpus/canvases/canvases.pbt),
@@ -25,7 +25,9 @@ image). The examples come from the corpus:
 [`notes.pbt`](../corpus/notes/notes.pbt).
 
 A specification says what a service must do, as a reviewer would want to read it. Every line is a
-statement about the service; `=` always means "is equal to", and nothing is assigned.
+statement about the service. `=` gives a name or a setting its value, `==` compares, and nothing is
+assigned after it is given: a name keeps its value, and the state changes only as `afterwards` lines say
+([ADR 0054](adr/0054-name-expressions-with-let.md)).
 
 ## Structure
 
@@ -33,7 +35,7 @@ A file has one or more `service` blocks (see [Several services](#several-service
 `protocol` block for each protocol (see
 [Protocols](#protocols)), any number of `dependency` blocks (see
 [Imitated infrastructure](#imitated-infrastructure) and
-[Infrastructure run from an image](#infrastructure-run-from-an-image)), and any number of `state`, `random`, `action` and
+[Infrastructure run from an image](#infrastructure-run-from-an-image)), and any number of `state`, `random`, `let`, `action` and
 `invariant` declarations, in any order. An `expect` line stands only in an action. Comments start with
 `//` and stand on a line of their own.
 
@@ -450,7 +452,7 @@ action transfer(source from ids, target from ids, amount from amounts) {
     expect response with status 409, body {"error": "insufficient_funds"}
   }
   // A transfer to the same account changes nothing.
-  when source = target           -> {
+  when source == target          -> {
     expect response with
       status 200,
       body {"from_balance": balances[source], "to_balance": balances[source]}
@@ -465,6 +467,50 @@ action transfer(source from ids, target from ids, amount from amounts) {
 }
 ```
 
+## Names
+
+`let <name> = <expression>` gives an expression a name
+([ADR 0054](adr/0054-name-expressions-with-let.md)). The name stands for its expression wherever it is
+used: replacing the name by the expression gives the same specification.
+
+```text
+action cancel(id from order_ids) {
+  do http POST "/orders/{id}/cancel" to checkout.api
+  let order = orders[id]
+  let sku = order["sku"]
+  let account = order["account"]
+  when id not in orders               -> expect response with status 404, body {"error": "not_found"}
+  when order["status"] == "cancelled" -> expect response with status 200, body order
+  otherwise                           -> {
+    expect response with status 200, body {...order, "status": "cancelled"}
+    afterwards orders[id]["status"] becomes "cancelled"
+    afterwards stock[sku]["available"] becomes stock[sku]["available"] + order["quantity"]
+    afterwards balances[account] becomes balances[account] + order["amount"]
+  }
+}
+```
+
+- **At the top level**, among the declarations and in any order, a name sees states, `random`
+  definitions, `now`, settings and other top-level names, and can be used everywhere, `do` lines and
+  invariants included.
+- **In an action**, a `let` line stands after the `do` line, or in a rule's or a `for each` block. It
+  covers the lines after it in its block, and after the `do` line the action's `when` conditions too. It
+  sees what is defined before it: the arguments, the names earlier lines bound, the element of a
+  `for each` around it, and earlier names.
+- **It is read where it is used**, against the state before the action, as every expression is. Above,
+  `order` is read only by the rules after `id not in orders`, so it is never looked up when the order does
+  not exist.
+- **A name is a value.** Its expression has no `...`, `any` or `new`, which only patterns have, and a
+  name has no parameters. An `afterwards` line starts with the state it changes; a name may stand in its
+  keys and on the right, as `sku` does above.
+- **Mistakes.** A name never used, used before its `let`, referring to itself, or already defined (as a
+  state, a `random` definition, an argument, a bound name, a built-in operation or another `let`) is an
+  error. A mistake inside a name, such as a type that does not fit, points into its `let` line, and a
+  report shows the states its expression read.
+- **What to name.** A rule the specification relies on, and a path or a record a reviewer would otherwise
+  compare copy by copy; above a top-level name, a comment says what it means for the service. A value
+  that is the same as another by coincidence, and anything used once, stay inline.
+
 ## Invariants
 
 An invariant is a list of conditions on the model, one per line, that hold before the first action and after
@@ -477,7 +523,7 @@ invariant no_negative_balance {
 }
 
 invariant balances_add_up {
-  sum(balances[id] for each id in balances) = net
+  sum(balances[id] for each id in balances) == net
 }
 ```
 
@@ -644,7 +690,7 @@ action post(viewer from viewers, room from room_ids, body from texts) {
       status 200,
       data {"post": {"id": any id, "text": body}}
     where id not in room_of
-    for each s in listening if listening[s] = room {
+    for each s in listening if listening[s] == room {
       expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}
     }
     afterwards room_of[id] becomes room
@@ -761,7 +807,7 @@ action put(key from keys, value from values) {
     expect http POST "/events" to "hooks.test:80" with body {"event": "created", "key": key}
     afterwards files[key] becomes name
   }
-  when store[key] = value -> expect response with status 200, body ""
+  when store[key] == value -> expect response with status 200, body ""
   otherwise               -> {
     expect response with status 200, body ""
     expect file changed at "/data/{files[key]}" within 100ms with contents value
@@ -1477,7 +1523,7 @@ answered with status any answer
   checked. When the line breaks, `answered` goes on a line of its own at the head's indentation.
 - **A name bound earlier on the line** may be used later on it, as a value it must have, such as `id` in
   the body after the header that bound it.
-- **A call line outside the rules may bind values**, which the rules may test, as `when answer = 402`: the
+- **A call line outside the rules may bind values**, which the rules may test, as `when answer == 402`: the
   call was answered before the service responded.
 - **`do http … to <dependency>.<port>`** sends the imitation a request as another part of the system would,
   such as an operator stocking inventory. It is answered as the action that reads it back says, and is not
@@ -1535,10 +1581,10 @@ the dependency; several ports; protocols other than HTTP.
 | Kind | Forms |
 |---|---|
 | Values | text `"…"` with `{…}` interpolation; text `"""…"""` without escapes or interpolation, which may span lines and loses the indentation its lines have in common (a first and a last line that are blank are dropped); integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
-| Names | arguments, bound values, states, and `now` |
+| Names | arguments, bound values, states, `now`, and names given with `let` (see [Names](#names)) |
 | Infrastructure | `sqs.shipments`, `eventbridge.shop`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)); `dynamodb.table`: an output of a run dependency's setup (see [Infrastructure run from an image](#infrastructure-run-from-an-image)); `provider.replies`: a state of a dependency imitated from its specification (see [Dependencies imitated from their specification](#dependencies-imitated-from-their-specification)) |
 | Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
-| Comparison | `=`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
+| Comparison | `==`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Conversion | `seconds(d)`, `unix_seconds(t)` (see [Time](#time)) |
 | Text of values | `json(v)`: the compact JSON text of a value; `hmac_sha256(key, text)`: the lowercase hex HMAC-SHA256 of the text's UTF-8 bytes, keyed with the key's (see [Dependencies imitated from their specification](#dependencies-imitated-from-their-specification)) |
 | Collections | `x[k]` (a map's entry), `o["f"]` (an object's field), `xs[i]` (a list's element, from 0), `k in x`, `k not in x` (a map's key, a set's element, or a list's element equal to `k`), `count(x)` |
@@ -1570,7 +1616,7 @@ integer. Looking up a map entry that does not exist is a mistake in the specific
 ## Layout
 
 `pbt fmt` writes two-space indentation, one rule per line or block with the `->` of a run of rules
-aligned, a blank line between declarations (consecutive `state` and `random` lines stay together unless
+aligned, a blank line between declarations (consecutive `state`, `random` and `let` lines stay together unless
 separated by a blank line), and the `service` entries in a fixed order, with the `platform` block last and
 set apart by a blank line. A run dependency's entries follow `run` in the same order, with its `setup`
 block last and set apart by a blank line; in a `setup`, its `output` lines come last. In a `dependency` or `platform` block, a resource with settings is set apart from
@@ -1593,7 +1639,7 @@ expect response with
   body {
     "id": any id where id not in placed,
     "total": any total
-      where total = sum(item["quantity"] * item["unit_price"] for each item in order["items"]),
+      where total == sum(item["quantity"] * item["unit_price"] for each item in order["items"]),
   }
 ```
 

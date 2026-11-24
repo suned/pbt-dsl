@@ -1099,6 +1099,10 @@ impl Checker {
     }
 
     fn file(&mut self, file: &File) -> Program {
+        // Names stand for their expressions (ADR 0054): the rest of the checker sees them written out.
+        let (expanded, errors) = crate::names::expand(file);
+        self.errors.extend(errors);
+        let file = &expanded;
         let mut services: Vec<(ServiceConfig, Span)> = Vec::new();
         let mut seen: BTreeMap<String, &'static str> = BTreeMap::new();
         let mut declare = |c: &mut Checker, name: &Ident, what: &'static str| {
@@ -1268,6 +1272,8 @@ impl Checker {
                 }
                 ItemKind::Invariant { name, .. } => declare(self, name, "an invariant"),
                 ItemKind::Protocol { name, settings, .. } => self.protocol_block(name, settings),
+                // Expanded away before here (ADR 0054).
+                ItemKind::Let { .. } => {}
             }
         }
 
@@ -3172,6 +3178,7 @@ impl Checker {
                     posts.push((p, span));
                 }
                 StmtKind::ForEach(..) => unreachable!("`for each` blocks are expanded"),
+                StmtKind::Let(..) => unreachable!("names are expanded before checking (ADR 0054)"),
                 StmtKind::Alternatives(_) => self.error(
                     span.clone(),
                     "alternative outcomes, `{ … } or { … }`, go in a rule's block",
@@ -6270,7 +6277,7 @@ impl Checker {
                     self.error(
                         e.span.clone(),
                         format!(
-                            "`=` states that two things are equal; to say what `{l}` is after the action, write `{l} becomes {r}`"
+                            "`==` compares; to say what `{l}` is after the action, write `{l} becomes {r}`"
                         ),
                     );
                     None

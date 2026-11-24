@@ -56,6 +56,12 @@ pub enum ItemKind {
         params: Vec<Param>,
         body: Block,
     },
+    /// `let <name> = <expression>`: a name for an expression, which stands for it wherever it is used
+    /// (ADR 0054).
+    Let {
+        name: Ident,
+        value: Expr,
+    },
     /// Conditions on the model, one per line, checked after every action (ADR 0019).
     Invariant {
         name: Ident,
@@ -276,6 +282,9 @@ pub enum StmtKind {
     ForEach(Each, Block),
     /// `{ … } or { … }`: alternative outcomes, of which what happened must be one (ADR 0031).
     Alternatives(Vec<Block>),
+    /// `let <name> = <expression>`: a name for an expression, for the lines after it in its block
+    /// (ADR 0054).
+    Let(Ident, Expr),
 }
 
 /// What follows a rule's `->`: one `expect response` line, or a block with an `expect response` line,
@@ -666,7 +675,7 @@ impl BinOp {
         match self {
             BinOp::Or => "or",
             BinOp::And => "and",
-            BinOp::Eq => "=",
+            BinOp::Eq => "==",
             BinOp::Ne => "!=",
             BinOp::In => "in",
             BinOp::NotIn => "not in",
@@ -708,6 +717,7 @@ pub const KEYWORDS: &[&str] = &[
     "random",
     "action",
     "invariant",
+    "let",
     "dependency",
     "imitate",
     "do",

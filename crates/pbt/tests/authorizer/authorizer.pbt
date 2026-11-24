@@ -102,7 +102,7 @@ action forge(token from one of tokens) {
 // Only a user whose email is verified may follow a topic.
 action follow(token from one of tokens, topic from topics) {
   do http POST "/follow" to gateway.public with headers {"Authorization": token}, body {"topic": topic}
-  when users[tokens[token]] = "false" -> expect response with status 403, body {"error": "forbidden"}
+  when users[tokens[token]] == "false" -> expect response with status 403, body {"error": "forbidden"}
   otherwise                           -> {
     expect response with status 200, body {"follow": topic, "user": tokens[token]}
   }
@@ -125,7 +125,7 @@ action follow_anonymously(topic from topics) {
 // The HTTP API takes the token after `Bearer `.
 action follow_over_http(token from one of tokens, topic from topics) {
   do http POST "/follow" to gateway.http with headers {"Authorization": "Bearer {token}"}, body {"topic": topic}
-  when users[tokens[token]] = "false" -> expect response with status 403, body {"error": "forbidden"}
+  when users[tokens[token]] == "false" -> expect response with status 403, body {"error": "forbidden"}
   otherwise                           -> {
     expect response with status 200, body {"follow": topic, "user": tokens[token]}
   }

@@ -40,6 +40,9 @@ pub(crate) struct Parser<'a> {
     dependencies: Vec<String>,
     /// The conditions after `any <name> where` read since the current `expect` line began (ADR 0042).
     conditions: Vec<Expr>,
+    /// Whether `=` ends the expression being read, as after an `afterwards` line's target, so that the line
+    /// can say what to write instead (ADR 0054).
+    stop_at_eq: bool,
 }
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -54,6 +57,7 @@ impl<'a> Parser<'a> {
             services: Vec::new(),
             dependencies: Vec::new(),
             conditions: Vec::new(),
+            stop_at_eq: false,
         }
     }
 
@@ -222,6 +226,9 @@ impl<'a> Parser<'a> {
             self.expect_tok(Tok::Eq, "`=`")?;
             let sources = self.alternatives()?;
             Ok(ItemKind::Random { name, sources })
+        } else if self.eat_word("let") {
+            let (name, value) = self.let_line()?;
+            Ok(ItemKind::Let { name, value })
         } else if self.eat_word("action") {
             let name = self.ident("an action name")?;
             self.expect_tok(Tok::LParen, "`(`")?;
@@ -269,9 +276,18 @@ impl<'a> Parser<'a> {
             }
         } else {
             Err(self.unexpected(
-                "`service`, `protocol`, `dependency`, `state`, `random`, `action` or `invariant`",
+                "`service`, `protocol`, `dependency`, `state`, `random`, `let`, `action` or `invariant`",
             ))
         }
+    }
+
+    /// What follows `let`: `<name> = <expression>` (ADR 0054).
+    fn let_line(&mut self) -> Result<(Ident, Expr)> {
+        let name = self.ident("a name")?;
+        self.expect_tok(Tok::Eq, "`=`")?;
+        let value = self.expr()?;
+        self.no_trailing_for_each()?;
+        Ok((name, value))
     }
 
     /// An action's line in an invariant, which only holds conditions on the model (ADR 0019).
@@ -891,8 +907,25 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("otherwise") {
             self.expect_tok(Tok::Arrow, "`->`")?;
             Ok(StmtKind::Otherwise(self.outcome()?))
+        } else if self.eat_word("let") {
+            let (name, value) = self.let_line()?;
+            Ok(StmtKind::Let(name, value))
         } else if self.eat_word("afterwards") {
-            let e = self.expr()?;
+            self.stop_at_eq = true;
+            let e = self.expr();
+            self.stop_at_eq = false;
+            let e = e?;
+            if self.peek().tok == Tok::Eq {
+                self.next();
+                let value = self.expr()?;
+                let (l, r) = (crate::format::expr(&e), crate::format::expr(&value));
+                return Err(Diagnostic::new(
+                    e.span.start..value.span.end,
+                    format!(
+                        "`=` gives a value, and an `afterwards` line says what a state becomes; write `{l} becomes {r}`"
+                    ),
+                ));
+            }
             if self.eat_word("becomes") {
                 let value = self.expr()?;
                 Ok(StmtKind::Afterwards(Post::Becomes(e, value)))
@@ -912,7 +945,7 @@ impl<'a> Parser<'a> {
             Ok(StmtKind::ForEach(each, self.block()?))
         } else {
             Err(self.unexpected(
-                "`do`, `expect`, `eventually`, `when`, `otherwise`, `afterwards`, `for each` or `}`",
+                "`do`, `expect`, `eventually`, `when`, `otherwise`, `let`, `afterwards`, `for each` or `}`",
             ))
         }
     }
@@ -1511,7 +1544,14 @@ impl<'a> Parser<'a> {
                 Tok::Ident(w) if w == "not" && *self.peek_at(1) == Tok::Ident("in".into()) => {
                     BinOp::NotIn
                 }
-                Tok::Eq => BinOp::Eq,
+                Tok::EqEq => BinOp::Eq,
+                Tok::Eq if self.stop_at_eq => return Ok(left),
+                Tok::Eq => {
+                    return Err(Diagnostic::new(
+                        self.peek().span.clone(),
+                        "`=` gives a value; to compare, write `==` (ADR 0054)",
+                    ));
+                }
                 Tok::Ne => BinOp::Ne,
                 Tok::Lt => BinOp::Lt,
                 Tok::Le => BinOp::Le,
@@ -1533,7 +1573,8 @@ impl<'a> Parser<'a> {
             let right = if prec == 4 {
                 // Comparisons do not chain.
                 let right = self.binary(prec + 1)?;
-                if let Tok::Eq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge = self.peek().tok {
+                if let Tok::EqEq | Tok::Ne | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge = self.peek().tok
+                {
                     return Err(Diagnostic::new(
                         self.peek().span.clone(),
                         "comparisons cannot be chained; use `and`",
@@ -1951,7 +1992,7 @@ mod tests {
 
     #[test]
     fn precedence() {
-        let file = parse("state x = a = b and not c in d or e").unwrap();
+        let file = parse("state x = a == b and not c in d or e").unwrap();
         let ItemKind::State { init, .. } = &file.items[0].kind else {
             panic!()
         };

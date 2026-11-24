@@ -129,13 +129,13 @@ action send_text(body from not_json) {
 // The first referral recorded for a user is theirs.
 action signup(m from one of signups) {
   do sqs deliver m from sqs.events
-  when signups[m]["ref"] = null or signups[m]["ref"] = signups[m]["user"] -> {
+  when signups[m]["ref"] == null or signups[m]["ref"] == signups[m]["user"] -> {
     expect response with deleted true
   }
-  when signups[m]["user"] in referrals                                    -> {
+  when signups[m]["user"] in referrals                                      -> {
     expect response with deleted true
   }
-  otherwise                                                               -> {
+  otherwise                                                                 -> {
     expect response with deleted true
     afterwards referrals[signups[m]["user"]] becomes {
       "user": signups[m]["user"],
@@ -150,18 +150,18 @@ action signup(m from one of signups) {
 // reward the bank refuses, for an account that is not open, leaves the message to be delivered again.
 action order_filled(m from one of fills) {
   do sqs deliver m from sqs.events
-  when fills[m] not in referrals                                                                                -> {
+  when fills[m] not in referrals                                                                                 -> {
     expect response with deleted true
   }
-  when referrals[fills[m]]["reward"] = "awaiting_first_trade" and fills[m] not in balances                      -> {
+  when referrals[fills[m]]["reward"] == "awaiting_first_trade" and fills[m] not in balances                      -> {
     expect response with deleted false
   }
-  when referrals[fills[m]]["reward"] = "awaiting_first_trade" and referrals[fills[m]]["sharer"] not in balances -> {
+  when referrals[fills[m]]["reward"] == "awaiting_first_trade" and referrals[fills[m]]["sharer"] not in balances -> {
     expect response with deleted false
     afterwards balances[fills[m]] becomes balances[fills[m]] + 100
     afterwards referrals[fills[m]] becomes {...referrals[fills[m]], "reward": "granted"}
   }
-  when referrals[fills[m]]["reward"] = "awaiting_first_trade"                                                   -> {
+  when referrals[fills[m]]["reward"] == "awaiting_first_trade"                                                   -> {
     expect response with deleted true
     afterwards balances[fills[m]] becomes balances[fills[m]] + 100
     afterwards balances[referrals[fills[m]]["sharer"]] becomes balances[referrals[fills[m]]["sharer"]] + 50
@@ -172,13 +172,13 @@ action order_filled(m from one of fills) {
     }
   }
   // The user's own reward is paid; the sharer's may not be.
-  when referrals[fills[m]]["sharer_reward"] = "granted"                                                         -> {
+  when referrals[fills[m]]["sharer_reward"] == "granted"                                                         -> {
     expect response with deleted true
   }
-  when referrals[fills[m]]["sharer"] not in balances                                                            -> {
+  when referrals[fills[m]]["sharer"] not in balances                                                             -> {
     expect response with deleted false
   }
-  otherwise                                                                                                     -> {
+  otherwise                                                                                                      -> {
     expect response with deleted true
     afterwards balances[referrals[fills[m]]["sharer"]] becomes balances[referrals[fills[m]]["sharer"]] + 50
     afterwards referrals[fills[m]] becomes {...referrals[fills[m]], "sharer_reward": "granted"}

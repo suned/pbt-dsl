@@ -130,7 +130,7 @@ action placement(m from one of placed_order) {
   do sqs deliver m from sqs.orders
   // An order already reserved, by this message or another: nothing is taken, and its shipments are sent
   // again; the FIFO queue drops those it has. The message is deleted once they are all in the queue.
-  when placed_order[m] in orders and orders[placed_order[m]]["status"] = "reserved"              -> {
+  when placed_order[m] in orders and orders[placed_order[m]]["status"] == "reserved"             -> {
     expect response with
       deleted all(s in sqs.shipments for each s in orders[placed_order[m]]["shipments"])
     for each s in orders[placed_order[m]]["shipments"] {
@@ -170,7 +170,7 @@ action placement(m from one of placed_order) {
 // A cancellation that comes before its placement is remembered, and the placement ignored.
 action cancellation(m from one of cancelled_order) {
   do sqs deliver m from sqs.orders
-  when cancelled_order[m] not in orders                  -> {
+  when cancelled_order[m] not in orders                   -> {
     expect response with deleted true
     afterwards orders[cancelled_order[m]] becomes {
       "status": "cancelled",
@@ -178,14 +178,14 @@ action cancellation(m from one of cancelled_order) {
       "shipments": [],
     }
   }
-  when orders[cancelled_order[m]]["status"] = "reserved" -> {
+  when orders[cancelled_order[m]]["status"] == "reserved" -> {
     expect response with deleted true
     for each l in orders[cancelled_order[m]]["lines"] {
       afterwards stock[l["sku"]] becomes stock[l["sku"]] + l["quantity"]
     }
     afterwards orders[cancelled_order[m]]["status"] becomes "cancelled"
   }
-  otherwise                                              -> {
+  otherwise                                               -> {
     expect response with deleted true
     afterwards orders[cancelled_order[m]]["status"] becomes "cancelled"
   }

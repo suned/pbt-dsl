@@ -25,14 +25,14 @@ random values = earlier values or text
 // request. Every change is notified before the response.
 action put(key from keys, value from values) {
   do http PUT "/attachments/{key}" to attachments.api with body value
-  when key not in store   -> {
+  when key not in store    -> {
     expect response with status 201, body ""
     expect file created at "/data/{any name}" within 100ms with contents value
     expect http POST "/events" to "hooks.test:80" with body {"event": "created", "key": key}
     afterwards files[key] becomes name
   }
-  when store[key] = value -> expect response with status 200, body ""
-  otherwise               -> {
+  when store[key] == value -> expect response with status 200, body ""
+  otherwise                -> {
     expect response with status 200, body ""
     expect file changed at "/data/{files[key]}" within 100ms with contents value
     expect http POST "/events" to "hooks.test:80" with body {"event": "replaced", "key": key}

@@ -191,16 +191,16 @@ action carrier_delivers(parcel from one of dispatched) {
 // has arrived, it publishes the order delivered, and deletes the message once that is on the bus.
 action parcel_arrives(e from one of parcel_order) {
   do sqs deliver e from sqs.inbox
-  when parcel_of[e] not in orders[parcel_order[e]]["parcels"]                                                       -> {
+  when parcel_of[e] not in orders[parcel_order[e]]["parcels"]                                                        -> {
     expect response with deleted true
   }
-  when orders[parcel_order[e]]["status"] != "dispatched"                                                            -> {
+  when orders[parcel_order[e]]["status"] != "dispatched"                                                             -> {
     expect response with deleted true
   }
-  when "{parcel_order[e]}/{parcel_of[e]}" in arrived                                                                -> {
+  when "{parcel_order[e]}/{parcel_of[e]}" in arrived                                                                 -> {
     expect response with deleted true
   }
-  when all("{parcel_order[e]}/{q}" in arrived or q = parcel_of[e] for each q in orders[parcel_order[e]]["parcels"]) -> {
+  when all("{parcel_order[e]}/{q}" in arrived or q == parcel_of[e] for each q in orders[parcel_order[e]]["parcels"]) -> {
     expect response with
       deleted {
         "source": "shop.orders",
@@ -224,7 +224,7 @@ action parcel_arrives(e from one of parcel_order) {
     afterwards delivered_order[d] becomes parcel_order[e]
     afterwards published_at[d] becomes now
   }
-  otherwise                                                                                                         -> {
+  otherwise                                                                                                          -> {
     expect response with deleted true
     afterwards "{parcel_order[e]}/{parcel_of[e]}" in arrived
   }
