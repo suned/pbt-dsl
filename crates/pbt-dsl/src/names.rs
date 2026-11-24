@@ -142,9 +142,8 @@ impl Expander {
             let (name, what) = match &item.kind {
                 ItemKind::State { name, .. } => (name, "a state"),
                 ItemKind::Random { name, .. } => (name, "a `random` definition"),
+                // A dependency's name stands in expressions too, as in `sqs.orders`.
                 ItemKind::Dependency(d) => (&d.name, "a dependency"),
-                ItemKind::Action { name, .. } => (name, "an action"),
-                ItemKind::Invariant { name, .. } => (name, "an invariant"),
                 ItemKind::Service { entries, .. } => {
                     for e in entries {
                         if let EntryKind::Setting(s) = &e.kind {

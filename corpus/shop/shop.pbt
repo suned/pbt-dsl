@@ -84,19 +84,21 @@ action get_balance(account from accounts) {
 action place(account from accounts, sku from skus, quantity from quantities) {
   do http POST "/orders" to checkout.api with
     body {"account": account, "sku": sku, "quantity": quantity}
-  when sku not in stock                                   -> {
+  // What the order costs, at the price of the moment.
+  let amount = quantity * stock[sku]["price"]
+  when sku not in stock                   -> {
     expect response with status 404, body {"error": "unknown_sku"}
   }
-  when quantity > stock[sku]["available"]                 -> {
+  when quantity > stock[sku]["available"] -> {
     expect response with status 409, body {"error": "out_of_stock"}
   }
-  when account not in balances                            -> {
+  when account not in balances            -> {
     expect response with status 404, body {"error": "unknown_account"}
   }
-  when quantity * stock[sku]["price"] > balances[account] -> {
+  when amount > balances[account]         -> {
     expect response with status 402, body {"error": "insufficient_funds"}
   }
-  otherwise                                               -> {
+  otherwise                               -> {
     expect response with
       status 201,
       body {
@@ -104,7 +106,7 @@ action place(account from accounts, sku from skus, quantity from quantities) {
         "account": account,
         "sku": sku,
         "quantity": quantity,
-        "amount": quantity * stock[sku]["price"],
+        "amount": amount,
         "status": "placed",
       }
     afterwards orders[id] becomes {
@@ -112,11 +114,11 @@ action place(account from accounts, sku from skus, quantity from quantities) {
       "account": account,
       "sku": sku,
       "quantity": quantity,
-      "amount": quantity * stock[sku]["price"],
+      "amount": amount,
       "status": "placed",
     }
     afterwards stock[sku]["available"] becomes stock[sku]["available"] - quantity
-    afterwards balances[account] becomes balances[account] - quantity * stock[sku]["price"]
+    afterwards balances[account] becomes balances[account] - amount
   }
 }
 
@@ -130,23 +132,17 @@ action get_order(id from order_ids) {
 // second cancellation changes nothing.
 action cancel(id from order_ids) {
   do http POST "/orders/{id}/cancel" to checkout.api
-  when id not in orders                    -> {
+  let order = orders[id]
+  let sku = order["sku"]
+  let account = order["account"]
+  when id not in orders               -> {
     expect response with status 404, body {"error": "not_found"}
   }
-  when orders[id]["status"] == "cancelled" -> expect response with status 200, body orders[id]
-  otherwise                                -> {
-    expect response with
-      status 200,
-      body {
-        "id": id,
-        "account": orders[id]["account"],
-        "sku": orders[id]["sku"],
-        "quantity": orders[id]["quantity"],
-        "amount": orders[id]["amount"],
-        "status": "cancelled",
-      }
+  when order["status"] == "cancelled" -> expect response with status 200, body order
+  otherwise                           -> {
+    expect response with status 200, body {...order, "status": "cancelled"}
     afterwards orders[id]["status"] becomes "cancelled"
-    afterwards stock[orders[id]["sku"]]["available"] becomes stock[orders[id]["sku"]]["available"] + orders[id]["quantity"]
-    afterwards balances[orders[id]["account"]] becomes balances[orders[id]["account"]] + orders[id]["amount"]
+    afterwards stock[sku]["available"] becomes stock[sku]["available"] + order["quantity"]
+    afterwards balances[account] becomes balances[account] + order["amount"]
   }
 }

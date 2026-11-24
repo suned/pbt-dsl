@@ -479,7 +479,9 @@ action cancel(id from order_ids) {
   let order = orders[id]
   let sku = order["sku"]
   let account = order["account"]
-  when id not in orders               -> expect response with status 404, body {"error": "not_found"}
+  when id not in orders               -> {
+    expect response with status 404, body {"error": "not_found"}
+  }
   when order["status"] == "cancelled" -> expect response with status 200, body order
   otherwise                           -> {
     expect response with status 200, body {...order, "status": "cancelled"}

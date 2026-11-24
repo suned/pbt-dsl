@@ -191,42 +191,39 @@ action carrier_delivers(parcel from one of dispatched) {
 // has arrived, it publishes the order delivered, and deletes the message once that is on the bus.
 action parcel_arrives(e from one of parcel_order) {
   do sqs deliver e from sqs.inbox
-  when parcel_of[e] not in orders[parcel_order[e]]["parcels"]                                                        -> {
+  let id = parcel_order[e]
+  let parcel = parcel_of[e]
+  let order = orders[id]
+  // The event orders publishes once every parcel has arrived.
+  let delivered = {"order": id, "customer": order["customer"], "total": order["total"]}
+  when parcel not in order["parcels"]                                           -> {
     expect response with deleted true
   }
-  when orders[parcel_order[e]]["status"] != "dispatched"                                                             -> {
+  when order["status"] != "dispatched"                                          -> {
     expect response with deleted true
   }
-  when "{parcel_order[e]}/{parcel_of[e]}" in arrived                                                                 -> {
+  when "{id}/{parcel}" in arrived                                               -> {
     expect response with deleted true
   }
-  when all("{parcel_order[e]}/{q}" in arrived or q == parcel_of[e] for each q in orders[parcel_order[e]]["parcels"]) -> {
+  when all("{id}/{q}" in arrived or q == parcel for each q in order["parcels"]) -> {
     expect response with
       deleted {
         "source": "shop.orders",
         "detail-type": "OrderDelivered",
-        "detail": {
-          "order": parcel_order[e],
-          "customer": orders[parcel_order[e]]["customer"],
-          "total": orders[parcel_order[e]]["total"],
-        },
+        "detail": delivered,
       } in eventbridge.shop
     expect eventbridge put new d to eventbridge.shop with
       source "shop.orders",
       detail_type "OrderDelivered",
-      detail {
-        "order": parcel_order[e],
-        "customer": orders[parcel_order[e]]["customer"],
-        "total": orders[parcel_order[e]]["total"],
-      }
-    afterwards "{parcel_order[e]}/{parcel_of[e]}" in arrived
-    afterwards orders[parcel_order[e]]["status"] becomes "delivered"
-    afterwards delivered_order[d] becomes parcel_order[e]
+      detail delivered
+    afterwards "{id}/{parcel}" in arrived
+    afterwards orders[id]["status"] becomes "delivered"
+    afterwards delivered_order[d] becomes id
     afterwards published_at[d] becomes now
   }
-  otherwise                                                                                                          -> {
+  otherwise                                                                     -> {
     expect response with deleted true
-    afterwards "{parcel_order[e]}/{parcel_of[e]}" in arrived
+    afterwards "{id}/{parcel}" in arrived
   }
 }
 
@@ -260,19 +257,17 @@ action get_award(o from one of orders) {
 // again after an invocation that failed. An award expires a year after the order was delivered.
 action award(e from one of delivered_order) {
   do eventbridge deliver e to eventbridge.loyalty
-  when delivered_order[e] in awards or delivered_order[e] in revoked -> {
+  let o = delivered_order[e]
+  let customer = orders[o]["customer"]
+  when o in awards or o in revoked -> expect response with succeeded true
+  when customer not in enrolled    -> expect response with succeeded false
+  otherwise                        -> {
     expect response with succeeded true
-  }
-  when orders[delivered_order[e]]["customer"] not in enrolled        -> {
-    expect response with succeeded false
-  }
-  otherwise                                                          -> {
-    expect response with succeeded true
-    afterwards balances[orders[delivered_order[e]]["customer"]] becomes balances[orders[delivered_order[e]]["customer"]] + orders[delivered_order[e]]["total"]
-    afterwards awards[delivered_order[e]] becomes {
-      "id": "award-{delivered_order[e]}",
-      "customer": orders[delivered_order[e]]["customer"],
-      "points": orders[delivered_order[e]]["total"],
+    afterwards balances[customer] becomes balances[customer] + orders[o]["total"]
+    afterwards awards[o] becomes {
+      "id": "award-{o}",
+      "customer": customer,
+      "points": orders[o]["total"],
       "expires_at": unix_seconds(published_at[e] + 8760h),
     }
   }
@@ -281,15 +276,17 @@ action award(e from one of delivered_order) {
 // A refund revokes the order's award, and one that arrives first keeps the award from being made.
 action revoke(e from one of refunded_order) {
   do eventbridge deliver e to eventbridge.loyalty
-  when refunded_order[e] in revoked                          -> expect response with succeeded true
-  when orders[refunded_order[e]]["customer"] not in enrolled -> expect response with succeeded false
-  when refunded_order[e] in awards                           -> {
+  let o = refunded_order[e]
+  let customer = orders[o]["customer"]
+  when o in revoked             -> expect response with succeeded true
+  when customer not in enrolled -> expect response with succeeded false
+  when o in awards              -> {
     expect response with succeeded true
-    afterwards balances[orders[refunded_order[e]]["customer"]] becomes balances[orders[refunded_order[e]]["customer"]] - orders[refunded_order[e]]["total"]
-    afterwards refunded_order[e] in revoked
+    afterwards balances[customer] becomes balances[customer] - orders[o]["total"]
+    afterwards o in revoked
   }
-  otherwise                                                  -> {
+  otherwise                     -> {
     expect response with succeeded true
-    afterwards refunded_order[e] in revoked
+    afterwards o in revoked
   }
 }

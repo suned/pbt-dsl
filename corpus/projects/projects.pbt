@@ -137,13 +137,14 @@ action add_task(viewer from viewers, project from project_ids, title from titles
   """ to projects.api with
     variables {"project": project, "title": title, "assignee": assignee},
     headers {"Authorization": "Bearer {viewer}"}
-  when project not in owner or owner[project] != viewer -> {
+  let owns = project in owner and owner[project] == viewer
+  when not owns           -> {
     expect response with
       status 200,
       data null,
       errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
-  when assignee != viewer                               -> {
+  when assignee != viewer -> {
     expect response with
       status 200,
       data {
@@ -166,7 +167,7 @@ action add_task(viewer from viewers, project from project_ids, title from titles
     afterwards id in issued
     afterwards id in made_tasks
   }
-  when viewer in emails                                 -> {
+  when viewer in emails   -> {
     expect response with
       status 200,
       data {
@@ -188,7 +189,7 @@ action add_task(viewer from viewers, project from project_ids, title from titles
     afterwards id in issued
     afterwards id in made_tasks
   }
-  otherwise                                             -> {
+  otherwise               -> {
     expect response with
       status 200,
       data {
@@ -222,16 +223,17 @@ action add_task_invalid(viewer from viewers, project from project_ids, title fro
   """ to projects.api with
     variables {"project": project, "title": title, "assignee": assignee},
     headers {"Authorization": "Bearer {viewer}"}
-  when title not in strings or assignee not in strings  -> {
+  let owns = project in owner and owner[project] == viewer
+  when title not in strings or assignee not in strings -> {
     expect response with status 400, errors [{"extensions": {"code": "BAD_USER_INPUT"}, ...}, ...]
   }
-  when project not in owner or owner[project] != viewer -> {
+  when not owns                                        -> {
     expect response with
       status 200,
       data null,
       errors [{"path": ["addTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
-  otherwise                                             -> {
+  otherwise                                            -> {
     expect response with
       status 200,
       data null,
@@ -245,20 +247,16 @@ action complete_task(viewer from viewers, task from task_ids) {
       completeTask(id: $task) { id title done assignee { name } project { id openTasks } }
     }
   """ to projects.api with variables {"task": task}, headers {"Authorization": "Bearer {viewer}"}
-  when task not in tasks or tasks[task]["project"] not in owner -> {
-    expect response with
-      status 200,
-      data null,
-      errors [{"path": ["completeTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
-  }
-  when owner[tasks[task]["project"]] != viewer                  -> {
+  let project = tasks[task]["project"]
+  let owns = task in tasks and project in owner and owner[project] == viewer
+  when not owns            -> {
     expect response with
       status 200,
       data null,
       errors [{"path": ["completeTask"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
   // A task already done is returned as it is.
-  when tasks[task]["done"]                                      -> {
+  when tasks[task]["done"] -> {
     expect response with
       status 200,
       data {
@@ -267,11 +265,11 @@ action complete_task(viewer from viewers, task from task_ids) {
           "title": tasks[task]["title"],
           "done": true,
           "assignee": {"name": tasks[task]["assignee"]},
-          "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]]},
+          "project": {"id": project, "openTasks": open[project]},
         },
       }
   }
-  otherwise                                                     -> {
+  otherwise                -> {
     expect response with
       status 200,
       data {
@@ -280,11 +278,11 @@ action complete_task(viewer from viewers, task from task_ids) {
           "title": tasks[task]["title"],
           "done": true,
           "assignee": {"name": tasks[task]["assignee"]},
-          "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]] - 1},
+          "project": {"id": project, "openTasks": open[project] - 1},
         },
       }
     afterwards tasks[task]["done"] becomes true
-    afterwards open[tasks[task]["project"]] becomes open[tasks[task]["project"]] - 1
+    afterwards open[project] becomes open[project] - 1
   }
 }
 
@@ -296,13 +294,14 @@ action delete_project(viewer from viewers, project from project_ids) {
   """ to projects.api with
     variables {"project": project},
     headers {"Authorization": "Bearer {viewer}"}
-  when project not in owner or owner[project] != viewer -> {
+  let owns = project in owner and owner[project] == viewer
+  when not owns -> {
     expect response with
       status 200,
       data null,
       errors [{"path": ["deleteProject"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
-  otherwise                                             -> {
+  otherwise     -> {
     expect response with status 200, data {"deleteProject": project}
     afterwards project not in owner
   }
@@ -316,10 +315,11 @@ action get_project(viewer from viewers, project from project_ids) {
   """ to projects.api with
     variables {"project": project},
     headers {"Authorization": "Bearer {viewer}"}
-  when project not in owner or owner[project] != viewer -> {
+  let owns = project in owner and owner[project] == viewer
+  when not owns -> {
     expect response with status 200, data {"project": null}
   }
-  otherwise                                             -> {
+  otherwise     -> {
     expect response with
       status 200,
       data {
@@ -340,16 +340,10 @@ action get_task(viewer from viewers, task from task_ids) {
       task(id: $task) { id title done assignee { name } project { id openTasks } }
     }
   """ to projects.api with variables {"task": task}, headers {"Authorization": "Bearer {viewer}"}
-  when task not in tasks                       -> {
-    expect response with status 200, data {"task": null}
-  }
-  when tasks[task]["project"] not in owner     -> {
-    expect response with status 200, data {"task": null}
-  }
-  when owner[tasks[task]["project"]] != viewer -> {
-    expect response with status 200, data {"task": null}
-  }
-  otherwise                                    -> {
+  let project = tasks[task]["project"]
+  let owns = task in tasks and project in owner and owner[project] == viewer
+  when not owns -> expect response with status 200, data {"task": null}
+  otherwise     -> {
     expect response with
       status 200,
       data {
@@ -358,7 +352,7 @@ action get_task(viewer from viewers, task from task_ids) {
           "title": tasks[task]["title"],
           "done": tasks[task]["done"],
           "assignee": {"name": tasks[task]["assignee"]},
-          "project": {"id": tasks[task]["project"], "openTasks": open[tasks[task]["project"]]},
+          "project": {"id": project, "openTasks": open[project]},
         },
       }
   }
@@ -372,16 +366,18 @@ action two_projects(viewer from viewers, a from project_ids, b from project_ids)
       b: project(id: $b) { id name }
     }
   """ to projects.api with variables {"a": a, "b": b}, headers {"Authorization": "Bearer {viewer}"}
-  when (a not in owner or owner[a] != viewer) and (b not in owner or owner[b] != viewer) -> {
+  let owns_a = a in owner and owner[a] == viewer
+  let owns_b = b in owner and owner[b] == viewer
+  when not owns_a and not owns_b -> {
     expect response with status 200, data {"a": null, "b": null}
   }
-  when a not in owner or owner[a] != viewer                                              -> {
+  when not owns_a                -> {
     expect response with status 200, data {"a": null, "b": {"id": b, "name": names[b]}}
   }
-  when b not in owner or owner[b] != viewer                                              -> {
+  when not owns_b                -> {
     expect response with status 200, data {"a": {"id": a, "name": names[a]}, "b": null}
   }
-  otherwise                                                                              -> {
+  otherwise                      -> {
     expect response with
       status 200,
       data {"a": {"id": a, "name": names[a]}, "b": {"id": b, "name": names[b]}}

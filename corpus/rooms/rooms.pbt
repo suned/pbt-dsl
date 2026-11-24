@@ -41,16 +41,16 @@ action create_room(viewer from viewers, name from room_names) {
   afterwards owner[id] becomes viewer
 }
 
-// A room is visible to its owner only.
+// A room is visible to its owner only, and one the viewer does not own looks like one that does not exist.
 action get_room(viewer from viewers, room from room_ids) {
   do graphql """
     query($room: ID!) {
       room(id: $room) { id }
     }
   """ to rooms.api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
-  when room not in owner     -> expect response with status 200, data {"room": null}
-  when owner[room] != viewer -> expect response with status 200, data {"room": null}
-  otherwise                  -> expect response with status 200, data {"room": {"id": room}}
+  let visible = room in owner and owner[room] == viewer
+  when not visible -> expect response with status 200, data {"room": null}
+  otherwise        -> expect response with status 200, data {"room": {"id": room}}
 }
 
 // A viewer may listen to their own rooms only. A subscription is in effect within 100ms.
@@ -60,15 +60,12 @@ action subscribe(viewer from viewers, room from room_ids) {
       messageChanged(room: $room) { id text }
     }
   """ to rooms.api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
-  when room not in owner     -> {
+  let visible = room in owner and owner[room] == viewer
+  when not visible -> {
     expect response within 100ms with
       errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
-  when owner[room] != viewer -> {
-    expect response within 100ms with
-      errors [{"path": ["messageChanged"], "extensions": {"code": "NOT_FOUND"}, ...}]
-  }
-  otherwise                  -> {
+  otherwise        -> {
     expect response within 100ms with subscription new s
     afterwards listening[s] becomes room
   }
@@ -83,19 +80,14 @@ action post(viewer from viewers, room from room_ids, body from texts) {
   """ to rooms.api with
     variables {"room": room, "text": body},
     headers {"Authorization": "Bearer {viewer}"}
-  when room not in owner     -> {
+  let visible = room in owner and owner[room] == viewer
+  when not visible -> {
     expect response with
       status 200,
       data null,
       errors [{"path": ["post"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
-  when owner[room] != viewer -> {
-    expect response with
-      status 200,
-      data null,
-      errors [{"path": ["post"], "extensions": {"code": "NOT_FOUND"}, ...}]
-  }
-  otherwise                  -> {
+  otherwise        -> {
     expect response with
       status 200,
       data {"post": {"id": any id where id not in room_of, "text": body}}
@@ -115,27 +107,17 @@ action edit(viewer from viewers, message from message_ids, body from texts) {
   """ to rooms.api with
     variables {"message": message, "text": body},
     headers {"Authorization": "Bearer {viewer}"}
-  when message not in room_of            -> {
+  let room = room_of[message]
+  let visible = message in room_of and room in owner and owner[room] == viewer
+  when not visible -> {
     expect response with
       status 200,
       data null,
       errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
   }
-  when room_of[message] not in owner     -> {
-    expect response with
-      status 200,
-      data null,
-      errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
-  }
-  when owner[room_of[message]] != viewer -> {
-    expect response with
-      status 200,
-      data null,
-      errors [{"path": ["edit"], "extensions": {"code": "NOT_FOUND"}, ...}]
-  }
-  otherwise                              -> {
+  otherwise        -> {
     expect response with status 200, data {"edit": {"id": message, "text": body}}
-    for each s in listening if listening[s] == room_of[message] {
+    for each s in listening if listening[s] == room {
       expect event on s within 100ms with data {"messageChanged": {"id": message, "text": body}}
     }
   }
@@ -148,9 +130,9 @@ action delete_room(viewer from viewers, room from room_ids) {
       deleteRoom(room: $room)
     }
   """ to rooms.api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
-  when room not in owner     -> expect response with status 200, data {"deleteRoom": false}
-  when owner[room] != viewer -> expect response with status 200, data {"deleteRoom": false}
-  otherwise                  -> {
+  let visible = room in owner and owner[room] == viewer
+  when not visible -> expect response with status 200, data {"deleteRoom": false}
+  otherwise        -> {
     expect response with status 200, data {"deleteRoom": true}
     for each s in listening if listening[s] == room {
       expect end on s within 100ms

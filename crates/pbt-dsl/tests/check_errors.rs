@@ -743,7 +743,7 @@ fn graphql_mistakes_are_placed_in_the_document_and_the_patterns() {
         (
             r#"expect response with status 200, data {"deleteProject": project}"#,
             r#"expect response with status 200, data {"deleteProject": project, "deleted": true}"#,
-            "projects.pbt:306:70: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
+            "projects.pbt:305:70: error: the document selects no `deleted` in `data`; it selects `deleteProject`",
         ),
         (
             r#"expect response with status 200, data {"me": {"name": viewer, "email": emails[viewer]}}"#,
@@ -816,58 +816,58 @@ fn subscription_mistakes() {
         (
             "expect response within 100ms with subscription new s",
             "expect response with subscription new s",
-            "rooms.pbt:72:26: error: nothing acknowledges a subscription, so this line says how long it may take to come into effect, such as `expect response within 100ms with subscription new s`",
+            "rooms.pbt:69:26: error: nothing acknowledges a subscription, so this line says how long it may take to come into effect, such as `expect response within 100ms with subscription new s`",
         ),
         (
             "expect response within 100ms with subscription new s",
             "expect response within 100ms with subscription any s",
-            "rooms.pbt:72:52: error: a subscription is opened by the response, so it is named with `new`, such as `expect response with subscription new s` (ADR 0040)",
+            "rooms.pbt:69:52: error: a subscription is opened by the response, so it is named with `new`, such as `expect response with subscription new s` (ADR 0040)",
         ),
         (
             "  do graphql close s\n",
             "  do graphql close s\n  expect response with data null\n",
-            "rooms.pbt:165:3: error: `do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+            "rooms.pbt:147:3: error: `do graphql close` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
         ),
         (
             "action unsubscribe(s from subscriptions) {\n  do graphql close s",
             "action unsubscribe(s from room_ids) {\n  do graphql close s",
-            "rooms.pbt:164:20: error: `do graphql close` ends a subscription, but this is text",
+            "rooms.pbt:146:20: error: `do graphql close` ends a subscription, but this is text",
         ),
         (
             "  do graphql close s\n",
             "  do graphql disconnect s\n  expect response with data null\n",
-            "rooms.pbt:165:3: error: `do graphql disconnect` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
+            "rooms.pbt:147:3: error: `do graphql disconnect` gets no response to expect; an action that closes a subscription has only effect lines and `afterwards` lines",
         ),
         (
             "action unsubscribe(s from subscriptions) {\n  do graphql close s",
             "action unsubscribe(s from room_ids) {\n  do graphql disconnect s",
-            "rooms.pbt:164:25: error: `do graphql disconnect` ends a subscription, but this is text",
+            "rooms.pbt:146:25: error: `do graphql disconnect` ends a subscription, but this is text",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with dta {"messageChanged": {"id": id, "text": body}}"#,
-            "rooms.pbt:103:43: error: `dta` is not a field of an event; its fields are `data` and `errors`",
+            "rooms.pbt:95:43: error: `dta` is not a field of an event; its fields are `data` and `errors`",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "txt": body}}"#,
-            "rooms.pbt:103:67: error: the document also selects `text` in `data.messageChanged`, so this object never matches; add it, or end it with `...`",
+            "rooms.pbt:95:67: error: the document also selects `text` in `data.messageChanged`, so this object never matches; add it, or end it with `...`",
         ),
         (
             r#"expect event on s within 100ms with data {"messageChanged": {"id": id, "text": body}}"#,
             r#"expect event on s within 100ms with data {"messageChanged": {"id": any other, "text": body}}"#,
-            "rooms.pbt:103:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other`; write the value each must have",
+            "rooms.pbt:95:78: error: a line in a `for each` block stands for several lines, so it cannot bind `other`; write the value each must have",
         ),
         (
             "expect end on s within 100ms",
             "expect end on room within 100ms",
-            "rooms.pbt:156:21: error: an event is on a subscription, but this is text",
+            "rooms.pbt:138:21: error: an event is on a subscription, but this is text",
         ),
         (
             r#"""" to rooms.api with variables {"room": room}, headers {"Authorization": "Bearer {viewer}"}
-  when room not in owner     -> expect response with status 200, data {"room": null}"#,
+  let visible = room in owner and owner[room] == viewer"#,
             r#"""" to rooms.api with variables {"room": room}, init {"authorization": "Bearer {viewer}"}
-  when room not in owner     -> expect response with status 200, data {"room": null}"#,
+  let visible = room in owner and owner[room] == viewer"#,
             "rooms.pbt:50:51: error: `init` is sent when a subscription opens; this document is not a subscription",
         ),
     ] {
@@ -1029,22 +1029,22 @@ fn dependency_mistakes() {
         (
             "action invalid_message(m from one of others)",
             "action invalid_message(m from skus)",
-            "fulfilment.pbt:197:18: error: the message `sqs` delivers is its pick; write an argument drawn with `one of <state>`, such as `m` in `action handle(m from one of sent)`, and the action handles what can be drawn as it",
+            "fulfilment.pbt:189:18: error: the message `sqs` delivers is its pick; write an argument drawn with `one of <state>`, such as `m` in `action handle(m from one of sent)`, and the action handles what can be drawn as it",
         ),
         (
             "expect response within 3s with deleted true",
             "expect response within 3s with delted true",
-            "fulfilment.pbt:198:34: error: `delted` is not a field of the `sqs deliver` response; its fields are `deleted`",
+            "fulfilment.pbt:190:34: error: `delted` is not a field of the `sqs deliver` response; its fields are `deleted`",
         ),
         (
-            "for each s in placed_shipments[m] {\n      expect sqs send to",
-            "for each s in placed_shipments[m] {\n      expect sqs sent to",
-            "fulfilment.pbt:149:18: error: `sent` is not something `sqs` observes the service doing; it observes `send`",
+            "for each s in shipments {\n      expect sqs send to",
+            "for each s in shipments {\n      expect sqs sent to",
+            "fulfilment.pbt:152:18: error: `sent` is not something `sqs` observes the service doing; it observes `send`",
         ),
         (
-            "deleted all(s in sqs.shipments for each s in placed_shipments[m])",
-            "deleted all(s in sqs.shipment for each s in placed_shipments[m])",
-            "fulfilment.pbt:147:47: error: `shipment` is not a resource of `sqs`; its resources are `orders` and `shipments`",
+            "deleted all(s in sqs.shipments for each s in shipments)",
+            "deleted all(s in sqs.shipment for each s in shipments)",
+            "fulfilment.pbt:150:47: error: `shipment` is not a resource of `sqs`; its resources are `orders` and `shipments`",
         ),
     ] {
         let lines = fulfilment_first_lines(from, to);
