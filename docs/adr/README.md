@@ -91,3 +91,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0052](0052-expect-what-must-happen-later-with-eventually.md) | Expect what must happen later with eventually | Accepted |
 | [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) | Wait out every effect line's bound before the next step | Accepted |
 | [0054](0054-name-expressions-with-let.md) | Name expressions with `let` | Accepted |
+| [0055](0055-imitate-sqs-message-attributes.md) | Imitate SQS message attributes | Proposed |
