@@ -134,6 +134,14 @@ starting points, not recommendations.
   Cognito user pools: tokens from signing in, forged tokens with one defect each chosen and shrunk, and
   the keys served at AWS's own `https://` issuer. Other identity providers (Auth0, Keycloak, Entra ID)
   stay open.
+- **Credentials of a function and of infrastructure run from an image.** The Lambda platform gives every
+  function fixed credentials of its own ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)),
+  and a setup program uses whatever its environment has. DynamoDB Local keeps a separate database for each
+  access key and region unless it is started with `-sharedDb`, so a function finds none of the tables the
+  setup created, and fails on every write, which the report shows only as a message not deleted. A
+  service on `server` sets its own key and does not meet this, as `notes` does not. Undecided: whether the
+  framework gives functions and setups the same credentials, says so in `language.md`, or leaves it to
+  each specification's `command`; and which other emulators scope their data by credentials.
 
 ## PBT runtime
 
@@ -261,7 +269,12 @@ starting points, not recommendations.
   settles structured data, fixed sets of values, optional fields, lengths, invalid inputs and a rule over
   every response. Still open: weights on alternatives, and a specification asking for boundary values
   itself rather than the framework favouring them (ADR 0018). Swarm testing was measured and not adopted
-  for now (ADR 0018).
+  for now (ADR 0018). A specification of a real system's referral journey shows the cost: the journey is
+  eight dependent steps (two people register, one signs in and shares a link, the other signs up through it
+  and signs in, the signup is delivered, the grant is read). With four other kinds of signup beside the
+  one through a link, it was not reached in 400 test cases of up to 40 steps, even with two people instead
+  of three; a copy without the other four reached it in test case 130. Splitting an action so that the case
+  that matters is an action of its own, and cutting the people, were the only levers.
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
@@ -627,7 +640,15 @@ starting points, not recommendations.
   whether there are machine-readable formats for CI.
 - **Logs of the services.** With several services and dependencies in a test case, a failure is hard to
   explain from requests and responses alone. Whether the report includes each service's output for the
-  shrunk case, and how it is attributed to steps.
+  shrunk case, and how it is attributed to steps. In a specification of a real system, a function that
+  could not reach its tables was reported only as a message it did not delete; whatever it logged, the
+  report did not show, and the cause had to be found by reading its code.
+- **What a run reached.** A run that passes says nothing of which rules its test cases met, so a rule that
+  is never reached looks the same as one that holds. Against a real system, the only way to tell was to
+  run copies of the specification with one deliberate mistake each and see which failed. Undecided:
+  whether `pbt run` reports, for each action, how often each rule applied, and the rules and effect lines
+  no test case reached; whether a specification can say that a rule must be reached, failing the run
+  otherwise; and how this meets the run-time report the question on exhaustiveness checking names.
 - **Stepping through a test case.** [ADR 0046](adr/0046-draw-the-system-a-specification-describes-as-an-interactive-page.md)
   draws the system a specification describes. The same page could play back a test case, usually a shrunk
   failure, step by step, showing at each step what every service and imitation received, answered and
