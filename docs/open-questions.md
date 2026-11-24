@@ -239,7 +239,10 @@ starting points, not recommendations.
   handle. Deleting a step changes which events are routed together and which handle a delivery picks, so
   the shrinker can stop at a local minimum: `loyalty`'s `count-not-set` is sometimes shrunk to six steps
   where four suffice, with a carrier's event delivered in a batch with others rather than alone and twice,
-  and `award-per-delivery` to nine where seven suffice.
+  and `award-per-delivery` to nine where seven suffice. A specification of a real system's referral
+  payout, whose failing journey takes nine steps, was shrunk to seventeen, with an event delivered together
+  with another and once twice, and with four registrations of a person already registered, which change
+  nothing and route nothing; why those were not deleted was not investigated.
   Undecided: whether routing's choices should be drawn per event rather than per step, and whether a
   delivery should name what it picks by something more stable than its position among those ready.
 
@@ -274,7 +277,10 @@ starting points, not recommendations.
   and signs in, the signup is delivered, the grant is read). With four other kinds of signup beside the
   one through a link, it was not reached in 400 test cases of up to 40 steps, even with two people instead
   of three; a copy without the other four reached it in test case 130. Splitting an action so that the case
-  that matters is an action of its own, and cutting the people, were the only levers.
+  that matters is an action of its own, and cutting the people, were the only levers. Paying the referral
+  adds two more dependent steps (a buy fills, its event is delivered) before the grant is read again: even
+  in a copy without the other signups, and without the KYC approvals that pay nothing, that read was not
+  reached in 500 test cases of up to 40 steps with one seed, and was reached in test case 248 with another.
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
@@ -406,6 +412,12 @@ starting points, not recommendations.
   settles messages as actions and as effects for imitated infrastructure: the framework delivers a message
   when it chooses, any time after it was sent. Undecided: how a specification bounds that, for a contract
   that promises delivery within a time, or a service whose correctness depends on it.
+- **Message attributes.** [ADR 0038](adr/0038-imitated-infrastructure-in-the-dsl.md) leaves SQS's message
+  attributes out of its slice, and the imitation refuses a send that carries them as not implemented. A
+  real system's task queue names each task's kind in an attribute, and the handler that consumes it routes
+  by that attribute, so the service that sends tasks cannot run against the imitation at all: core-service
+  sends one whenever it grants a referral's cash. Undecided: how an effect line states the attributes a
+  send must carry, and how `do sqs send` gives them, as another producer would.
 - **Faults of imitated infrastructure.** [ADR 0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md)
   makes a call that fails (before or after it is applied), a batch entry that fails and a call never
   answered choices of an imitation, and [ADR 0038](adr/0038-imitated-infrastructure-in-the-dsl.md) leaves
