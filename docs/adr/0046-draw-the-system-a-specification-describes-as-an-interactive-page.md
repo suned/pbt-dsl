@@ -75,6 +75,14 @@ edge; the page does not guess.
 Data from runs is left for later. Drawing what a run observed beside what the specification states (1 c)
 can be added once services run together in VMs, and a text export (2 c) if it is asked for.
 
+A further use, also later: **stepping through a test case on the same page.** A failure report is a
+sequence of steps; laid over the system's picture, each step could highlight where its stimulus entered,
+and show what every part held and did at that point: the request and the response, messages sent to
+and delivered from each queue and what the queue held afterwards, the model's state, calls observed
+between services, and the effects matched or missing. A reader would move forward and back through a
+shrunk failure and see at which service and step it went wrong. This needs a run to record more than its
+report prints today; it is recorded as an open question under reporting, not decided here.
+
 Not decided here: the subcommand's name and flags, the page's layout, and how inferred shapes are
 shown. Each is settled when it is built, in this
 record's spirit, or by an ADR of its own if it fixes a format others depend on.

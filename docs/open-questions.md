@@ -577,6 +577,15 @@ starting points, not recommendations.
 - **Logs of the services.** With several services and dependencies in a test case, a failure is hard to
   explain from requests and responses alone. Whether the report includes each service's output for the
   shrunk case, and how it is attributed to steps.
+- **Stepping through a test case.** [ADR 0046](adr/0046-draw-the-system-a-specification-describes-as-an-interactive-page.md)
+  draws the system a specification describes. The same page could play back a test case, usually a shrunk
+  failure, step by step, showing at each step what every service and imitation received, answered and
+  held: requests and responses, messages sent, delivered and still queued, the model's state, calls
+  between services in VMs, and effects matched or missing. Undecided: what a run records for this and in
+  what form (all of it for the shrunk case only, or enough to replay it, which joins determinism and
+  replay above), whether state is captured after every step or reconstructed by replaying, and how
+  steps that run concurrently, such as events heard while later actions run
+  ([ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)), are shown in order.
 
 ## Distribution
 
