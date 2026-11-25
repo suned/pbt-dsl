@@ -57,8 +57,8 @@ is the static question the open question on exhaustiveness checking asks, and is
      a collection that is missing is as much a question of reach as any of its own.
 5. **How a rule is named in the report.** Rules have no names.
    - (a) By position, `pay` rule 4. Has to be counted out in the file.
-   - (b) **By its line and condition**, as `referrals.pbt:465 referrals[user]["sharer"] in excluded`, the
-     condition shortened when long. No new syntax.
+   - (b) **By its condition, as written**, under its action, which is named with its line, as
+     `pay  (referrals.pbt:455)`. The conditions of one action tell its rules apart, and need no new syntax.
    - (c) A name written on each rule. New syntax for every rule, to serve a report.
 6. **When it is shown.**
    - (a) **After a run that passes**, below its result. After a failure, the failure is the news, and what
@@ -77,20 +77,37 @@ is the static question the open question on exhaustiveness checking asks, and is
 1b, 2b, 3a, 4b, 5b and 6a; 7a, leaving requirements open.
 
 After a run that passes, `pbt run` shows, for each action of the specification and of each dependency
-imitated from its specification, each rule and the number of the run's test cases that applied it, and
-then lists every rule no test case applied. For the referral specification it would read like this, with
-numbers and lines made up for the example:
+imitated from its specification, each rule and the number of the run's test cases that applied it. For the
+referral specification it would read like this, with numbers and lines made up for the example:
 
 ```text
 api, link, link_events, core: no violation in 200 test cases
-  Rules applied, in test cases of 200:
-    share              referrals.pbt:331 mine in links 48 · :344 collection == "missing" 71 · :348 otherwise 152
-    pay                :460 milestone["kind"] == "kyc" 93 · :461 user not in referrals 141 · :462 referrals[user]["paid"] 6
-                       · :463 referrals[user]["sharer"] in excluded 1 · :490 otherwise 4
-    my_referral_grant  :571 person not in referrals 160 · :590 referrals[person]["paid"] 0 · :617 otherwise 9
-    …
-  Never applied: my_referral_grant at referrals.pbt:590 (referrals[person]["paid"])
+
+  How many of the 200 test cases applied each rule:
+
+  share  (referrals.pbt:325)
+     48  when mine in links
+     71  when collection == "missing"
+    152  otherwise
+
+  pay  (referrals.pbt:455)
+     93  when milestone["kind"] == "kyc"
+    141  when user not in referrals
+      6  when referrals[user]["paid"]
+      1  when referrals[user]["sharer"] in excluded
+      4  otherwise
+
+  my_referral_grant  (referrals.pbt:565)
+    160  when person not in referrals
+      0  when referrals[person]["paid"]
+      9  otherwise
+
+  legal_entity: get_person_profiles  (legal-entity.pbt:12)
+     17  (no rules)
 ```
+
+A count is of test cases, not steps, so an action's counts need not add up to the run's: one test case
+may apply several of its rules, or never perform it.
 
 ### Rules
 
@@ -98,10 +115,11 @@ api, link, link_events, core: no violation in 200 test cases
   action itself. A delivery's action (ADR 0038) is applied like any other.
 - **A test case counts once** for each rule it applied, however many times. Only the test cases the run
   generated count: shrinking's attempts and the replay of a failure do not.
-- **The report** lists actions in the order the specification declares them, each with its rules in
-  order, each rule by its line and condition, shortened when long, and its count. The actions of a
-  dependency imitated from its specification follow under the dependency's name. Rules no test case
-  applied are listed again at the end.
+- **The report** lists actions in the order the specification declares them, each with its line and
+  then its rules in order, one to a line: the count first, then the rule as written, `when` and its
+  condition or `otherwise`, the condition shortened when long. A rule no test case applied shows `0`, and
+  nothing more: making such lines stand out, as with colour, is left to how output is presented. The
+  actions of a dependency imitated from its specification follow, named `<dependency>: <action>`.
 - **It is shown after a run that passes**, and does not change the run's result or exit status.
 
 ## Consequences
