@@ -10,12 +10,14 @@ use pbt_runtime::{Failure, Kind, RunResult};
 use crate::Setup;
 
 /// `start` is the instant every test case starts at, for a specification that uses time (ADR 0020).
+/// `reached` is how many test cases applied each rule, shown after a run that passes (ADR 0056).
 pub fn render(
     service: &str,
     report: &Report<Call>,
     seed: u64,
     start: Option<&str>,
     setup: &Setup,
+    reached: &str,
 ) -> String {
     let mut out = String::new();
     let start = start.map_or(String::new(), |s| format!(" · starting at {s}"));
@@ -24,6 +26,16 @@ pub fn render(
         RunResult::Passed { cases } => {
             let _ = writeln!(out, "{service}: no violation in {cases} test cases");
             let _ = writeln!(out, "  {footer}");
+            if !reached.is_empty() {
+                out.push('\n');
+                for line in reached.lines() {
+                    if line.is_empty() {
+                        out.push('\n');
+                    } else {
+                        let _ = writeln!(out, "  {line}");
+                    }
+                }
+            }
         }
         RunResult::Failed(f) => failure(&mut out, service, report, f, None, &footer),
         RunResult::Nondeterministic {

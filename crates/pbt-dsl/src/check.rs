@@ -317,6 +317,8 @@ pub struct RandomDef {
 #[derive(Debug, Clone)]
 pub struct ActionDef {
     pub name: String,
+    /// Where its name is in the specification, for reports (ADR 0056).
+    pub span: Span,
     /// Each argument's name and the index of the `random` definition it is drawn from.
     pub params: Vec<(String, usize)>,
     /// `None` for an action that only sets `now` (ADR 0020), or that closes a subscription.
@@ -365,6 +367,9 @@ pub enum HeadValue {
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub when: Option<Expr>,
+    /// For a `when` rule, where its statement starts, at `when`, for reports that show the condition as
+    /// written, before names given with `let` were expanded (ADR 0054, 0056).
+    pub written: Option<Span>,
     pub fields: Vec<(String, Expr)>,
     /// The longest the request may take (ADR 0030).
     pub within: Option<Expr>,
@@ -725,6 +730,8 @@ struct PendingBinding {
 /// block.
 struct RuleSource<'a> {
     when: Option<&'a Expr>,
+    /// For a `when` rule, its line from `when` on, for reports (ADR 0056).
+    written: Option<Span>,
     expect: &'a Expect,
     effects: Vec<&'a Effect>,
     posts: Vec<(&'a Post, Span)>,
@@ -3114,6 +3121,7 @@ impl Checker {
                             single_expect = true;
                             rules.push(RuleSource {
                                 when: None,
+                                written: None,
                                 expect: e,
                                 effects: Vec::new(),
                                 posts: Vec::new(),
@@ -3133,6 +3141,7 @@ impl Checker {
                             for (expect, effects, posts) in self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: Some(cond),
+                                    written: Some(span.clone()),
                                     expect,
                                     effects,
                                     posts,
@@ -3154,6 +3163,7 @@ impl Checker {
                             for (expect, effects, posts) in self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: None,
+                                    written: None,
                                     expect,
                                     effects,
                                     posts,
@@ -3643,6 +3653,7 @@ impl Checker {
             }
             checked_rules.push(Rule {
                 when: r.when.cloned(),
+                written: r.written.clone(),
                 fields,
                 within: r.expect.within.clone(),
                 within_reads_response,
@@ -3671,6 +3682,7 @@ impl Checker {
         if close.is_some() || (operation.is_some() && checked_rules.is_empty()) {
             return Some(ActionDef {
                 name: name.name.clone(),
+                span: name.span.clone(),
                 params: checked_params,
                 request: None,
                 close: close.map(|(h, _)| h.clone()),
@@ -3678,6 +3690,7 @@ impl Checker {
                 operation,
                 rules: vec![Rule {
                     when: None,
+                    written: None,
                     fields: Vec::new(),
                     within: None,
                     within_reads_response: false,
@@ -3702,6 +3715,7 @@ impl Checker {
         };
         Some(ActionDef {
             name: name.name.clone(),
+            span: name.span.clone(),
             params: checked_params,
             request,
             close: None,
@@ -3833,6 +3847,7 @@ impl Checker {
         }
         Some(ActionDef {
             name: name.name.clone(),
+            span: name.span.clone(),
             params,
             request: None,
             close: None,
@@ -3840,6 +3855,7 @@ impl Checker {
             operation: None,
             rules: vec![Rule {
                 when: None,
+                written: None,
                 fields: Vec::new(),
                 within: None,
                 within_reads_response: false,

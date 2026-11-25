@@ -123,7 +123,14 @@ fn run_code(path: &Path, options: &RunOptions) -> u8 {
                 .then(|| pbt_dsl::Value::Time(pbt_dsl::START).to_string());
             print!(
                 "{}",
-                report::render(&name, &report, seed, start.as_deref(), &setup)
+                report::render(
+                    &name,
+                    &report,
+                    seed,
+                    start.as_deref(),
+                    &setup,
+                    &spec.reached()
+                )
             );
             match &report.result {
                 RunResult::Passed { .. } => exit::PASSED,

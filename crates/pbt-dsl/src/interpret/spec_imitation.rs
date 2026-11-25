@@ -113,6 +113,8 @@ pub(crate) struct SpecImitation {
     pub owed: Vec<Obligation>,
     /// Mistakes in its specification found while answering, which are not the service's.
     pub mistakes: Vec<String>,
+    /// The rules it has applied in this test case, by the action's index and the rule's group (ADR 0056).
+    pub applied: BTreeSet<(usize, usize)>,
 }
 
 impl std::fmt::Debug for SpecImitation {
@@ -152,6 +154,7 @@ impl SpecImitation {
             calls: Vec::new(),
             owed: Vec::new(),
             mistakes: Vec::new(),
+            applied: BTreeSet::new(),
         })
     }
 
@@ -245,6 +248,7 @@ impl SpecImitation {
             members: Some(&self.members),
         };
         let first = rule(action, &env).map_err(|e| e.0)?;
+        self.applied.insert((index, first.group));
         // One of the rule's alternatives, the first when shrunk (ADR 0031).
         let group: Vec<&check::Rule> = action
             .rules

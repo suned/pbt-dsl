@@ -19,6 +19,8 @@ pub(super) struct SpecInfo {
 pub struct SpecDef {
     /// The file, as the `dependency` block names it.
     pub file: String,
+    /// Its text, for reports that name its lines (ADR 0056).
+    pub src: String,
     /// The dependency's specification, checked.
     pub program: Program,
     /// The value given to each of its settings. `{<service>.<port>}` in one stands for the port, written
@@ -218,6 +220,7 @@ impl Checker {
             resources: Vec::new(),
             spec: Some(Arc::new(SpecDef {
                 file: path,
+                src,
                 program,
                 settings: values,
                 port: own_port,
