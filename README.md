@@ -271,6 +271,11 @@ After a run that passes, it shows how many of the test cases applied each rule o
 specification and of each dependency imitated from its specification, so that a rule no test case reached
 shows 0 ([ADR 0056](docs/adr/0056-report-which-rules-a-run-reached.md)).
 
+Actions are drawn among those that can run. A test case that applies a rule no earlier one applied is kept,
+and half of the later test cases replay one of those kept and go on from where it ended, so that a journey
+of many dependent steps is reached step by step; `--max-steps` counts only the steps after what is
+replayed ([ADR 0057](docs/adr/0057-build-on-test-cases-that-reached-a-rule-first.md)).
+
 ## Decisions and design records
 
 Architectural decisions and significant design choices are recorded as **ADRs** in [`docs/adr/`](docs/adr/).

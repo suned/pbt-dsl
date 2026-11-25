@@ -1,6 +1,6 @@
 # 0057. Build on test cases that reached a rule first
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-25
 - **Deciders:** project owner
 - **Related:** [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),
@@ -71,7 +71,9 @@ as before, with medians within noise (the slowest, `exact-withdraw`, 73 test cas
 acceptance tests changed in three places, and two tests of the interpreter in one:
 
 - `rooms`' `double-delivery`, rare to begin with, is found less often. Over seeds 0 to 5, within 500 test
-  cases: 4 of 6 today, 1 of 6 with 1b alone, 5 of 6 with 2d alone, 2 of 6 with both. Its minimal case
+  cases: 4 of 6 today, 1 of 6 with 1b alone, 5 of 6 with 2d alone, 2 of 6 with both; seed 0 did not find
+  it in 3000. It needs a viewer to subscribe twice to their own room, which no rule tells apart from
+  subscribing once, so building on test cases does not lead to it. Its minimal case
   starts with `create_room`, which today's draw favours: `unsubscribe`, declared last, is not ready until
   someone subscribes, and its turns go round to the first action. 1b takes that away; 2d alone helps.
 - `fulfilment`'s `cancel-before-place` is found sooner, after 17 test cases, as the shipment a cancelled
@@ -114,8 +116,8 @@ needs the other.
 
 ## Decision
 
-1b, 2d and 3b, if the cost to `rooms` above is accepted; otherwise 2d and 3b alone, which costs the
-corpus nothing but leaves the referral specification where it was. Weights in the specification stay
+1b, 2d and 3b, with the cost to `rooms` above accepted: the order actions are declared in was finding
+that bug by accident, and the same accident can as well hide another. Weights in the specification stay
 open; the run's own counts decide first.
 
 ### Rules
@@ -139,10 +141,11 @@ open; the run's own counts decide first.
 - The order actions are declared in no longer weighs on how often they are drawn.
 - A run spends half its test cases going on from earlier ones rather than starting afresh. On the corpus
   that cost nothing measurable (above).
-- With 1b, `rooms`' `double-delivery` is found on fewer seeds, `fulfilment`'s manifest records
-  `cancel-before-place` as `effect`, and `shop`'s `exact-balance-declined` is checked without comparing
-  its size with the minimal case, as the open question on shrinking a threshold over a sum already
-  explains.
+- With 1b, `rooms`' `double-delivery` is found on fewer seeds, and its acceptance test runs from seed 1,
+  which finds it within 500 test cases. `fulfilment`'s `cancel-before-place` is checked as found, an
+  `effect`, while its manifest keeps the minimal case's `response`. `shop`'s `exact-balance-declined` is
+  checked without comparing its size with the minimal case, as the open question on shrinking a threshold
+  over a sum explains.
 - Failures found by building on test cases are longer before shrinking, and shrinking takes longer.
 - The rest of the journey, reading the grant after it was paid, was still not reached in that run, and a
   delivery still picks uniformly among everything sent. Whether picks should favour what was made last,
