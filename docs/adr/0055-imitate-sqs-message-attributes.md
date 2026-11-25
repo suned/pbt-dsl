@@ -1,6 +1,6 @@
 # 0055. Imitate SQS message attributes
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-24
 - **Deciders:** project owner
 - **Related:** [0021](0021-effects-in-the-dsl.md), [0032](0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md),

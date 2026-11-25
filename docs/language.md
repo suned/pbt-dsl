@@ -1120,23 +1120,35 @@ action placement(m from one of placed_order) {
 
 `imitate sqs` is Amazon SQS over the AWS JSON 1.0 protocol that current AWS SDKs use: `GetQueueUrl`,
 `SendMessage`, `SendMessageBatch`, `ReceiveMessage`, `DeleteMessage`, `DeleteMessageBatch`,
-`ChangeMessageVisibility`, `ChangeMessageVisibilityBatch` and `GetQueueAttributes`, with any credentials.
+`ChangeMessageVisibility`, `ChangeMessageVisibilityBatch` and `GetQueueAttributes`, with any credentials,
+and messages' attributes ([ADR 0055](adr/0055-imitate-sqs-message-attributes.md)).
 
 | | |
 |---|---|
 | Settings | `account` (`"000000000000"`), `region` (`"eu-west-1"`) |
 | Resource | `queue`, with `name` (the resource's), `fifo` (`false`), `visibility_timeout` (`30s`), `delay` (`0s`), `receive_wait` (`0s`), `maximum_message_size` (`262144`), `retention`, `content_based_deduplication` (`false`), `deduplication_scope` (`"queue"` or `"message_group"`) |
-| `do sqs send new <message> to <dependency>.<queue> with body <value>[, group <text>][, deduplication <text>]` | another service sends a message; text is sent as it is, anything else as JSON |
+| `do sqs send new <message> to <dependency>.<queue> with body <value>[, group <text>][, deduplication <text>][, attributes <object>]` | another service sends a message; text is sent as it is, anything else as JSON |
 | `do sqs deliver <message> from <dependency>.<queue>` | the service's receive gets messages; result field `deleted`: whether the service deleted the message before it was done with the step |
-| `expect sqs send to <dependency>.<queue> [with body <pattern>, group <text>, deduplication <text>]` | the service sent a message, alone or in a batch |
+| `expect sqs send to <dependency>.<queue> [with body <pattern>, group <text>, deduplication <text>, attributes <pattern>]` | the service sent a message, alone or in a batch |
 | `sqs.<queue>` | the bodies of the messages in the queue, oldest first, those in flight included; a body that is JSON is read as its value |
 
 A receive waits, as a long poll does, until a delivery answers it, or its wait time passes on the service's
 clock. A delivery's choices: which visible message comes first (the oldest), whether a message already
 deleted is delivered again (standard queues only, and always when nothing else is visible), and how many
 more come with it, up to ten; those beyond what a receive asks for come with the next. A FIFO queue delivers each group in order, with one batch of a group in flight at a time, and
-drops a message whose deduplication id it has seen within five minutes. Faults, message attributes,
-dead-letter queues and SNS are not imitated yet.
+drops a message whose deduplication id it has seen within five minutes. Faults, dead-letter queues and SNS
+are not imitated yet.
+
+A message's attributes are an object, each field one attribute: text is a `String` attribute and an
+integer a `Number`. `attributes` on `do sqs send` gives them; any other value, or empty text, is a mistake
+in the specification, reported when the send is performed. On `expect sqs send` it is a pattern, matched
+as any object pattern is: exactly the attributes it names unless it ends with `...`, so that
+`{"taskName": "ApproveReferralGrant", ...}` allows others, and `"5"` does not match a `Number` of 5. A line
+without it does not check attributes. A receive gets the attributes it names, with their digest, as from
+SQS, and a function on `lambda` gets them all in each record's `messageAttributes`. `sqs.<queue>` holds
+bodies only. A `Binary` attribute, a custom type, a `Number` that is not a 64-bit integer, more than ten
+attributes on a message and message system attributes are not imitated: a send with one is an `imitation`
+finding.
 
 ### EventBridge
 

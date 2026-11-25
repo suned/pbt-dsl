@@ -412,12 +412,6 @@ starting points, not recommendations.
   settles messages as actions and as effects for imitated infrastructure: the framework delivers a message
   when it chooses, any time after it was sent. Undecided: how a specification bounds that, for a contract
   that promises delivery within a time, or a service whose correctness depends on it.
-- **Message attributes.** [ADR 0038](adr/0038-imitated-infrastructure-in-the-dsl.md) leaves SQS's message
-  attributes out of its slice, and the imitation refuses a send that carries them as not implemented. A
-  real system's task queue names each task's kind in an attribute, and the handler that consumes it routes
-  by that attribute, so the service that sends tasks cannot run against the imitation at all: core-service
-  sends one whenever it grants a referral's cash. Undecided: how an effect line states the attributes a
-  send must carry, and how `do sqs send` gives them, as another producer would.
 - **Faults of imitated infrastructure.** [ADR 0037](adr/0037-imitate-infrastructure-through-an-interface-users-can-implement.md)
   makes a call that fails (before or after it is applied), a batch entry that fails and a call never
   answered choices of an imitation, and [ADR 0038](adr/0038-imitated-infrastructure-in-the-dsl.md) leaves
