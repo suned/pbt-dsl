@@ -36,6 +36,12 @@ pub const START: i64 = 1_893_456_000_000;
 #[derive(Debug, Clone)]
 pub struct Spec {
     program: Program,
+    /// The file's name and text, for reports that name its lines (ADR 0056).
+    name: String,
+    src: String,
+    /// How many test cases applied each rule, over the run's test cases that finished (ADR 0056). Shared by
+    /// every copy.
+    reached: std::sync::Arc<std::sync::Mutex<Reached>>,
     /// The outputs of the run dependencies' setups, by `<dependency>.<output>`, once they have run
     /// (ADR 0045). The same for the whole run.
     outputs: std::sync::OnceLock<BTreeMap<String, Value>>,
@@ -144,6 +150,8 @@ pub struct Model {
     caused: BTreeMap<(usize, usize), (usize, String)>,
     /// Each imitated dependency's state after the last step, by the dependency's index (ADR 0038).
     infra: Vec<Box<dyn Instance>>,
+    /// The rules this test case has applied, each by its action's index and its group (ADR 0056).
+    applied: BTreeSet<(usize, usize)>,
     /// What the framework keeps for routing between the dependencies after the last step (ADR 0047).
     routing: infra::Routing,
 }
@@ -596,6 +604,9 @@ impl Spec {
         let program = check::check(&file, base).map_err(|ds| diag::render(name, src, &ds))?;
         let spec = Spec {
             program,
+            name: name.to_string(),
+            src: src.to_string(),
+            reached: Default::default(),
             outputs: std::sync::OnceLock::new(),
             tls: Default::default(),
         };
@@ -2643,6 +2654,114 @@ fn spec_error(action: &str, e: EvalError) -> ! {
     std::panic::panic_any(SpecMistake(format!("in `{action}`: {}", e.0)))
 }
 
+/// How many test cases applied each rule (ADR 0056): of the specification's actions, by the action's index
+/// and the rule's group, and of each dependency imitated from its specification, by the dependency's index
+/// too.
+#[derive(Debug, Default)]
+struct Reached {
+    cases: u64,
+    own: BTreeMap<(usize, usize), u64>,
+    dependencies: BTreeMap<(usize, usize, usize), u64>,
+}
+
+impl Spec {
+    /// Counts the rules a test case applied, once each, when it has run its last step.
+    fn count_reached(&self, model: &Model) {
+        let mut reached = self.reached.lock().unwrap_or_else(|e| e.into_inner());
+        reached.cases += 1;
+        for key in &model.applied {
+            *reached.own.entry(*key).or_default() += 1;
+        }
+        for (d, instance) in model.infra.iter().enumerate() {
+            if let Some(imitation) = spec_imitation(&**instance) {
+                for &(a, g) in &imitation.applied {
+                    *reached.dependencies.entry((d, a, g)).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    /// How many of the run's test cases applied each rule of each action, of the specification and of
+    /// each dependency imitated from its specification, as `pbt run` shows it after a run that passes
+    /// (ADR 0056). Empty when no test case finished.
+    pub fn reached(&self) -> String {
+        let reached = self.reached.lock().unwrap_or_else(|e| e.into_inner());
+        if reached.cases == 0 {
+            return String::new();
+        }
+        let width = reached.cases.to_string().len().max(3);
+        let mut out = format!(
+            "How many of the {} test cases applied each rule:\n",
+            reached.cases
+        );
+        let mut section = |title: String,
+                           file: &str,
+                           src: &str,
+                           action: &ActionDef,
+                           count: &dyn Fn(usize) -> u64| {
+            let line = src[..action.span.start.min(src.len())]
+                .matches('\n')
+                .count()
+                + 1;
+            out.push_str(&format!("\n{title}  ({file}:{line})\n"));
+            // A rule's alternative outcomes share its group, and count as the rule (ADR 0031).
+            let mut groups: Vec<&check::Rule> = Vec::new();
+            for r in &action.rules {
+                if groups.last().is_none_or(|last| last.group != r.group) {
+                    groups.push(r);
+                }
+            }
+            for r in groups {
+                let shown = match (&r.when, groups_len(action)) {
+                    (None, 1) => "(no rules)".to_string(),
+                    (None, _) => "otherwise".to_string(),
+                    (Some(cond), _) => shorten(&format!("when {}", crate::format::expr(cond))),
+                };
+                out.push_str(&format!("{:>width$}  {shown}\n", count(r.group)));
+            }
+        };
+        for (i, action) in self.program.actions.iter().enumerate() {
+            section(action.name.clone(), &self.name, &self.src, action, &|g| {
+                reached.own.get(&(i, g)).copied().unwrap_or(0)
+            });
+        }
+        for (d, dependency) in self.program.dependencies.iter().enumerate() {
+            let Some(def) = &dependency.spec else {
+                continue;
+            };
+            for (i, action) in def.program.actions.iter().enumerate() {
+                section(
+                    format!("{}: {}", dependency.name, action.name),
+                    &def.file,
+                    &def.src,
+                    action,
+                    &|g| reached.dependencies.get(&(d, i, g)).copied().unwrap_or(0),
+                );
+            }
+        }
+        out
+    }
+}
+
+/// How many rules an action has, counting a rule's alternative outcomes as one.
+fn groups_len(action: &ActionDef) -> usize {
+    let mut groups: Vec<usize> = action.rules.iter().map(|r| r.group).collect();
+    groups.dedup();
+    groups.len()
+}
+
+/// A rule's condition, shortened to fit a line of a report.
+fn shorten(text: &str) -> String {
+    const MOST: usize = 90;
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= MOST {
+        flat
+    } else {
+        let kept: String = flat.chars().take(MOST - 1).collect();
+        format!("{kept}…")
+    }
+}
+
 impl StateMachine for Spec {
     type Model = Model;
     type Command = Call;
@@ -2687,6 +2806,7 @@ impl StateMachine for Spec {
             sent: BTreeMap::new(),
             caused: BTreeMap::new(),
             infra,
+            applied: BTreeSet::new(),
             routing: self.initial_routing(),
             state,
             drawn: vec![Vec::new(); self.program.randoms.len()],
@@ -2855,6 +2975,7 @@ impl StateMachine for Spec {
     /// reports an `eventually` line that nothing has met, at the step that made it. What else arrives then
     /// is not checked.
     fn finish(&self, ports: &mut Ports, model: &mut Model) -> Result<(), Violation> {
+        self.count_reached(model);
         // What the dependencies owe is sent first, and the service deals with it (ADR 0052).
         self.send_owed(ports, model)?;
         // A line for what a dependency never sent: the specifications disagree.
@@ -3376,6 +3497,9 @@ impl Spec {
             members: Some(&model.members),
         };
         let first = rule(action, &env).map_err(mistake)?;
+        if call.reaction.is_none() {
+            model.applied.insert((call.index, first.group));
+        }
         let group: Vec<&check::Rule> = action
             .rules
             .iter()

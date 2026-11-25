@@ -454,8 +454,7 @@ fn asked_for(attributes: &Attributes, names: &[String]) -> Attributes {
                 n == "All"
                     || n == ".*"
                     || n == *name
-                    || n
-                        .strip_suffix(".*")
+                    || n.strip_suffix(".*")
                         .is_some_and(|prefix| name.starts_with(&format!("{prefix}.")))
             })
         })
@@ -991,16 +990,42 @@ impl State {
             "SendMessage" => {
                 let queue = self.queue_of(params)?;
                 let (body, attributes, group, dedup, delay) = State::entry(params)?;
-                self.observe(&queue, &body, &attributes, group.as_deref(), dedup.as_deref());
-                let i = self.accept(&queue, body.clone(), attributes.clone(), group, dedup, delay)?;
+                self.observe(
+                    &queue,
+                    &body,
+                    &attributes,
+                    group.as_deref(),
+                    dedup.as_deref(),
+                );
+                let i = self.accept(
+                    &queue,
+                    body.clone(),
+                    attributes.clone(),
+                    group,
+                    dedup,
+                    delay,
+                )?;
                 ok(self.sent(i, &body, &attributes))
             }
             "SendMessageBatch" => {
                 let queue = self.queue_of(params)?;
                 let out = self.batch(params, |s, entry| {
                     let (body, attributes, group, dedup, delay) = State::entry(entry)?;
-                    s.observe(&queue, &body, &attributes, group.as_deref(), dedup.as_deref());
-                    let i = s.accept(&queue, body.clone(), attributes.clone(), group, dedup, delay)?;
+                    s.observe(
+                        &queue,
+                        &body,
+                        &attributes,
+                        group.as_deref(),
+                        dedup.as_deref(),
+                    );
+                    let i = s.accept(
+                        &queue,
+                        body.clone(),
+                        attributes.clone(),
+                        group,
+                        dedup,
+                        delay,
+                    )?;
                     Ok(s.sent(i, &body, &attributes))
                 })?;
                 ok(out)
@@ -1666,7 +1691,10 @@ mod tests {
             }),
         ));
         let attributes = Attributes::from([
-            ("attempt".to_string(), ("Number".to_string(), "2".to_string())),
+            (
+                "attempt".to_string(),
+                ("Number".to_string(), "2".to_string()),
+            ),
             (
                 "taskName".to_string(),
                 ("String".to_string(), "Approve".to_string()),
@@ -1709,10 +1737,16 @@ mod tests {
             if expected.is_empty() {
                 assert!(message.get("MD5OfMessageAttributes").is_none());
             } else {
-                assert_eq!(message["MessageAttributes"]["taskName"]["DataType"], "String");
+                assert_eq!(
+                    message["MessageAttributes"]["taskName"]["DataType"],
+                    "String"
+                );
                 assert_eq!(
                     message["MD5OfMessageAttributes"],
-                    attributes_md5(&asked_for(&attributes, &[names[0].as_str().unwrap().into()]))
+                    attributes_md5(&asked_for(
+                        &attributes,
+                        &[names[0].as_str().unwrap().into()]
+                    ))
                 );
             }
         }
@@ -1732,7 +1766,10 @@ mod tests {
                 "SendMessage",
                 json!({"QueueUrl": ORDERS, "MessageBody": "a", "MessageAttributes": {"x": attribute}}),
             );
-            assert!(matches!(got, Handled::Unsupported(_)), "{attribute}: {got:?}");
+            assert!(
+                matches!(got, Handled::Unsupported(_)),
+                "{attribute}: {got:?}"
+            );
         }
         let empty = body(&call(
             &mut s,

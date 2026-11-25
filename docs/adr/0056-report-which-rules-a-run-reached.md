@@ -1,6 +1,6 @@
 # 0056. Report which rules a run reached
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-25
 - **Deciders:** project owner
 - **Related:** [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

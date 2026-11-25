@@ -317,6 +317,8 @@ pub struct RandomDef {
 #[derive(Debug, Clone)]
 pub struct ActionDef {
     pub name: String,
+    /// Where its name is in the specification, for reports (ADR 0056).
+    pub span: Span,
     /// Each argument's name and the index of the `random` definition it is drawn from.
     pub params: Vec<(String, usize)>,
     /// `None` for an action that only sets `now` (ADR 0020), or that closes a subscription.
@@ -3671,6 +3673,7 @@ impl Checker {
         if close.is_some() || (operation.is_some() && checked_rules.is_empty()) {
             return Some(ActionDef {
                 name: name.name.clone(),
+                span: name.span.clone(),
                 params: checked_params,
                 request: None,
                 close: close.map(|(h, _)| h.clone()),
@@ -3702,6 +3705,7 @@ impl Checker {
         };
         Some(ActionDef {
             name: name.name.clone(),
+            span: name.span.clone(),
             params: checked_params,
             request,
             close: None,
@@ -3833,6 +3837,7 @@ impl Checker {
         }
         Some(ActionDef {
             name: name.name.clone(),
+            span: name.span.clone(),
             params,
             request: None,
             close: None,

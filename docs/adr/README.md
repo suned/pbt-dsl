@@ -92,4 +92,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) | Wait out every effect line's bound before the next step | Accepted |
 | [0054](0054-name-expressions-with-let.md) | Name expressions with `let` | Accepted |
 | [0055](0055-imitate-sqs-message-attributes.md) | Imitate SQS message attributes | Accepted |
-| [0056](0056-report-which-rules-a-run-reached.md) | Report which rules a run reached | Proposed |
+| [0056](0056-report-which-rules-a-run-reached.md) | Report which rules a run reached | Accepted |
