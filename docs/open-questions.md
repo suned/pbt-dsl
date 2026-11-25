@@ -288,9 +288,26 @@ starting points, not recommendations.
   Each step needs the one before it (a token to share with, a link to sign up through), and actions with
   no such need are chosen as often. [ADR 0057](adr/0057-build-on-test-cases-that-reached-a-rule-first.md)
   draws only among the actions that can run and builds on test cases that reached a rule first: with the
-  same seed, a referral was recorded in 8 test cases and paid in 3, at 20 steps. Whether weights are still
-  needed, and whether a pick such as a delivery should favour what was made last, are judged by that
-  report.
+  same seed, a referral was recorded in 8 test cases and paid in 3, at 20 steps. Over four seeds of 200
+  test cases, two recorded and paid referrals and two recorded none; with 500, those two recorded 5 and 16,
+  and the second paid 16. How far a run gets depends on how early one test case records a referral, which
+  the others then build on. Two of its causes:
+  - **A refusal is new too.** With two people, a person who signs up abroad is excluded for good, and a
+    signup through their link is refused. That refusal is a rule no test case had applied, so the test case
+    is kept and built on, though nothing after it can record a referral: the seeds that recorded none
+    applied it in 17 and 18 test cases.
+  - **What no rule tells apart is not steered towards.** Reading the grant between its recording and its
+    payout was applied with one seed of the six runs, and a payout after the sharer was excluded since with
+    the same one: each needs its steps in an order that applies no new rule on the way. `rooms`'
+    `double-delivery` is the same case: a viewer's second subscription to their own room applies the rule
+    the first did, and seed 0 did not find it in 3000 test cases.
+
+  Undecided: whether weights are still needed; whether a pick such as a delivery should favour what was
+  made last; whether building on test cases should count something finer than rules, such as the size of
+  the model's state; and whether the path to a rule should come from the specification itself, the
+  shortest sequence of actions that a search of the model alone finds to it, replayed as the start of a
+  test case. That search would also show a rule that no sequence reaches, which a run cannot tell from
+  one it was unlucky with.
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
