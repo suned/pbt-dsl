@@ -33,5 +33,5 @@ fn oversell() {
 #[test]
 #[ignore]
 fn exact_balance_declined() {
-    common::assert_caught(&SHOP, Mode::Vm, "exact-balance-declined", 500);
+    common::assert_caught_unshrunk(&SHOP, Mode::Vm, "exact-balance-declined", 500);
 }

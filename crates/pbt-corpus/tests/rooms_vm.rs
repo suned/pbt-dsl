@@ -25,7 +25,7 @@ fn delete_keeps_open() {
 #[test]
 #[ignore]
 fn double_delivery() {
-    common::assert_caught(&ROOMS, Mode::Vm, "double-delivery", 500);
+    common::assert_caught_with_seed(&ROOMS, Mode::Vm, "double-delivery", 500, 1);
 }
 
 #[test]

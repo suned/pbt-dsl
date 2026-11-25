@@ -2660,6 +2660,8 @@ fn spec_error(action: &str, e: EvalError) -> ! {
 #[derive(Debug, Default)]
 struct Reached {
     cases: u64,
+    /// Whether the last test case counted applied a rule no earlier one did (ADR 0057).
+    new: bool,
     own: BTreeMap<(usize, usize), u64>,
     dependencies: BTreeMap<(usize, usize, usize), u64>,
 }
@@ -2669,16 +2671,22 @@ impl Spec {
     fn count_reached(&self, model: &Model) {
         let mut reached = self.reached.lock().unwrap_or_else(|e| e.into_inner());
         reached.cases += 1;
+        let mut new = false;
         for key in &model.applied {
-            *reached.own.entry(*key).or_default() += 1;
+            let n = reached.own.entry(*key).or_default();
+            new |= *n == 0;
+            *n += 1;
         }
         for (d, instance) in model.infra.iter().enumerate() {
             if let Some(imitation) = spec_imitation(&**instance) {
                 for &(a, g) in &imitation.applied {
-                    *reached.dependencies.entry((d, a, g)).or_default() += 1;
+                    let n = reached.dependencies.entry((d, a, g)).or_default();
+                    new |= *n == 0;
+                    *n += 1;
                 }
             }
         }
+        reached.new = new;
     }
 
     /// How many of the run's test cases applied each rule of each action, of the specification and of
@@ -2849,9 +2857,9 @@ impl StateMachine for Spec {
             defs: &self.program.randoms,
         };
         let randoms = &self.program.randoms;
-        // An action is chosen only when every argument can be drawn (ADR 0015). The choice is among all
-        // actions, and one that is not ready gives way to the next that is, so that what a choice means does
-        // not depend on the state.
+        // An action is chosen only when every argument can be drawn (ADR 0015). A choice is an action's
+        // index, so that what it means does not depend on the state; drawn at random, it is one of the
+        // ready actions, and replayed, one that is not ready gives way to the next that is (ADR 0057).
         let actions = &self.program.actions;
         let Value::Time(now) = model.state[NOW] else {
             unreachable!("checked: `now` is a time")
@@ -2883,7 +2891,11 @@ impl StateMachine for Spec {
                 .iter()
                 .all(|(_, r)| random::ready(&randoms[*r].alts, &sources))
         };
-        let first = c.draw(actions.len() as u64 - 1) as usize;
+        let ready_now: Vec<u64> = (0..actions.len())
+            .filter(|&i| ready(i))
+            .map(|i| i as u64)
+            .collect();
+        let first = c.draw_among(actions.len() as u64 - 1, &ready_now) as usize;
         let index = (0..actions.len())
             .map(|i| (first + i) % actions.len())
             .find(|&i| ready(i))?;
@@ -3002,6 +3014,11 @@ impl StateMachine for Spec {
     /// Settles the system once the last step has run (ADR 0052): waits until the service is done, and
     /// reports an `eventually` line that nothing has met, at the step that made it. What else arrives then
     /// is not checked.
+    fn reached_new(&self) -> bool {
+        let mut reached = self.reached.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut reached.new)
+    }
+
     fn finish(&self, ports: &mut Ports, model: &mut Model) -> Result<(), Violation> {
         self.count_reached(model);
         // What the dependencies owe is sent first, and the service deals with it (ADR 0052).

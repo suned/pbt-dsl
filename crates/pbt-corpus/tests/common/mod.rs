@@ -630,26 +630,50 @@ pub fn assert_no_violation(entry: &Entry, mode: Mode, variant: &str, seeds: usiz
 /// Checks that `variant`'s bug is caught within `PBT_CASES` test cases (default `cases`), with the
 /// expected kind, and shrunk to no larger than the known minimal case.
 pub fn assert_caught(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
-    caught(entry, mode, variant, cases, true);
+    caught(entry, mode, variant, cases, 0, None, true);
 }
 
 /// As `assert_caught`, without comparing the shrunk case with the known minimal case, for a bug the
 /// shrinker is known not to shrink that far. The reason is an open question.
 #[allow(dead_code)]
 pub fn assert_caught_unshrunk(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
-    caught(entry, mode, variant, cases, false);
+    caught(entry, mode, variant, cases, 0, None, false);
 }
 
-fn caught(entry: &Entry, mode: Mode, variant: &str, cases: usize, compare_size: bool) {
+/// As `assert_caught`, for a bug found first by another of its symptoms, of kind `kind`. Shrinking keeps
+/// only cases that fail the same check (ADR 0008), so the case is not compared with the known minimal one.
+#[allow(dead_code)]
+pub fn assert_caught_as(entry: &Entry, mode: Mode, variant: &str, cases: usize, kind: &str) {
+    caught(entry, mode, variant, cases, 0, Some(kind), false);
+}
+
+/// As `assert_caught`, with seed `seed` rather than 0, for a bug that seed 0 does not find within a budget
+/// a test can afford.
+#[allow(dead_code)]
+pub fn assert_caught_with_seed(entry: &Entry, mode: Mode, variant: &str, cases: usize, seed: u64) {
+    caught(entry, mode, variant, cases, seed, None, true);
+}
+
+fn caught(
+    entry: &Entry,
+    mode: Mode,
+    variant: &str,
+    cases: usize,
+    seed: u64,
+    kind: Option<&str>,
+    compare_size: bool,
+) {
     let manifest = Manifest::load(&entry_dir(entry.name));
     let expected = &manifest.variants[variant];
-    let kind = expected
-        .violation
-        .as_deref()
-        .expect("a bug variant has a violation kind");
+    let kind = kind.unwrap_or_else(|| {
+        expected
+            .violation
+            .as_deref()
+            .expect("a bug variant has a violation kind")
+    });
     let minimal = &expected.minimal_case;
 
-    let report = run(entry, mode, variant, 0, env_or("PBT_CASES", cases));
+    let report = run(entry, mode, variant, seed, env_or("PBT_CASES", cases));
     let steps: Vec<Step> = report.steps.iter().map(entry.to_step).collect();
     let failure = match report.result {
         RunResult::Failed(f) => f,

@@ -41,6 +41,12 @@ pub trait StateMachine {
     fn finish(&self, _sut: &mut Self::Sut, _model: &mut Self::Model) -> Result<(), Violation> {
         Ok(())
     }
+
+    /// Whether the test case that has just finished reached something no earlier one of the run did, so
+    /// that later test cases may build on it (ADR 0057). Asked once after each test case.
+    fn reached_new(&self) -> bool {
+        false
+    }
 }
 
 /// The result of a stateful run, with the commands of the shrunk case when it failed.
@@ -50,7 +56,8 @@ pub struct Report<C> {
     pub steps: Vec<C>,
 }
 
-/// Runs command sequences of up to `max_steps` commands, each against a fresh SUT from `new_sut`.
+/// Runs command sequences of up to `max_steps` commands, each against a fresh SUT from `new_sut`. The
+/// commands a test case replays from another it builds on do not count (ADR 0057).
 pub fn check<M: StateMachine>(
     machine: &M,
     new_sut: impl FnMut() -> M::Sut,
@@ -70,7 +77,7 @@ pub fn check<M: StateMachine>(
             &mut steps,
         )
     };
-    let result = search::run(config, &mut test);
+    let result = search::run_building(config, &mut test, || machine.reached_new());
     let steps = match &result {
         RunResult::Passed { .. } => Vec::new(),
         RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => {
@@ -90,13 +97,21 @@ fn run_case<M: StateMachine>(
 ) -> Outcome {
     let mut model = machine.init_model();
     let mut sut = new_sut();
-    for _ in 0..max_steps {
+    let mut counted = 0;
+    while counted < max_steps {
+        // Only commands drawn at random count: a replay is as long as its record, and a test case that
+        // builds on another goes on from where that one ended (ADR 0057).
+        if c.generating() {
+            counted += 1;
+        }
         // The "one more command?" choice is inside the command's span, and so is what the command draws
         // while it runs, so deleting the span deletes the whole command.
         let Some((command, response)) = c.span(|c| {
-            let command = more(c, 9)
-                .then(|| machine.gen_command(&model, c))
-                .flatten()?;
+            if !more(c, 9) {
+                c.stopped = true;
+                return None;
+            }
+            let command = machine.gen_command(&model, c)?;
             let response = machine.run(&mut sut, &model, &command, c);
             Some((command, response))
         }) else {

@@ -98,7 +98,7 @@ fn a_planted_bug_is_caught_and_shrunk() {
             format!("{} {}", c.action, args.join(" "))
         })
         .collect();
-    assert_eq!(steps, [r#"put "A" "0""#, r#"put "A" """#, r#"get "A""#]);
-    assert_eq!(failure.violation.expected, r#"status 200, body """#);
-    assert_eq!(failure.violation.observed, r#"status 200, body "0""#);
+    assert_eq!(steps, [r#"put "A" """#, r#"put "A" "0""#, r#"get "A""#]);
+    assert_eq!(failure.violation.expected, r#"status 200, body "0""#);
+    assert_eq!(failure.violation.observed, r#"status 200, body """#);
 }

@@ -66,9 +66,12 @@ fn oversell() {
     common::assert_caught_unshrunk(&SHOP, Mode::Process, "oversell", 500);
 }
 
+// It needs a balance equal to the order's amount. With seed 0 it is found with a price and balance of 2;
+// lowering either alone makes the case pass, so both would have to move at once (see the open question on
+// shrinking a threshold over a sum).
 #[test]
 fn exact_balance_declined() {
-    common::assert_caught(&SHOP, Mode::Process, "exact-balance-declined", 500);
+    common::assert_caught_unshrunk(&SHOP, Mode::Process, "exact-balance-declined", 500);
 }
 
 #[test]

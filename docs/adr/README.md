@@ -93,3 +93,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0054](0054-name-expressions-with-let.md) | Name expressions with `let` | Accepted |
 | [0055](0055-imitate-sqs-message-attributes.md) | Imitate SQS message attributes | Accepted |
 | [0056](0056-report-which-rules-a-run-reached.md) | Report which rules a run reached | Accepted |
+| [0057](0057-build-on-test-cases-that-reached-a-rule-first.md) | Build on test cases that reached a rule first | Accepted |

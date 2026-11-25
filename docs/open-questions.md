@@ -215,7 +215,8 @@ starting points, not recommendations.
   different steps, and what it costs in a VM. Its acceptance test checks the violation but not the size
   until then. `fulfilment`'s `duplicate-reserve` stops the same way when it is found through an order
   placed twice: one placement's line names a second SKU, whose stock is a step of its own, and removing
-  that step would need the line's SKU changed and the first SKU's stock raised at once. A time bound over a sum of sizes would stall the same way.
+  that step would need the line's SKU changed and the first SKU's stock raised at once. `shop`'s
+  `exact-balance-declined` stops at a price and balance of 2 instead of 1: lowering either alone passes. A time bound over a sum of sizes would stall the same way.
   `shop`'s `oversell` stops the same way: found with two units in stock, an order for one and then one for
   two, it would need the stock and the second order lowered at once to reach one unit and two orders for
   one. Its `charge-unit-price` shows a related stall:
@@ -285,7 +286,11 @@ starting points, not recommendations.
   cases of the whole specification, a link was shared in 12, someone signed up through one in 4, against
   149 for a signup without a link, and a referral was recorded in none, so no rule after it was applied.
   Each step needs the one before it (a token to share with, a link to sign up through), and actions with
-  no such need are chosen as often.
+  no such need are chosen as often. [ADR 0057](adr/0057-build-on-test-cases-that-reached-a-rule-first.md)
+  draws only among the actions that can run and builds on test cases that reached a rule first: with the
+  same seed, a referral was recorded in 8 test cases and paid in 3, at 20 steps. Whether weights are still
+  needed, and whether a pick such as a delivery should favour what was made last, are judged by that
+  report.
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,

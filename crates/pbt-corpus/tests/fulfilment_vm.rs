@@ -19,7 +19,7 @@ fn correct() {
 #[test]
 #[ignore]
 fn cancel_before_place() {
-    common::assert_caught(&FULFILMENT, Mode::Vm, "cancel-before-place", 500);
+    common::assert_caught_as(&FULFILMENT, Mode::Vm, "cancel-before-place", 500, "effect");
 }
 
 #[test]
