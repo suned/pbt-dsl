@@ -143,17 +143,42 @@ pub fn record(message: &Value, arn: &str, region: &str) -> Value {
             .entry(name)
             .or_insert_with(|| Value::from(default));
     }
-    json!({
+    // Each message attribute as Lambda writes it, in camel case and with the lists it always gives
+    // (ADR 0055).
+    let message_attributes: serde_json::Map<String, Value> = message["MessageAttributes"]
+        .as_object()
+        .map(|given| {
+            given
+                .iter()
+                .map(|(name, a)| {
+                    (
+                        name.clone(),
+                        json!({
+                            "stringValue": a["StringValue"],
+                            "stringListValues": [],
+                            "binaryListValues": [],
+                            "dataType": a["DataType"],
+                        }),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut record = json!({
         "messageId": message["MessageId"],
         "receiptHandle": message["ReceiptHandle"],
         "body": message["Body"],
         "attributes": attributes,
-        "messageAttributes": {},
+        "messageAttributes": message_attributes,
         "md5OfBody": message["MD5OfBody"],
         "eventSource": "aws:sqs",
         "eventSourceARN": arn,
         "awsRegion": region,
-    })
+    });
+    if let Some(md5) = message.get("MD5OfMessageAttributes") {
+        record["md5OfMessageAttributes"] = md5.clone();
+    }
+    record
 }
 
 /// The messages of a batch Lambda deletes after an invocation: none after a function error; with
@@ -295,5 +320,31 @@ mod tests {
         ] {
             assert_eq!(ids(deleted(&m, &r(bad), true)), Vec::<&str>::new(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_record_carries_the_message_s_attributes_as_lambda_writes_them() {
+        let message = json!({
+            "MessageId": "a",
+            "ReceiptHandle": "rh-a",
+            "Body": "{}",
+            "MD5OfBody": "x",
+            "MD5OfMessageAttributes": "y",
+            "MessageAttributes": {"taskName": {"DataType": "String", "StringValue": "Approve"}},
+        });
+        let r = record(&message, "arn", "eu-west-1");
+        assert_eq!(
+            r["messageAttributes"],
+            json!({"taskName": {
+                "stringValue": "Approve",
+                "stringListValues": [],
+                "binaryListValues": [],
+                "dataType": "String",
+            }})
+        );
+        assert_eq!(r["md5OfMessageAttributes"], "y");
+        let bare = record(&json!({"MessageId": "b"}), "arn", "eu-west-1");
+        assert_eq!(bare["messageAttributes"], json!({}));
+        assert!(bare.get("md5OfMessageAttributes").is_none());
     }
 }

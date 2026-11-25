@@ -974,7 +974,7 @@ fn dependency_mistakes() {
         (
             "do sqs send new m to sqs.orders with body placement",
             "do sqs send new m from sqs.orders with body placement",
-            "fulfilment.pbt:98:21: error: `sqs send` is written `do sqs send new <message> to sqs.<resource> [with body …, group …, deduplication …]`",
+            "fulfilment.pbt:98:21: error: `sqs send` is written `do sqs send new <message> to sqs.<resource> [with body …, group …, deduplication …, attributes …]`",
         ),
         (
             "do sqs send new m to sqs.orders with body placement",
@@ -1019,7 +1019,7 @@ fn dependency_mistakes() {
         (
             "do sqs send new m to sqs.orders with body placement",
             "do sqs send new m to sqs.orders with body placement, groop \"g\"",
-            "fulfilment.pbt:98:56: error: `groop` is not a field of `sqs send`; its fields are `body`, `group` and `deduplication`",
+            "fulfilment.pbt:98:56: error: `groop` is not a field of `sqs send`; its fields are `body`, `group`, `deduplication` and `attributes`",
         ),
         (
             "action placement(m from one of placed_order)",

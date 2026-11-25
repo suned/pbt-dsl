@@ -8,8 +8,9 @@
 //! time, and drops a message whose deduplication id it has seen within five minutes. Visibility timeouts,
 //! delays and the end of a long poll follow the service's clock.
 //!
-//! It accepts any credentials and does not check signatures. Faults, message attributes and dead-letter
-//! queues are not imitated yet (ADR 0038).
+//! It accepts any credentials and does not check signatures. Message attributes are `String`s and `Number`s
+//! that are 64-bit integers (ADR 0055). Faults, other attributes and dead-letter queues are not imitated yet
+//! (ADR 0038).
 
 use std::collections::BTreeMap;
 
@@ -110,6 +111,7 @@ impl Sqs {
                             field("body", Type::Body, true),
                             field("group", Type::Text, false),
                             field("deduplication", Type::Text, false),
+                            field("attributes", Type::Json, false),
                         ],
                         delivers: false,
                         results: Vec::new(),
@@ -134,6 +136,7 @@ impl Sqs {
                         field("body", Type::Body, true),
                         field("group", Type::Text, false),
                         field("deduplication", Type::Text, false),
+                        field("attributes", Type::Json, false),
                     ],
                 }],
                 choice_points: vec![
@@ -253,6 +256,7 @@ struct Message {
     /// The queue, by the specification's name for it.
     queue: String,
     body: String,
+    attributes: Attributes,
     group: Option<String>,
     deduplication: Option<String>,
     sequence: u64,
@@ -281,6 +285,8 @@ struct Held {
     until: i64,
     visibility: Option<i64>,
     attributes: Vec<String>,
+    /// The message attributes the receive asked for: names, `All`, `.*`, or prefixes ending in `.*`.
+    message_attributes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -295,8 +301,20 @@ struct State {
     sequence: u64,
 }
 
-/// A message to send: its body, group, deduplication id and delay.
-type Entry = (String, Option<String>, Option<String>, Option<i64>);
+/// A message's attributes, by name: each a data type, `String` or `Number`, and its value as text.
+type Attributes = BTreeMap<String, (String, String)>;
+
+/// The most attributes on one message.
+const MAX_ATTRIBUTES: usize = 10;
+
+/// A message to send: its body, attributes, group, deduplication id and delay.
+type Entry = (
+    String,
+    Attributes,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
 
 /// A request's failure, as SQS answers it.
 struct Failure {
@@ -320,6 +338,137 @@ fn md5_hex(body: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// SQS's digest of message attributes, which the AWS SDKs check: for each attribute in order of its name,
+/// its name, its data type and its value, each as a 4-byte big-endian length and its bytes, with a byte
+/// for how the value is carried, 1 for text, between the type and the value.
+fn attributes_md5(attributes: &Attributes) -> String {
+    fn put(bytes: &mut Vec<u8>, b: &[u8]) {
+        bytes.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(b);
+    }
+    let mut bytes = Vec::new();
+    for (name, (data_type, value)) in attributes {
+        put(&mut bytes, name.as_bytes());
+        put(&mut bytes, data_type.as_bytes());
+        bytes.push(1);
+        put(&mut bytes, value.as_bytes());
+    }
+    Md5::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Attributes as SQS writes them in a receive's answer.
+fn attributes_json(attributes: &Attributes) -> Json {
+    Json::Object(
+        attributes
+            .iter()
+            .map(|(name, (data_type, value))| {
+                (
+                    name.clone(),
+                    json!({"DataType": data_type, "StringValue": value}),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Attributes as an effect line sees them: a `String` as text, a `Number` as an integer.
+fn attributes_val(attributes: &Attributes) -> Val {
+    Val::Object(
+        attributes
+            .iter()
+            .map(|(name, (data_type, value))| {
+                let v = match data_type.as_str() {
+                    "Number" => Val::Int(value.parse().expect("checked when sent")),
+                    _ => Val::Text(value.clone()),
+                };
+                (name.clone(), v)
+            })
+            .collect(),
+    )
+}
+
+/// A send's attributes as SQS's JSON protocol carries them. A `Binary` or custom type, a `Number` that is
+/// not a 64-bit integer, and more than ten attributes are not imitated.
+fn attributes_of(params: &Json) -> Result<Attributes, Failure> {
+    let unsupported = |what: String| Failure {
+        status: 0,
+        code: "",
+        query: "",
+        message: what,
+    };
+    let mut out = Attributes::new();
+    let Some(given) = params.get("MessageAttributes") else {
+        return Ok(out);
+    };
+    let Some(given) = given.as_object() else {
+        return Err(invalid("MessageAttributes must be a map"));
+    };
+    if given.len() > MAX_ATTRIBUTES {
+        return Err(unsupported(format!(
+            "{} message attributes, more than ten",
+            given.len()
+        )));
+    }
+    for (name, attribute) in given {
+        let data_type = text_of(attribute, "DataType").unwrap_or_default();
+        let value = text_of(attribute, "StringValue");
+        match data_type {
+            "String" | "Number" => {}
+            "" => {
+                return Err(invalid(format!(
+                    "The message attribute '{name}' must contain non-empty message attribute type."
+                )));
+            }
+            other => {
+                return Err(unsupported(format!(
+                    "the message attribute `{name}` of type `{other}`"
+                )));
+            }
+        }
+        let Some(value) = value.filter(|v| !v.is_empty()) else {
+            return Err(invalid(format!(
+                "The message attribute '{name}' must contain non-empty message attribute value for message attribute type '{data_type}'."
+            )));
+        };
+        if data_type == "Number" && value.parse::<i64>().is_err() {
+            return Err(unsupported(format!(
+                "the `Number` attribute `{name}` of {value}, which is not a 64-bit integer"
+            )));
+        }
+        out.insert(name.clone(), (data_type.to_string(), value.to_string()));
+    }
+    Ok(out)
+}
+
+/// The attributes of `attributes` a receive asked for by `names`.
+fn asked_for(attributes: &Attributes, names: &[String]) -> Attributes {
+    attributes
+        .iter()
+        .filter(|(name, _)| {
+            names.iter().any(|n| {
+                n == "All"
+                    || n == ".*"
+                    || n == *name
+                    || n
+                        .strip_suffix(".*")
+                        .is_some_and(|prefix| name.starts_with(&format!("{prefix}.")))
+            })
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// How much of a message's size its attributes take: their names, types and values.
+fn attributes_size(attributes: &Attributes) -> usize {
+    attributes
+        .iter()
+        .map(|(name, (data_type, value))| name.len() + data_type.len() + value.len())
+        .sum()
 }
 
 fn answer(status: u16, body: &Json) -> Answer {
@@ -423,12 +572,13 @@ impl State {
         &mut self,
         queue: &str,
         body: String,
+        attributes: Attributes,
         group: Option<String>,
         deduplication: Option<String>,
         delay: Option<i64>,
     ) -> Result<usize, Failure> {
         let q = &self.queues[queue];
-        if body.len() > q.maximum_message_size {
+        if body.len() + attributes_size(&attributes) > q.maximum_message_size {
             return Err(invalid(format!(
                 "One or more parameters are invalid. Reason: Message must be shorter than {} bytes.",
                 q.maximum_message_size
@@ -477,6 +627,7 @@ impl State {
         self.messages.push(Message {
             queue: queue.to_string(),
             body,
+            attributes,
             group,
             deduplication,
             sequence: self.sequence,
@@ -498,22 +649,35 @@ impl State {
         Ok(index)
     }
 
-    /// The answer to a send of `body`, which message `index` holds, or which it duplicates. The checksum is
-    /// of the body sent, which the sender checks.
-    fn sent(&self, index: usize, body: &str) -> Json {
+    /// The answer to a send of `body` with `attributes`, which message `index` holds, or which it
+    /// duplicates. The checksums are of what was sent, which the sender checks.
+    fn sent(&self, index: usize, body: &str, attributes: &Attributes) -> Json {
         let m = &self.messages[index];
         let mut out = json!({
             "MessageId": m.message_id(index),
             "MD5OfMessageBody": md5_hex(body),
         });
+        if !attributes.is_empty() {
+            out["MD5OfMessageAttributes"] = json!(attributes_md5(attributes));
+        }
         if self.queues[&m.queue].fifo {
             out["SequenceNumber"] = json!(format!("{:020}", m.sequence));
         }
         out
     }
 
-    fn observe(&mut self, queue: &str, body: &str, group: Option<&str>, dedup: Option<&str>) {
-        let mut fields = vec![("body".to_string(), Val::from_body(body))];
+    fn observe(
+        &mut self,
+        queue: &str,
+        body: &str,
+        attributes: &Attributes,
+        group: Option<&str>,
+        dedup: Option<&str>,
+    ) {
+        let mut fields = vec![
+            ("body".to_string(), Val::from_body(body)),
+            ("attributes".to_string(), attributes_val(attributes)),
+        ];
         if let Some(g) = group {
             fields.push(("group".into(), Val::Text(g.into())));
         }
@@ -527,18 +691,17 @@ impl State {
         });
     }
 
-    /// One entry of a send: its body, group, deduplication id and delay.
+    /// One entry of a send: its body, attributes, group, deduplication id and delay.
     fn entry(params: &Json) -> Result<Entry, Failure> {
-        if params.get("MessageAttributes").is_some()
-            || params.get("MessageSystemAttributes").is_some()
-        {
+        if params.get("MessageSystemAttributes").is_some() {
             return Err(Failure {
                 status: 0,
                 code: "",
                 query: "",
-                message: "message attributes".into(),
+                message: "message system attributes".into(),
             });
         }
+        let attributes = attributes_of(params)?;
         let body = text_of(params, "MessageBody")
             .ok_or_else(|| Failure {
                 status: 400,
@@ -553,6 +716,7 @@ impl State {
         }
         Ok((
             body,
+            attributes,
             text_of(params, "MessageGroupId").map(String::from),
             text_of(params, "MessageDeduplicationId").map(String::from),
             delay.map(|d| d * 1000),
@@ -613,6 +777,11 @@ impl State {
             if !attributes.is_empty() {
                 message["Attributes"] = Json::Object(attributes);
             }
+            let asked = asked_for(&m.attributes, &held.message_attributes);
+            if !asked.is_empty() {
+                message["MD5OfMessageAttributes"] = json!(attributes_md5(&asked));
+                message["MessageAttributes"] = attributes_json(&asked);
+            }
             out.push(message);
         }
         if out.is_empty() {
@@ -643,6 +812,13 @@ impl State {
                 attributes.extend(names.iter().filter_map(|n| n.as_str().map(String::from)));
             }
         }
+        let message_attributes: Vec<String> = match params.get("MessageAttributeNames") {
+            Some(Json::Array(names)) => names
+                .iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect(),
+            _ => Vec::new(),
+        };
         let q = self.queues.get_mut(&queue).expect("a queue");
         let held = Held {
             id,
@@ -651,6 +827,7 @@ impl State {
             until: self.now + wait.map_or(q.receive_wait, |w| w * 1000),
             visibility,
             attributes,
+            message_attributes,
         };
         if !q.pending.is_empty() {
             let given: Vec<usize> = q.pending.drain(..held.max.min(q.pending.len())).collect();
@@ -813,18 +990,18 @@ impl State {
             }
             "SendMessage" => {
                 let queue = self.queue_of(params)?;
-                let (body, group, dedup, delay) = State::entry(params)?;
-                self.observe(&queue, &body, group.as_deref(), dedup.as_deref());
-                let i = self.accept(&queue, body.clone(), group, dedup, delay)?;
-                ok(self.sent(i, &body))
+                let (body, attributes, group, dedup, delay) = State::entry(params)?;
+                self.observe(&queue, &body, &attributes, group.as_deref(), dedup.as_deref());
+                let i = self.accept(&queue, body.clone(), attributes.clone(), group, dedup, delay)?;
+                ok(self.sent(i, &body, &attributes))
             }
             "SendMessageBatch" => {
                 let queue = self.queue_of(params)?;
                 let out = self.batch(params, |s, entry| {
-                    let (body, group, dedup, delay) = State::entry(entry)?;
-                    s.observe(&queue, &body, group.as_deref(), dedup.as_deref());
-                    let i = s.accept(&queue, body.clone(), group, dedup, delay)?;
-                    Ok(s.sent(i, &body))
+                    let (body, attributes, group, dedup, delay) = State::entry(entry)?;
+                    s.observe(&queue, &body, &attributes, group.as_deref(), dedup.as_deref());
+                    let i = s.accept(&queue, body.clone(), attributes.clone(), group, dedup, delay)?;
+                    Ok(s.sent(i, &body, &attributes))
                 })?;
                 ok(out)
             }
@@ -1020,8 +1197,35 @@ impl Instance for State {
                 };
                 let group = text("group")?;
                 let dedup = text("deduplication")?;
+                let attributes = match arg("attributes") {
+                    None => Attributes::new(),
+                    Some(Val::Object(fields)) => fields
+                        .iter()
+                        .map(|(name, v)| match v {
+                            Val::Text(t) if t.is_empty() => Err(Refusal::Mistake(format!(
+                                "SQS refuses the attribute `{name}`: its value is empty"
+                            ))),
+                            Val::Text(t) => Ok((name.clone(), ("String".to_string(), t.clone()))),
+                            Val::Int(n) => Ok((name.clone(), ("Number".to_string(), n.to_string()))),
+                            other => Err(Refusal::Mistake(format!(
+                                "the attribute `{name}` is text or an integer, but this is {other:?}"
+                            ))),
+                        })
+                        .collect::<Result<_, _>>()?,
+                    Some(other) => {
+                        return Err(Refusal::Mistake(format!(
+                            "`attributes` is an object of text and integers, but this is {other:?}"
+                        )));
+                    }
+                };
+                if attributes.len() > MAX_ATTRIBUTES {
+                    return Err(Refusal::Mistake(format!(
+                        "SQS takes at most ten attributes on a message, not {}",
+                        attributes.len()
+                    )));
+                }
                 let index = self
-                    .accept(resource, body, group, dedup, None)
+                    .accept(resource, body, attributes, group, dedup, None)
                     .map_err(|f| {
                         // A body SQS cannot carry is refused whoever sends it; anything else is about how
                         // the queue is used.
@@ -1430,5 +1634,167 @@ mod tests {
         let due = s.advance(20_000, &mut WellBehaved);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].1.body, b"{}");
+    }
+
+    #[test]
+    fn the_digest_of_attributes_is_sqs_s() {
+        // As moto's tests have it from SQS.
+        let attributes = Attributes::from([(
+            "timestamp".to_string(),
+            ("Number".to_string(), "1493147359900".to_string()),
+        )]);
+        assert_eq!(
+            attributes_md5(&attributes),
+            "235c5c510d26fb653d073faed50ae77c"
+        );
+    }
+
+    #[test]
+    fn attributes_are_kept_observed_and_given_to_a_receive_that_asks_for_them() {
+        let mut s = queues();
+        let sent = body(&call(
+            &mut s,
+            1,
+            "SendMessage",
+            json!({
+                "QueueUrl": ORDERS,
+                "MessageBody": "a",
+                "MessageAttributes": {
+                    "taskName": {"DataType": "String", "StringValue": "Approve"},
+                    "attempt": {"DataType": "Number", "StringValue": "2"},
+                },
+            }),
+        ));
+        let attributes = Attributes::from([
+            ("attempt".to_string(), ("Number".to_string(), "2".to_string())),
+            (
+                "taskName".to_string(),
+                ("String".to_string(), "Approve".to_string()),
+            ),
+        ]);
+        assert_eq!(sent["MD5OfMessageAttributes"], attributes_md5(&attributes));
+        let observed = s.observations();
+        assert_eq!(
+            observed[0].fields[1],
+            (
+                "attributes".to_string(),
+                Val::Object(BTreeMap::from([
+                    ("attempt".to_string(), Val::Int(2)),
+                    ("taskName".to_string(), Val::Text("Approve".into())),
+                ]))
+            )
+        );
+        for (names, expected) in [
+            (json!(["All"]), vec!["attempt", "taskName"]),
+            (json!(["taskName"]), vec!["taskName"]),
+            (json!([]), vec![]),
+        ] {
+            let mut s = s.clone_box();
+            call(
+                &mut s,
+                2,
+                "ReceiveMessage",
+                json!({"QueueUrl": ORDERS, "WaitTimeSeconds": 20, "MessageAttributeNames": names}),
+            );
+            let done = s
+                .perform(0, "deliver", "orders", &[], &mut WellBehaved)
+                .unwrap();
+            let got: Json = serde_json::from_slice(&done.answers[0].1.body).unwrap();
+            let message = &got["Messages"][0];
+            let keys: Vec<&str> = message["MessageAttributes"]
+                .as_object()
+                .map(|o| o.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(keys, expected, "{names}");
+            if expected.is_empty() {
+                assert!(message.get("MD5OfMessageAttributes").is_none());
+            } else {
+                assert_eq!(message["MessageAttributes"]["taskName"]["DataType"], "String");
+                assert_eq!(
+                    message["MD5OfMessageAttributes"],
+                    attributes_md5(&asked_for(&attributes, &[names[0].as_str().unwrap().into()]))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn attributes_beyond_strings_and_integers_are_not_imitated() {
+        let mut s = queues();
+        for attribute in [
+            json!({"DataType": "Binary", "BinaryValue": "AA=="}),
+            json!({"DataType": "String.json", "StringValue": "{}"}),
+            json!({"DataType": "Number", "StringValue": "1.5"}),
+        ] {
+            let got = call(
+                &mut s,
+                1,
+                "SendMessage",
+                json!({"QueueUrl": ORDERS, "MessageBody": "a", "MessageAttributes": {"x": attribute}}),
+            );
+            assert!(matches!(got, Handled::Unsupported(_)), "{attribute}: {got:?}");
+        }
+        let empty = body(&call(
+            &mut s,
+            1,
+            "SendMessage",
+            json!({
+                "QueueUrl": ORDERS,
+                "MessageBody": "a",
+                "MessageAttributes": {"x": {"DataType": "String", "StringValue": ""}},
+            }),
+        ));
+        assert_eq!(empty["__type"], "com.amazonaws.sqs#InvalidParameterValue");
+    }
+
+    #[test]
+    fn a_send_by_the_specification_gives_text_and_integers_as_attributes() {
+        let mut s = queues();
+        let attributes = Val::Object(BTreeMap::from([
+            ("taskName".to_string(), Val::Text("Approve".into())),
+            ("attempt".to_string(), Val::Int(2)),
+        ]));
+        s.perform(
+            0,
+            "send",
+            "orders",
+            &[
+                ("body".into(), Val::Text("a".into())),
+                ("attributes".into(), attributes),
+            ],
+            &mut WellBehaved,
+        )
+        .unwrap();
+        call(
+            &mut s,
+            1,
+            "ReceiveMessage",
+            json!({"QueueUrl": ORDERS, "WaitTimeSeconds": 20, "MessageAttributeNames": [".*"]}),
+        );
+        let done = s
+            .perform(0, "deliver", "orders", &[], &mut WellBehaved)
+            .unwrap();
+        let got: Json = serde_json::from_slice(&done.answers[0].1.body).unwrap();
+        assert_eq!(
+            got["Messages"][0]["MessageAttributes"],
+            json!({
+                "attempt": {"DataType": "Number", "StringValue": "2"},
+                "taskName": {"DataType": "String", "StringValue": "Approve"},
+            })
+        );
+        let bad = s.perform(
+            0,
+            "send",
+            "orders",
+            &[
+                ("body".into(), Val::Text("a".into())),
+                (
+                    "attributes".into(),
+                    Val::Object(BTreeMap::from([("x".to_string(), Val::Bool(true))])),
+                ),
+            ],
+            &mut WellBehaved,
+        );
+        assert!(matches!(bad, Err(Refusal::Mistake(_))), "{bad:?}");
     }
 }

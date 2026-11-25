@@ -88,8 +88,9 @@ do sqs send new t to sqs.core_tasks with
 ### Rules
 
 - **`attributes <object>`** on `do sqs send` gives the message its attributes: each field is one, text as
-  a `String` and an integer as a `Number`. Any other value is a mistake that `pbt check` reports. Without
-  the field the message has none.
+  a `String` and an integer as a `Number`. Any other value, or empty text, is a mistake in the
+  specification, reported when the send is performed, since its values are not known before. Without the
+  field the message has none.
 - **`attributes <pattern>`** on `expect sqs send` matches the attributes of the message the call sent, as
   an object pattern matches an object: exactly the attributes it names unless it ends with `...`; a value,
   or `any <name>`, for each. A `String` attribute is text and a `Number` an integer, so `"5"` does not
