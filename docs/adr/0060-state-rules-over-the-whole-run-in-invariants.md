@@ -5,6 +5,7 @@
 - **Deciders:** project owner
 - **Related:** [0019](0019-check-invariants-after-every-action.md),
   [0028](0028-generate-structured-and-invalid-input.md), [0034](0034-graphql-subscriptions-in-the-dsl.md),
+  [0040](0040-make-the-dsl-s-syntax-consistent.md),
   [0052](0052-expect-what-must-happen-later-with-eventually.md),
   [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md),
   [0059](0059-keep-one-model-per-service-and-choose-per-run-how-each-runs.md); open question "Rules over
@@ -33,9 +34,11 @@ What exists to build on:
   after every action. ADR 0019 left room for more: "for now that is a list of conditions on the model".
 - **`eventually`** (ADR 0052): an effect line in an action that must be met at that step or a later one,
   by the time the test case has settled, seeing the state as it is after the action.
-- **An `expect` line at the top level**, which every response must meet (ADR 0028, 8a), decided but not
-  implemented: no specification uses one, and `language.md` says an `expect` line stands only in an
-  action.
+- **No rule over every response.** ADR 0028 added an `expect` line outside every action, which every
+  response had to meet. ADR 0040 removed it as a second way to state an expectation (its 11c): an
+  `expect` line stands only in an action, and "a rule over every response waits for invariants that can
+  say 'always' or 'never'". A GraphQL specification that must not answer with a `5xx` states the status
+  in every response line until then.
 
 The open question names three extensions, which can be decided separately: **observations** (conditions
 on what the service did, not only on the model), **scope** (a rule that holds from some point on), and
@@ -79,9 +82,10 @@ nested temporal operators would cost the readability the extension is for.
      make it allowed. An invariant states the rule a second time, independently, and in one place.
    - (b) They account for effects too, so an action need not state what an invariant does. Splits what a
      request does between two places, which the rule on effects exists to avoid.
-6. **ADR 0028's top-level `expect` line.**
-   - (a) **It becomes an `expect` line in an invariant**, the one form for a rule over every response.
-   - (b) Both: a line at the top level, and lines in invariants.
+6. **The rule over every response that ADR 0040 deferred.**
+   - (a) **An `expect` line in an invariant**, the form ADR 0040 waited for. An `expect` line still
+     stands only in an action or an invariant, never at the top level.
+   - (b) An `expect` line at the top level again, beside invariants. Reverses ADR 0040's 11c for no gain.
 7. **Invariants of a specification imitated as a dependency** (ADR 0031), whose observations are what the
    imitation sends. Constraining an imitation's choices by them is a separate question.
 
@@ -113,8 +117,8 @@ invariants of an imitated specification (7) stay open.
 - **A failure is an `invariant` violation** naming the invariant and its line, the step that applied an
   `after`'s action, and the step whose observation broke it or, for an `eventually` line, "owed since
   step N". Its check is named after the invariant, so that shrinking keeps it however it was revealed.
-- **ADR 0028's top-level `expect` line is not added.** A rule over every response is an `expect` line in
-  an invariant. This amends ADR 0028.
+- **A rule over every response is an `expect` line in an invariant**, as ADR 0040 left it to be. An
+  `expect` line stands in an action or in an invariant; `pbt check` still reports one at the top level.
 
 ### The rules above, in the proposed syntax
 
