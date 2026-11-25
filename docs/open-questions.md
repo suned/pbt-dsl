@@ -281,6 +281,11 @@ starting points, not recommendations.
   adds two more dependent steps (a buy fills, its event is delivered) before the grant is read again: even
   in a copy without the other signups, and without the KYC approvals that pay nothing, that read was not
   reached in 500 test cases of up to 40 steps with one seed, and was reached in test case 248 with another.
+  What a run reached ([ADR 0056](adr/0056-report-which-rules-a-run-reached.md)) measures it: in 200 test
+  cases of the whole specification, a link was shared in 12, someone signed up through one in 4, against
+  149 for a signup without a link, and a referral was recorded in none, so no rule after it was applied.
+  Each step needs the one before it (a token to share with, a link to sign up through), and actions with
+  no such need are chosen as often.
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
