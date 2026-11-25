@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 
 use crate::choices::{Choices, Record};
-use crate::rng::case_seed;
+use crate::rng::{Rng, case_seed};
+
+/// Mixed into a test case's seed for the choice of whether, and on which, it builds (ADR 0057).
+const BUILDING: u64 = 0x6275_696c_6469_6e67;
 
 /// The kinds of violation a run can report (ADR 0004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -109,10 +112,41 @@ pub enum RunResult {
 
 /// Runs random test cases until one fails or the budget is spent, then shrinks and confirms the failure.
 pub fn run(config: &Config, test: impl FnMut(&mut Choices) -> Outcome) -> RunResult {
+    run_building(config, test, || false)
+}
+
+/// [`run`], building on test cases that reached something new (ADR 0057): after a test case that passes,
+/// `reached_new` says whether it reached something no earlier one did, and if so its choices are kept.
+/// Half of the test cases after the first one kept start by replaying one of them, picked uniformly, and
+/// go on at random.
+pub fn run_building(
+    config: &Config,
+    test: impl FnMut(&mut Choices) -> Outcome,
+    mut reached_new: impl FnMut() -> bool,
+) -> RunResult {
     let mut exec = Executor::new(test);
+    let mut kept: Vec<Vec<u64>> = Vec::new();
     for case in 0..config.max_cases {
-        let mut choices = Choices::random(case_seed(config.seed, case as u64));
-        let Outcome::Fail(violation) = (exec.test)(&mut choices) else {
+        let seed = case_seed(config.seed, case as u64);
+        // A stream of its own, so that a test case that starts afresh draws what it did before this.
+        let mut building = Rng::new(seed ^ BUILDING);
+        let mut choices = if !kept.is_empty() && building.up_to(1) == 1 {
+            Choices::extend(&kept[building.up_to(kept.len() as u64 - 1) as usize], seed)
+        } else {
+            Choices::random(seed)
+        };
+        let outcome = (exec.test)(&mut choices);
+        if outcome == Outcome::Pass && reached_new() {
+            let stopped = choices.stopped;
+            let mut drawn = choices.into_record().drawn;
+            // Without the choice that ended it, so that a test case built on it goes on.
+            if stopped {
+                drawn.pop();
+            }
+            kept.push(drawn);
+            continue;
+        }
+        let Outcome::Fail(violation) = outcome else {
             continue;
         };
         let accepted = shrink(

@@ -2,7 +2,8 @@
 //!
 //! A test case is fully described by the sequence of choices it drew. In random mode the choices come from
 //! a seeded generator. In replay mode they come from a recorded sequence: past its end every choice is 0,
-//! and a recorded value above the requested bound is clamped to it. Either way, the choices actually drawn
+//! and a recorded value above the requested bound is clamped to it. A test case that builds on another
+//! replays that one's choices, then draws at random (ADR 0057). Either way, the choices actually drawn
 //! are recorded, along with spans that mark structural units such as one command or one string.
 
 use crate::rng::Rng;
@@ -34,6 +35,8 @@ pub struct Record {
 enum Source {
     Random(Rng),
     Replay(Vec<u64>),
+    /// Replays the recorded choices, then draws at random.
+    Extend(Vec<u64>, Rng),
 }
 
 #[derive(Debug)]
@@ -41,11 +44,18 @@ pub struct Choices {
     source: Source,
     record: Record,
     open: Vec<usize>,
+    /// Whether the test case ended by choosing to stop, rather than at its limit or with nothing to do.
+    pub(crate) stopped: bool,
 }
 
 impl Choices {
     pub fn random(seed: u64) -> Self {
         Self::with_source(Source::Random(Rng::new(seed)))
+    }
+
+    /// Replays `prefix`, an earlier test case's choices, then draws at random from `seed` (ADR 0057).
+    pub fn extend(prefix: &[u64], seed: u64) -> Self {
+        Self::with_source(Source::Extend(prefix.to_vec(), Rng::new(seed)))
     }
 
     pub fn replay(choices: &[u64]) -> Self {
@@ -57,20 +67,44 @@ impl Choices {
             source,
             record: Record::default(),
             open: Vec::new(),
+            stopped: false,
         }
     }
 
     /// Draws a value in `[0, bound]`. Generators must map 0 to their simplest value.
     pub fn draw(&mut self, bound: u64) -> u64 {
+        self.draw_among(bound, &[])
+    }
+
+    /// Draws a value in `[0, bound]`, one of `among` when it is drawn at random and `among` is not empty. A
+    /// replayed choice is the recorded one, whatever `among` holds, so a value means the same either way
+    /// (ADR 0057).
+    pub fn draw_among(&mut self, bound: u64, among: &[u64]) -> u64 {
+        let i = self.record.drawn.len();
+        let random = |rng: &mut Rng| match among {
+            [] => rng.up_to(bound),
+            _ => among[rng.up_to(among.len() as u64 - 1) as usize].min(bound),
+        };
         let value = match &mut self.source {
-            Source::Random(rng) => rng.up_to(bound),
-            Source::Replay(choices) => {
-                let i = self.record.drawn.len();
-                choices.get(i).copied().unwrap_or(0).min(bound)
-            }
+            Source::Random(rng) => random(rng),
+            Source::Replay(choices) => choices.get(i).copied().unwrap_or(0).min(bound),
+            Source::Extend(prefix, rng) => match prefix.get(i) {
+                Some(&v) => v.min(bound),
+                None => random(rng),
+            },
         };
         self.record.drawn.push(value);
         value
+    }
+
+    /// Whether the next choice is drawn at random, rather than read from a record: a replay never is, and a
+    /// test case that builds on another is once it has replayed that one's choices.
+    pub fn generating(&self) -> bool {
+        match &self.source {
+            Source::Random(_) => true,
+            Source::Replay(_) => false,
+            Source::Extend(prefix, _) => self.record.drawn.len() >= prefix.len(),
+        }
     }
 
     /// Runs `f` inside a span, so that the shrinker can delete everything it drew at once.

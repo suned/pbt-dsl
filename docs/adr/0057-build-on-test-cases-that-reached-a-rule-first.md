@@ -52,6 +52,39 @@ a later one can start with an earlier one's and go on from where it ended. It is
 touching shrinking: a choice is recorded as the action it chose, and replaying it reads the record back,
 whatever made the generator pick it.
 
+### Measured with the implementation
+
+With 1b, 2d and 3b implemented, at the usual limit of 20 steps, on the referral specification (seed 7, 200
+test cases), and with only 2d and 3b, drawing as today:
+
+| | Signed up through a link | Recorded a referral | Paid it | Found it paid already |
+|---|---|---|---|---|
+| 2d and 3b, drawing as today | 28 | 0 | 0 | 0 |
+| 1b, 2d and 3b | 44 | 8 | 3 | 2 |
+
+Building on test cases needs the fairer draw there: with today's, the turns of the signups through a link
+still go to the signup without one, and what is kept is mostly signups that lead nowhere.
+
+On the corpus, `crates/pbt-dsl/tests/detection.rs` (100 seeds of `kv-store` and `accounts`) finds every bug
+as before, with medians within noise (the slowest, `exact-withdraw`, 73 test cases before and 83 after;
+`self-transfer` 60 and 41), every bug shrunk to its minimal case, and somewhat more shrink attempts. The
+acceptance tests changed in three places, and two tests of the interpreter in one:
+
+- `rooms`' `double-delivery`, rare to begin with, is found less often. Over seeds 0 to 5, within 500 test
+  cases: 4 of 6 today, 1 of 6 with 1b alone, 5 of 6 with 2d alone, 2 of 6 with both. Its minimal case
+  starts with `create_room`, which today's draw favours: `unsubscribe`, declared last, is not ready until
+  someone subscribes, and its turns go round to the first action. 1b takes that away; 2d alone helps.
+- `fulfilment`'s `cancel-before-place` is found sooner, after 17 test cases, as the shipment a cancelled
+  order's placement sends (`effect`) rather than as the order's status read later (`response`), which
+  the manifest records.
+- `shop`'s `exact-balance-declined` stops shrinking at a price and balance of 2 rather than 1, the stall the
+  open question "Shrinking a threshold over a sum" describes for this bug.
+- The two tests of the interpreter shrink to other cases of the same size.
+
+So the two parts pull apart on the corpus: building on test cases costs nothing there, and the fairer draw
+costs `rooms` a bug that an accident of declaration order was finding. On the referral specification each
+needs the other.
+
 ## Options considered
 
 1. **The hidden weight.**
@@ -81,7 +114,9 @@ whatever made the generator pick it.
 
 ## Decision
 
-1b, 2d and 3b. Weights in the specification stay open; the run's own counts decide first.
+1b, 2d and 3b, if the cost to `rooms` above is accepted; otherwise 2d and 3b alone, which costs the
+corpus nothing but leaves the referral specification where it was. Weights in the specification stay
+open; the run's own counts decide first.
 
 ### Rules
 
@@ -102,9 +137,12 @@ whatever made the generator pick it.
   before. The referral specification recorded and paid referrals for the first time without weights or
   copies broken on purpose.
 - The order actions are declared in no longer weighs on how often they are drawn.
-- A run spends half its test cases going on from earlier ones rather than starting afresh, so a bug near
-  the start of a test case may take a little longer to find. The corpus's acceptance tests measure this
-  before it is accepted.
+- A run spends half its test cases going on from earlier ones rather than starting afresh. On the corpus
+  that cost nothing measurable (above).
+- With 1b, `rooms`' `double-delivery` is found on fewer seeds, `fulfilment`'s manifest records
+  `cancel-before-place` as `effect`, and `shop`'s `exact-balance-declined` is checked without comparing
+  its size with the minimal case, as the open question on shrinking a threshold over a sum already
+  explains.
 - Failures found by building on test cases are longer before shrinking, and shrinking takes longer.
 - The rest of the journey, reading the grant after it was paid, was still not reached in that run, and a
   delivery still picks uniformly among everything sent. Whether picks should favour what was made last,
