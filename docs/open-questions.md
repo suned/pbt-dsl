@@ -93,13 +93,26 @@ starting points, not recommendations.
   - **taking** the settings from the plan instead of stating them, which removes them from the
     specification a reviewer reads.
 
-  Applying Terraform to an imitation instead of an emulator is not realistic: its provider calls many more
-  describe, list and tag operations than an imitation implements. Undecided: which of these, and when;
-  whether checking or taking is the goal; and how much of a module a local AWS must accept, since a module
-  that also creates networks, certificates and DNS, or reads data sources from real accounts, must be split
-  or targeted. Terraform has been under the Business Source License since 1.6; OpenTofu reads the same
-  modules, and is the one to ship or download if the framework ever does. Joins the question on topology,
-  which already asks whether configuration comes from the deployment description.
+  The direction the project owner prefers for the long term is a fourth way: **applying Terraform to the
+  framework's own infrastructure**, the imitations included, so that `apply` creates the queues, rules,
+  targets, routes, authorizers, user pools and event sources that `dependency` and `platform` blocks
+  state by hand today, and the specification no longer states them. Its cost is a control plane in every
+  imitation, answering what the AWS provider calls and reads back, or a plan never settles: describe,
+  list and tag operations beside the create ones (SQS's `CreateQueue` and `GetQueueAttributes`,
+  EventBridge's `PutRule` and `PutTargets`, API Gateway's resources, methods and deployments, Cognito's
+  `CreateUserPool` and `DescribeUserPoolClient`), and Lambda's and IAM's, which every function's module
+  touches although the framework runs functions itself. Infrastructure run from an image, such as DynamoDB
+  Local, already accepts its provider's calls. Until then, drift between a specification and its
+  Terraform is accepted, as in the first specification of a real project's services.
+
+  Undecided: which of these, and when; whether checking or taking is the goal; which part of each
+  imitation's control plane is enough for the provider's modules in real use; how a function's
+  `aws_lambda_function`, packaged as an archive, maps onto a `service` on `lambda`; and how much of a
+  module a local AWS must accept, since a module that also creates networks, certificates and DNS, reads
+  remote state or data sources from real accounts, must be split or targeted. Terraform has been under the
+  Business Source License since 1.6; OpenTofu reads the same modules, and is the one to ship or download
+  if the framework ever does. Joins the question on topology, which already asks whether configuration
+  comes from the deployment description.
 - **Events the infrastructure makes on the clock.** [ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)
   imitates EventBridge's rules and Lambda's asynchronous invocation for events that a service or the
   specification puts. Scheduled rules (`rate(…)`, `cron(…)`) and EventBridge Scheduler make events by
@@ -121,6 +134,14 @@ starting points, not recommendations.
   Cognito user pools: tokens from signing in, forged tokens with one defect each chosen and shrunk, and
   the keys served at AWS's own `https://` issuer. Other identity providers (Auth0, Keycloak, Entra ID)
   stay open.
+- **Credentials of a function and of infrastructure run from an image.** The Lambda platform gives every
+  function fixed credentials of its own ([ADR 0043](adr/0043-run-every-service-on-a-platform-and-add-aws-lambda.md)),
+  and a setup program uses whatever its environment has. DynamoDB Local keeps a separate database for each
+  access key and region unless it is started with `-sharedDb`, so a function finds none of the tables the
+  setup created, and fails on every write, which the report shows only as a message not deleted. A
+  service on `server` sets its own key and does not meet this, as `notes` does not. Undecided: whether the
+  framework gives functions and setups the same credentials, says so in `language.md`, or leaves it to
+  each specification's `command`; and which other emulators scope their data by credentials.
 
 ## PBT runtime
 
@@ -218,7 +239,10 @@ starting points, not recommendations.
   handle. Deleting a step changes which events are routed together and which handle a delivery picks, so
   the shrinker can stop at a local minimum: `loyalty`'s `count-not-set` is sometimes shrunk to six steps
   where four suffice, with a carrier's event delivered in a batch with others rather than alone and twice,
-  and `award-per-delivery` to nine where seven suffice.
+  and `award-per-delivery` to nine where seven suffice. A specification of a real system's referral
+  payout, whose failing journey takes nine steps, was shrunk to seventeen, with an event delivered together
+  with another and once twice, and with four registrations of a person already registered, which change
+  nothing and route nothing; why those were not deleted was not investigated.
   Undecided: whether routing's choices should be drawn per event rather than per step, and whether a
   delivery should name what it picks by something more stable than its position among those ready.
 
@@ -248,7 +272,15 @@ starting points, not recommendations.
   settles structured data, fixed sets of values, optional fields, lengths, invalid inputs and a rule over
   every response. Still open: weights on alternatives, and a specification asking for boundary values
   itself rather than the framework favouring them (ADR 0018). Swarm testing was measured and not adopted
-  for now (ADR 0018).
+  for now (ADR 0018). A specification of a real system's referral journey shows the cost: the journey is
+  eight dependent steps (two people register, one signs in and shares a link, the other signs up through it
+  and signs in, the signup is delivered, the grant is read). With four other kinds of signup beside the
+  one through a link, it was not reached in 400 test cases of up to 40 steps, even with two people instead
+  of three; a copy without the other four reached it in test case 130. Splitting an action so that the case
+  that matters is an action of its own, and cutting the people, were the only levers. Paying the referral
+  adds two more dependent steps (a buy fills, its event is delivered) before the grant is read again: even
+  in a copy without the other signups, and without the KYC approvals that pay nothing, that read was not
+  reached in 500 test cases of up to 40 steps with one seed, and was reached in test case 248 with another.
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
@@ -488,6 +520,44 @@ starting points, not recommendations.
   changes depend on time or on each other, such as a broker that fills an order in parts, cannot decide
   them up front. Options: a `do` line naming the dependency itself; a request by another party to the
   dependency's API, as `do sqs send` plays another producer; or a declaration of its own beside `action`.
+- **Traffic through infrastructure between services.** [ADR 0041](adr/0041-run-several-services-together.md)
+  carries HTTP between the services of a specification without a line for it, but what one service sends
+  another through imitated infrastructure is still the specification's to drive: each hop is a `do sqs
+  deliver` or `do eventbridge deliver` action with a handle kept in the model, and each put or send a
+  service makes is an effect line. A system whose services talk through queues and buses, such as an
+  event-driven backend where a signup event reaches one service through an EventBridge rule and an SQS
+  queue and that service then calls another, which queues work for itself twice more, needs an action per
+  hop and a line per message, and so states how the work is split between services, which ADR 0041
+  rejects. [ADR 0052](adr/0052-expect-what-must-happen-later-with-eventually.md)'s `eventually` lets a
+  line be met after later steps, but not left out, and its settling delivers only what a dependency
+  imitated from its specification owes. Steps discussed, cheapest first:
+  - **the boundary from what is declared**: a message a service of the specification sends, and that
+    reaches a consumer of the specification (an `event_source`, or a target that names a function or a
+    queue with one), is internal. What the specification puts in with a `do` line stays a stimulus, and
+    its delivery an action, as today, whatever queue it is in; what a service sends that reaches no
+    consumer of the specification leaves the system, and stays an effect line. Nothing new is written; a
+    marker of its own would be a third way to say what `event_source` says;
+  - **delivery within the step**: pbt delivers to internal consumers as part of the step, which lasts
+    until the system is quiet, as for HTTP between services. Redelivery, order, batches and new execution
+    environments stay choices, replayed and shrunk, and a report lists the deliveries under the step;
+    sends and puts that reach only internal consumers are not effects. A chain becomes one action, with
+    its boundary effects and its `afterwards` lines, but nothing interleaves with it;
+  - **delivery held past step boundaries**: pbt delivers an internal message at a step boundary it
+    chooses, shrinking towards at once, as it sends a dependency's webhooks
+    ([ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)), and settling delivers what is still held.
+    This brings back the interleavings, such as a read before the chain has run;
+  - **where held work lands in the model**: a block on the line that caused it, applied when the delivery
+    happens, as ADR 0052's block after an `eventually … from` line is; or reads that accept the state
+    before or after, as ADR 0031's alternative outcomes `{ … } or { … }`, checked strictly once settled
+    ([ADR 0027](adr/0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md)).
+
+  Undecided: which of these, and whether the first two are one record; whether a specification may still
+  drive an internal queue's deliveries itself (pbt deciding everything says not); and a delayed message,
+  which waits on the service's clock, since settling does not move it, and should be told apart from a
+  system that is not quiet. Messages the specification sends itself, as in `fulfilment`, `notices`,
+  `referrals` and `loyalty`, keep their deliveries; what changes there is only a message one of their
+  services sends to another, such as `loyalty`'s events from orders. A specification of a real system's referral journey across several services is to show how much
+  of it is plumbing before a record is written.
 
 ## Protocol adapters
 
@@ -576,7 +646,15 @@ starting points, not recommendations.
   whether there are machine-readable formats for CI.
 - **Logs of the services.** With several services and dependencies in a test case, a failure is hard to
   explain from requests and responses alone. Whether the report includes each service's output for the
-  shrunk case, and how it is attributed to steps.
+  shrunk case, and how it is attributed to steps. In a specification of a real system, a function that
+  could not reach its tables was reported only as a message it did not delete; whatever it logged, the
+  report did not show, and the cause had to be found by reading its code.
+- **What a run reached.** A run that passes says nothing of which rules its test cases met, so a rule that
+  is never reached looks the same as one that holds. Against a real system, the only way to tell was to
+  run copies of the specification with one deliberate mistake each and see which failed. Undecided:
+  whether `pbt run` reports, for each action, how often each rule applied, and the rules and effect lines
+  no test case reached; whether a specification can say that a rule must be reached, failing the run
+  otherwise; and how this meets the run-time report the question on exhaustiveness checking names.
 - **Stepping through a test case.** [ADR 0046](adr/0046-draw-the-system-a-specification-describes-as-an-interactive-page.md)
   draws the system a specification describes. The same page could play back a test case, usually a shrunk
   failure, step by step, showing at each step what every service and imitation received, answered and

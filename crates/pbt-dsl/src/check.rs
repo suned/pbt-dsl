@@ -4408,6 +4408,30 @@ impl Checker {
         }
     }
 
+    /// Checks a field of an effect line about an imitated dependency, of the imitation's type `ty`, named
+    /// `what`. Its fields are patterns, as every effect line's are (ADR 0038, 0040, 0053): `any`, which binds
+    /// for the rule, a JSON pattern for a body or a JSON value, text with `{any …}`, or the value it must have.
+    fn imitation_pattern(
+        &mut self,
+        ty: pbt_imitation::Type,
+        e: &Expr,
+        scope: &Scope,
+        bound: &mut Vec<(String, Ty, Span)>,
+        what: &str,
+    ) {
+        use pbt_imitation::Type;
+        match &e.kind {
+            ExprKind::Any(..) => self.json(e, scope, Some(bound)),
+            _ if matches!(ty, Type::Body | Type::Json) && is_json(e) => {
+                self.json(e, scope, Some(bound));
+            }
+            _ if matches!(ty, Type::Body | Type::Text) && binds_in_text(e) => {
+                self.text_pattern(e, scope, bound);
+            }
+            _ => self.imitation_value(ty, e, scope, what),
+        }
+    }
+
     /// The dependency an operation or an observation names, its imitation's declaration, and the resource
     /// it names, all checked.
     fn dependency_of(
@@ -4742,7 +4766,6 @@ impl Checker {
             );
             return None;
         };
-        let start = bound.len();
         let mut fields = Vec::new();
         let mut binds = Vec::new();
         let mut news = Vec::new();
@@ -4829,22 +4852,8 @@ impl Checker {
                 .find(|f| f.name == field.name)
                 .expect("checked above")
                 .ty;
-            if let ExprKind::Any(id, _) = &value.kind {
-                bound.push((id.name.clone(), self.fresh(), id.span.clone()));
-            } else {
-                self.imitation_value(ty, value, scope, &format!("`{}`", field.name));
-            }
+            self.imitation_pattern(ty, value, scope, bound, &format!("`{}`", field.name));
             fields.push((field.name.clone(), value.clone()));
-        }
-        if let Some((n, _, span)) = bound.get(start) {
-            self.error(
-                span.clone(),
-                format!(
-                    "a line about `{}` cannot bind `{n}` with `any` yet; write the value it must have",
-                    dep.name
-                ),
-            );
-            return None;
         }
         bound.extend(news);
         Some(EffectDefKind::Dependency {

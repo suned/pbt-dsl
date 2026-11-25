@@ -1084,19 +1084,23 @@ action placement(m from one of placed_order) {
 - **`expect response`** after a `do` line on a dependency checks the operation's result fields, which the
   imitation declares, as a response's are checked, once the step has ended. An operation may have no
   `expect response` line.
-- **`expect <imitation> <observation> … to <dependency>.<resource> [with <field> <value>, …]`**, in any
+- **`expect <imitation> <observation> … to <dependency>.<resource> [with <field> <pattern>, …]`**, in any
   action, is an effect line for calls the service made to the dependency. Like every effect line it
   matches exactly one call, whatever the infrastructure did with it; a call and its retries after attempts
   the service saw fail are one call, and no imitation makes a call fail yet. Fields it leaves out are not
   checked. Every call needs a line and every line a call, among all the actions of the step, or it is an
-  `effect` violation. It may stand in a `for each` block, and cannot bind with `any`.
+  `effect` violation. It may stand in a `for each` block.
+- **Its fields are patterns**, as every effect line's are: `any <name>`, with `where` if need be, a JSON
+  pattern for a body or a detail, whose objects and lists may end with `...`, and text with
+  `{any <name>}`, as in `detail {"order": o, "at": any at, ...}`. What a line binds can be used in the
+  rule's `afterwards` lines. A line that binds takes the first call of the step it describes that no other
+  such line took, and a line in a `for each` block binds nothing.
 - **`new <name>` in an effect line's head**, where the observation names what the call created, such as
   `expect eventbridge put new e to eventbridge.shop with …`, binds its handle for the rule's `afterwards`
   lines, so that what one service sends can be delivered to another
-  ([ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)). It is taken from the first
-  call of the step the line describes that no other such line took. A call the infrastructure refused
-  still matches, and its handle is never delivered. A line in a `for each` block cannot bind. The slot may
-  be left out, as in `expect eventbridge put to eventbridge.shop with …`.
+  ([ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)). It is taken as any line that
+  binds takes its call. A call the infrastructure refused still matches, and its handle is never
+  delivered. The slot may be left out, as in `expect eventbridge put to eventbridge.shop with …`.
 - **Routing between dependencies.** A resource may send what it gets to a resource of another dependency,
   as an EventBridge rule's target sends events to an SQS queue, or to a function, which its platform
   invokes. What the service or an action put in during a step is routed at the start of the next one, and
@@ -1116,23 +1120,35 @@ action placement(m from one of placed_order) {
 
 `imitate sqs` is Amazon SQS over the AWS JSON 1.0 protocol that current AWS SDKs use: `GetQueueUrl`,
 `SendMessage`, `SendMessageBatch`, `ReceiveMessage`, `DeleteMessage`, `DeleteMessageBatch`,
-`ChangeMessageVisibility`, `ChangeMessageVisibilityBatch` and `GetQueueAttributes`, with any credentials.
+`ChangeMessageVisibility`, `ChangeMessageVisibilityBatch` and `GetQueueAttributes`, with any credentials,
+and messages' attributes ([ADR 0055](adr/0055-imitate-sqs-message-attributes.md)).
 
 | | |
 |---|---|
 | Settings | `account` (`"000000000000"`), `region` (`"eu-west-1"`) |
 | Resource | `queue`, with `name` (the resource's), `fifo` (`false`), `visibility_timeout` (`30s`), `delay` (`0s`), `receive_wait` (`0s`), `maximum_message_size` (`262144`), `retention`, `content_based_deduplication` (`false`), `deduplication_scope` (`"queue"` or `"message_group"`) |
-| `do sqs send new <message> to <dependency>.<queue> with body <value>[, group <text>][, deduplication <text>]` | another service sends a message; text is sent as it is, anything else as JSON |
+| `do sqs send new <message> to <dependency>.<queue> with body <value>[, group <text>][, deduplication <text>][, attributes <object>]` | another service sends a message; text is sent as it is, anything else as JSON |
 | `do sqs deliver <message> from <dependency>.<queue>` | the service's receive gets messages; result field `deleted`: whether the service deleted the message before it was done with the step |
-| `expect sqs send to <dependency>.<queue> [with body <value>, group <text>, deduplication <text>]` | the service sent a message, alone or in a batch |
+| `expect sqs send to <dependency>.<queue> [with body <pattern>, group <text>, deduplication <text>, attributes <pattern>]` | the service sent a message, alone or in a batch |
 | `sqs.<queue>` | the bodies of the messages in the queue, oldest first, those in flight included; a body that is JSON is read as its value |
 
 A receive waits, as a long poll does, until a delivery answers it, or its wait time passes on the service's
 clock. A delivery's choices: which visible message comes first (the oldest), whether a message already
 deleted is delivered again (standard queues only, and always when nothing else is visible), and how many
 more come with it, up to ten; those beyond what a receive asks for come with the next. A FIFO queue delivers each group in order, with one batch of a group in flight at a time, and
-drops a message whose deduplication id it has seen within five minutes. Faults, message attributes,
-dead-letter queues and SNS are not imitated yet.
+drops a message whose deduplication id it has seen within five minutes. Faults, dead-letter queues and SNS
+are not imitated yet.
+
+A message's attributes are an object, each field one attribute: text is a `String` attribute and an
+integer a `Number`. `attributes` on `do sqs send` gives them; any other value, or empty text, is a mistake
+in the specification, reported when the send is performed. On `expect sqs send` it is a pattern, matched
+as any object pattern is: exactly the attributes it names unless it ends with `...`, so that
+`{"taskName": "ApproveReferralGrant", ...}` allows others, and `"5"` does not match a `Number` of 5. A line
+without it does not check attributes. A receive gets the attributes it names, with their digest, as from
+SQS, and a function on `lambda` gets them all in each record's `messageAttributes`. `sqs.<queue>` holds
+bodies only. A `Binary` attribute, a custom type, a `Number` that is not a 64-bit integer, more than ten
+attributes on a message and message system attributes are not imitated: a send with one is an `imitation`
+finding.
 
 ### EventBridge
 
@@ -1174,7 +1190,7 @@ dependency eventbridge {
 | Resource `target` | `rule` (required); exactly one of `queue`, an SQS queue of another dependency, and `function`, a service on `lambda`; `group`, a FIFO queue's message group; at most one of `input` (a constant JSON value), `input_path` (a JSONPath, such as `"$.detail"`), and `input_paths` with `input_template`; without them the target gets the event's envelope |
 | `do eventbridge put new <event> to <dependency>.<bus> with source <text>, detail_type <text>, detail <object>[, resources <list>]` | another service puts an event |
 | `do eventbridge deliver <event> to <dependency>.<target>` | for a target that names a function, its platform invokes it with the event; result field `succeeded`: whether the invocation returned without an error or a timeout |
-| `expect eventbridge put [new <event>] to <dependency>.<bus> [with source <text>, detail_type <text>, detail <value>, resources <list>]` | the service put an event, alone or with others in one call |
+| `expect eventbridge put [new <event>] to <dependency>.<bus> [with source <text>, detail_type <text>, detail <pattern>, resources <list>]` | the service put an event, alone or with others in one call |
 | `eventbridge.<bus>` | the events the bus accepted, oldest first, each as `{"source": …, "detail-type": …, "detail": …}`; of a rule, those it matched; of a target, those it was sent |
 
 A pattern means what it means to AWS, in the whole of its language: values, `prefix`, `suffix`,

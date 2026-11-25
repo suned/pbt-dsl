@@ -74,7 +74,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0035](0035-give-a-protocol-s-settings-in-the-service-block-for-a-port.md) | Give a protocol's settings in the service block, for a port | Proposed |
 | [0036](0036-check-events-after-their-action-while-later-actions-run.md) | Check events after their action, while later actions run | Superseded by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) |
 | [0037](0037-imitate-infrastructure-through-an-interface-users-can-implement.md) | Imitate infrastructure through an interface users can implement | Accepted; amended by [0038](0038-imitated-infrastructure-in-the-dsl.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md) |
-| [0038](0038-imitated-infrastructure-in-the-dsl.md) | Imitated infrastructure in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md) |
+| [0038](0038-imitated-infrastructure-in-the-dsl.md) | Imitated infrastructure in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md), [0047](0047-imitate-eventbridge-and-route-between-imitations.md), [0055](0055-imitate-sqs-message-attributes.md) |
 | [0039](0039-mark-an-action-s-stimulus-with-do.md) | Mark an action's stimulus with `do` | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0040](0040-make-the-dsl-s-syntax-consistent.md) | Make the DSL's syntax consistent | Accepted; amended by [0042](0042-write-a-condition-on-a-matched-value-beside-its-any.md), [0031](0031-imitated-dependencies-in-the-dsl.md), [0052](0052-expect-what-must-happen-later-with-eventually.md) |
 | [0041](0041-run-several-services-together.md) | Run several services together | Accepted |
@@ -91,3 +91,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0052](0052-expect-what-must-happen-later-with-eventually.md) | Expect what must happen later with eventually | Accepted |
 | [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) | Wait out every effect line's bound before the next step | Accepted |
 | [0054](0054-name-expressions-with-let.md) | Name expressions with `let` | Accepted |
+| [0055](0055-imitate-sqs-message-attributes.md) | Imitate SQS message attributes | Accepted |
