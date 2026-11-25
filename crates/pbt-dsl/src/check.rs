@@ -367,6 +367,9 @@ pub enum HeadValue {
 #[derive(Debug, Clone)]
 pub struct Rule {
     pub when: Option<Expr>,
+    /// For a `when` rule, where its statement starts, at `when`, for reports that show the condition as
+    /// written, before names given with `let` were expanded (ADR 0054, 0056).
+    pub written: Option<Span>,
     pub fields: Vec<(String, Expr)>,
     /// The longest the request may take (ADR 0030).
     pub within: Option<Expr>,
@@ -727,6 +730,8 @@ struct PendingBinding {
 /// block.
 struct RuleSource<'a> {
     when: Option<&'a Expr>,
+    /// For a `when` rule, its line from `when` on, for reports (ADR 0056).
+    written: Option<Span>,
     expect: &'a Expect,
     effects: Vec<&'a Effect>,
     posts: Vec<(&'a Post, Span)>,
@@ -3116,6 +3121,7 @@ impl Checker {
                             single_expect = true;
                             rules.push(RuleSource {
                                 when: None,
+                                written: None,
                                 expect: e,
                                 effects: Vec::new(),
                                 posts: Vec::new(),
@@ -3135,6 +3141,7 @@ impl Checker {
                             for (expect, effects, posts) in self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: Some(cond),
+                                    written: Some(span.clone()),
                                     expect,
                                     effects,
                                     posts,
@@ -3156,6 +3163,7 @@ impl Checker {
                             for (expect, effects, posts) in self.outcome(outcome, &span) {
                                 rules.push(RuleSource {
                                     when: None,
+                                    written: None,
                                     expect,
                                     effects,
                                     posts,
@@ -3645,6 +3653,7 @@ impl Checker {
             }
             checked_rules.push(Rule {
                 when: r.when.cloned(),
+                written: r.written.clone(),
                 fields,
                 within: r.expect.within.clone(),
                 within_reads_response,
@@ -3681,6 +3690,7 @@ impl Checker {
                 operation,
                 rules: vec![Rule {
                     when: None,
+                    written: None,
                     fields: Vec::new(),
                     within: None,
                     within_reads_response: false,
@@ -3845,6 +3855,7 @@ impl Checker {
             operation: None,
             rules: vec![Rule {
                 when: None,
+                written: None,
                 fields: Vec::new(),
                 within: None,
                 within_reads_response: false,

@@ -2715,7 +2715,14 @@ impl Spec {
                 let shown = match (&r.when, groups_len(action)) {
                     (None, 1) => "(no rules)".to_string(),
                     (None, _) => "otherwise".to_string(),
-                    (Some(cond), _) => shorten(&format!("when {}", crate::format::expr(cond))),
+                    // As written: names given with `let` are expanded before the checker
+                    // sees the rule (ADR 0054), but its statement keeps the span of its text.
+                    (Some(cond), _) => shorten(
+                        &r.written
+                            .as_ref()
+                            .and_then(|span| written_condition(src, span.start))
+                            .unwrap_or_else(|| format!("when {}", crate::format::expr(cond))),
+                    ),
                 };
                 out.push_str(&format!("{:>width$}  {shown}\n", count(r.group)));
             }
@@ -2748,6 +2755,27 @@ fn groups_len(action: &ActionDef) -> usize {
     let mut groups: Vec<usize> = action.rules.iter().map(|r| r.group).collect();
     groups.dedup();
     groups.len()
+}
+
+/// The text of a `when` rule from `when` up to its `->`, which no condition holds outside a string.
+fn written_condition(src: &str, start: usize) -> Option<String> {
+    let text = src.get(start..)?;
+    if !text.starts_with("when") {
+        return None;
+    }
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, ch) in text.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '-' if !in_string && text[i..].starts_with("->") => {
+                return Some(text[..i].trim_end().to_string());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A rule's condition, shortened to fit a line of a report.

@@ -13,10 +13,10 @@ fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/shop/checkout")
 }
 
-#[test]
-fn a_run_that_passes_counts_the_test_cases_that_applied_each_rule() {
-    let src = std::fs::read_to_string(dir().join("checkout.pbt")).expect("checkout.pbt");
-    let spec = Spec::parse_in("checkout.pbt", &src, &dir()).unwrap_or_else(|e| panic!("{e}"));
+/// Runs `src`, checkout's specification or a copy of it, and returns how many test cases passed and the
+/// report of what they reached.
+fn run(src: &str, cases: usize) -> (usize, String) {
+    let spec = Spec::parse_in("checkout.pbt", src, &dir()).unwrap_or_else(|e| panic!("{e}"));
     let options = RunOptions {
         no_isolation: true,
         free_ports: true,
@@ -27,14 +27,20 @@ fn a_run_that_passes_counts_the_test_cases_that_applied_each_rule() {
         pbt::sut_factory(&spec, &dir(), &options).unwrap_or_else(|e| panic!("set up: {e:?}"));
     let config = Config {
         seed: 0,
-        max_cases: 60,
+        max_cases: cases,
         ..Config::default()
     };
     let report = stateful::check(&spec, factory, &config, 12);
     let RunResult::Passed { cases } = report.result else {
         panic!("{:#?}", report.result);
     };
-    let reached = spec.reached();
+    (cases, spec.reached())
+}
+
+#[test]
+fn a_run_that_passes_counts_the_test_cases_that_applied_each_rule() {
+    let src = std::fs::read_to_string(dir().join("checkout.pbt")).expect("checkout.pbt");
+    let (cases, reached) = run(&src, 60);
     let mut lines = reached.lines();
     assert_eq!(
         lines.next(),
@@ -78,6 +84,37 @@ fn a_run_that_passes_counts_the_test_cases_that_applied_each_rule() {
             .lines()
             .filter(|l| l.starts_with(' '))
             .any(|l| !l.trim_start().starts_with("0 ")),
+        "{reached}"
+    );
+}
+
+/// A rule is shown as written, though names given with `let` are expanded before it is checked (ADR 0054):
+/// a condition that is a name, and one that uses a name.
+#[test]
+fn a_rule_is_shown_as_written() {
+    let src = std::fs::read_to_string(dir().join("checkout.pbt")).expect("checkout.pbt");
+    let from = "  when id in orders -> expect response with status 200, body orders[id]\n  otherwise         ->";
+    assert!(src.contains(from));
+    let src = src.replacen(
+        from,
+        "  let known = id in orders\n  let unknown = id\n  when known -> expect response with status 200, body orders[id]\n  when unknown not in orders and \"->\" != id -> expect response with status 404, body {\"error\": \"not_found\"}\n  otherwise ->",
+        1,
+    );
+    let (_, reached) = run(&src, 20);
+    let get_order = &reached[reached.find("\nget_order  ").expect("get_order")..];
+    let rules: Vec<&str> = get_order
+        .lines()
+        .skip(2)
+        .take_while(|l| !l.is_empty())
+        .map(|l| l.trim_start().split_once("  ").expect(l).1)
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            "when known",
+            "when unknown not in orders and \"->\" != id",
+            "otherwise"
+        ],
         "{reached}"
     );
 }
