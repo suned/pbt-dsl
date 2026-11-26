@@ -43,6 +43,15 @@ Three more facts bear on the choice.
   run as sandboxes or fixtures agree.
 - **Ownership follows services.** Whoever is responsible for a service is the natural author of its
   specification, though everyone works on every service.
+- **Services depend on each other in cycles.** In the referral specification's system, link-service
+  calls core-service to grant a referral's cash, and core-service's order events reach link-service
+  through a bus and a queue. A cycle is synchronous when B calls A back before it answers A's call, and
+  asynchronous when it goes through a queue, a bus or a webhook, later. ADR 0017's argument, that A works
+  with any B that keeps B's contract, holds around a cycle for what each answer may be, since each
+  service's answer depends only on what the other did before it. It does not hold for what must
+  eventually happen: A waiting for B while B waits for A, or an event of A's that leads to one of B's
+  that leads back to A's without end, passes against each other's imitation, because an imitation always
+  answers, and shows only when both run.
 - **Runs come in sizes.** Small runs for each change, larger ones nightly. Small runs want speed and
   failures that name one service; nightly runs can afford services run together.
 
@@ -83,11 +92,22 @@ Option 4, proposed. The direction, not its syntax: each part below is decided by
   specification, as ADR 0041 decides; what checks it is the callee's own specification.
 - **A partner's specification describes what the partner does**, including what its documentation does
   not promise: late, repeated, reordered or amended messages, and fields that come and go.
+- **Cycles are allowed.** Two services' specifications may each name the other as a dependency. A run
+  that tests A imitates B, and what B sends A is what B's specification sends, paired with A's
+  specification as ADR 0031 already pairs a dependency's webhook: the two specifications must agree. A run
+  in which both are live checks the traffic each way against the callee's specification. What only shows
+  around a cycle, a deadlock or a loop without end, is found only by runs in which both services are live,
+  which is one more reason the larger runs make them so.
 - **Existing system specifications stay valid.** Nothing is removed. A specification that restates a
   service is the form to move away from once observing and composing exist.
 
 ### What follows, as separate records
 
+- **Cycles in practice.** Loading two specifications that name each other without loading either twice;
+  an imitation that calls the service back before it answers, which imitating cannot do today (it sends
+  only at step boundaries, as a webhook); and a bound on how long a cycle may run in one step, so that a
+  loop without end is a finding and not a hang. Starting services that each need the other joins the open
+  question on services that must start in order.
 - **Observing a live service against its specification.** Its semantics where a specification allows
   several answers, and what an observer does with traffic it cannot match.
 - **Composing specifications**: a journey specification acting at the system's edge and reading the state
@@ -112,5 +132,7 @@ Option 4, proposed. The direction, not its syntax: each part below is decided by
   traffic ahead of others.
 - Until observing and composing exist, a journey across live services is still a system specification
   that restates them, as the referral specification does.
+- A deadlock or an endless loop across a cycle is found only when both services run live; runs that
+  imitate one of them cannot see it.
 - The work is large: observing, composing, choosing per run and deviations are each a record and an
   implementation.
