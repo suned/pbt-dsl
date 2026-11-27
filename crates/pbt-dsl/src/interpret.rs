@@ -3503,9 +3503,10 @@ impl Spec {
         };
 
         // The calls to dependencies imitated from a specification outside the rules were answered before
-        // the service responded, so the rules may test what they bound (ADR 0031).
+        // the service responded, so the rules may test what they bound (ADR 0031). They are taken whether or
+        // not they bind anything.
         let extended;
-        let call = if action.call_bindings.is_empty() {
+        let call = if !action.effects.iter().any(is_call) {
             call
         } else {
             let env = Env {
