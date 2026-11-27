@@ -96,3 +96,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0057](0057-build-on-test-cases-that-reached-a-rule-first.md) | Build on test cases that reached a rule first | Accepted |
 | [0058](0058-search-the-model-for-a-path-to-each-rule.md) | Search the model for a path to each rule | Proposed |
 | [0059](0059-keep-one-model-per-service-and-choose-per-run-how-each-runs.md) | Keep one model per service and choose per run how each runs | Proposed |
+| [0060](0060-state-rules-over-the-whole-run-in-invariants.md) | State rules over the whole run in invariants | Proposed |
