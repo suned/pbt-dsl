@@ -498,9 +498,10 @@ starting points, not recommendations.
   state is still needed to draw values, such as the subscription to close. Related: invariants over the
   environment above. `fulfilment` is the entry that needs this first.
   [ADR 0060](adr/0060-state-rules-over-the-whole-run-in-invariants.md) (proposed) adds observations to
-  `invariant`, as `expect` and `expect no` lines whose conditions read the model for their scope, and
-  leaves triggers, scopes with an end, obligations outside an action, deadlines across steps and
-  invariants of imitated specifications open.
+  `invariant`, as `expect` and `expect no` lines on effects and subscription events, scoped by the model,
+  and leaves responses in invariants (whose head takes its port from the action's `do` line), triggers,
+  scopes with an end, obligations outside an action, deadlines across steps and invariants of imitated
+  specifications open.
 - **Conditions and values shared across actions.** [ADR 0054](adr/0054-name-expressions-with-let.md)
   names a condition or a value with `let`, without parameters, so a rule that differs by the action's
   arguments is named once in each action: in `rooms` and `projects`, the rule that a room or project the
