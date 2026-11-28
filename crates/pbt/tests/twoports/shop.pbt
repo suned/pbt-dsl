@@ -14,7 +14,7 @@ service shop {
 }
 
 dependency store {
-  imitate "store.pbt"
+  specification "store.pbt"
 }
 
 random items = "nut" or "bolt"

@@ -91,7 +91,7 @@ pub enum Plays {
         imitation: Ident,
         entries: Vec<BlockEntry>,
     },
-    /// `imitate "<file>" at …`, then a value for each `setting` the specification in the file declares
+    /// `specification "<file>" at …`, then a value for each `setting` the specification in the file declares
     /// (ADR 0031).
     Spec {
         file: Expr,

@@ -13,11 +13,11 @@ service checkout {
 }
 
 dependency inventory {
-  imitate "../inventory/inventory.pbt"
+  specification "../inventory/inventory.pbt"
 }
 
 dependency payments {
-  imitate "../payments/payments.pbt"
+  specification "../payments/payments.pbt"
 }
 
 // Every order placed, by id.

@@ -365,7 +365,7 @@ Besides the response, `expect` lines can state what a request does to files and 
 
 Every `expect` line is `expect <head> [within <duration>] [with <field> <value>, …] [answered with <field>
 <pattern>, …]`: its head says what it checks, and a comma only separates the items of a list. `answered
-with` is for a call to a dependency imitated from its specification (see
+with` is for a call to a dependency described by a specification (see
 [Calls to the dependency](#calls-to-the-dependency)), and `eventually` before the line for what may come
 after later steps (see [Eventually](#eventually)).
 
@@ -1486,23 +1486,26 @@ action write_elsewhere(user from users, id from ids, content from texts) {
   the setup left it and the services found it. Every VM has the test case's clock.
 - `pbt run --no-isolation` refuses a specification with one, which needs a VM.
 
-## Dependencies imitated from their specification
+## Dependencies described by a specification
 
 A dependency with a specification of its own, such as a third party's API or another of a team's
-services, is imitated from that specification
-([ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md)). The examples are from
-[`deposits`](../corpus/deposits/deposits.pbt), whose payment provider is imitated from
+services, is described by that specification
+([ADR 0031](adr/0031-imitated-dependencies-in-the-dsl.md),
+[ADR 0064](adr/0064-name-a-dependency-s-specification-instead-of-saying-it-is-imitated.md)). How it is
+played is the run's choice: it is imitated from the specification, unless the run names that file too and
+runs it live (see [Several specifications run together](#several-specifications-run-together)). The
+examples are from [`deposits`](../corpus/deposits/deposits.pbt), whose payment provider is described by
 [`provider.pbt`](../corpus/deposits/provider.pbt).
 
 ```text
 dependency provider {
-  imitate "provider.pbt"
+  specification "provider.pbt"
   webhook_url = "http://{deposits.api}/webhooks/provider"
   secret = "whsec_test"
 }
 ```
 
-- **`imitate "<file>"`** names the specification, relative to this one. The framework places each of its
+- **`specification "<file>"`** names the specification, relative to this one. The framework places each of its
   ports, at a host of its own ([ADR 0062](adr/0062-read-a-delivered-message-and-address-an-imitated-service.md)),
   and the service reaches it only through `{…}` in `command` and `env`: `{<dependency>.<port>}`, or
   `{<dependency>}` for the same address, when one of the specification's services is reached over HTTP;
@@ -1636,8 +1639,9 @@ the dependency; several ports; protocols other than HTTP.
 pbt run link.pbt legal-entity.pbt core.pbt
 ```
 
-- **A dependency imitated from one of them runs live instead**: the service reaches it at the same `{…}`,
-  and the framework carries what it sends there to the live service. Every other dependency is played as
+- **A dependency described by one of them runs live instead of imitated**
+  ([ADR 0064](adr/0064-name-a-dependency-s-specification-instead-of-saying-it-is-imitated.md)): the
+  service reaches it at the same `{…}`, and the framework carries what it sends there to the live service. Every other dependency is played as
   its block says. A run of one file is a run of that specification alone.
 - **Each specification is tested and observed.** Its actions are drawn among the run's. A request another
   live service sends it is read back by its actions, as an imitation reads one: the rule that holds
@@ -1667,11 +1671,11 @@ services within a step.
 |---|---|
 | Values | text `"…"` with `{…}` interpolation; text `"""…"""` without escapes or interpolation, which may span lines and loses the indentation its lines have in common (a first and a last line that are blank are dropped); integers such as `-5`; durations such as `10s`; `true`, `false`, `null`; `empty map`, `empty set`; lists `[a, b]`; objects `{"id": id}`; sizes such as `40MiB`, in the `service` block only |
 | Names | arguments, bound values, states, `now`, and names given with `let` (see [Names](#names)) |
-| Infrastructure | `sqs.shipments`, `eventbridge.shop`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)); `dynamodb.table`: an output of a run dependency's setup (see [Infrastructure run from an image](#infrastructure-run-from-an-image)); `provider.replies`: a state of a dependency imitated from its specification (see [Dependencies imitated from their specification](#dependencies-imitated-from-their-specification)) |
+| Infrastructure | `sqs.shipments`, `eventbridge.shop`: what a dependency holds of a resource (see [Imitated infrastructure](#imitated-infrastructure)); `dynamodb.table`: an output of a run dependency's setup (see [Infrastructure run from an image](#infrastructure-run-from-an-image)); `provider.replies`: a state of a dependency described by a specification (see [Dependencies described by a specification](#dependencies-described-by-a-specification)) |
 | Arithmetic | `a + b`, `a - b`, `-a`, on integers or durations; a time plus or minus a duration is a time, and a time minus a time is a duration; `a * b` on integers, or a duration and an integer in either order, binding more tightly than `+` and `-`; leaving the 64-bit range is a mistake in the specification |
 | Comparison | `==`, `!=`, and on integers, durations or times `<`, `<=`, `>`, `>=`; comparisons do not chain |
 | Conversion | `seconds(d)`, `unix_seconds(t)` (see [Time](#time)) |
-| Text of values | `json(v)`: the compact JSON text of a value; `hmac_sha256(key, text)`: the lowercase hex HMAC-SHA256 of the text's UTF-8 bytes, keyed with the key's (see [Dependencies imitated from their specification](#dependencies-imitated-from-their-specification)) |
+| Text of values | `json(v)`: the compact JSON text of a value; `hmac_sha256(key, text)`: the lowercase hex HMAC-SHA256 of the text's UTF-8 bytes, keyed with the key's (see [Dependencies described by a specification](#dependencies-described-by-a-specification)) |
 | Collections | `x[k]` (a map's entry), `o["f"]` (an object's field), `xs[i]` (a list's element, from 0), `k in x`, `k not in x` (a map's key, a set's element, or a list's element equal to `k`), `count(x)` |
 | Objects | `{...o, "f": e}`: the fields of `o`, with those written after it replacing fields of the same name |
 | Membership | `v in <random>`, `v not in <random>`: whether the definition can draw the value (see [Invalid input](#invalid-input)) |

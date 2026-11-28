@@ -123,7 +123,7 @@ impl Checker {
             self.error(
                 at.span.clone(),
                 format!(
-                    "the framework places a dependency imitated from a specification; leave out `at`, and reach it at `{{{}}}` or one of its ports (ADR 0062)",
+                    "the framework places a dependency described by a specification; leave out `at`, and reach it at `{{{}}}` or one of its ports (ADR 0062)",
                     name.name
                 ),
             );

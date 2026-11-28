@@ -24,7 +24,7 @@ dependency eventbridge {
 }
 
 dependency people {
-  imitate "people.pbt"
+  specification "people.pbt"
 }
 
 random ids = "ada" or "bob"
