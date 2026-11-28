@@ -1,6 +1,6 @@
 # 0061. Imitate a service from its real specification
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-27
 - **Deciders:** project owner
 - **Related:** [0031](0031-imitated-dependencies-in-the-dsl.md),
