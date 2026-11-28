@@ -32,9 +32,11 @@ enum Command {
         #[arg(required = true)]
         specs: Vec<PathBuf>,
     },
-    /// Start the specification's service, run the tests, and report the result.
+    /// Start the specification's service, run the tests, and report the result. Several specifications
+    /// run together, each live (ADR 0063).
     Run {
-        spec: PathBuf,
+        #[arg(required = true)]
+        specs: Vec<PathBuf>,
         /// Test cases to run.
         #[arg(long, default_value_t = 100)]
         cases: usize,
@@ -58,14 +60,14 @@ fn main() -> ExitCode {
         Command::Check { specs } => check(&specs),
         Command::Fmt { check, specs } => fmt(&specs, check),
         Command::Run {
-            spec,
+            specs,
             cases,
             max_steps,
             seed,
             no_isolation,
             free_ports,
-        } => pbt::run(
-            &spec,
+        } => pbt::run_together(
+            &specs,
             &RunOptions {
                 cases,
                 max_steps,

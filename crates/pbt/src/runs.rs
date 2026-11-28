@@ -167,8 +167,11 @@ pub(crate) fn set_up(
     dependencies: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Json>, String> {
     let mut outputs = BTreeMap::new();
-    for run in spec.runs() {
-        let Some(setup) = &run.setup else { continue };
+    for (run, setup) in spec
+        .runs()
+        .iter()
+        .flat_map(|run| run.setups.iter().map(move |s| (run, s)))
+    {
         let name = &run.config.name;
         eprintln!("{name}: running its setup");
         let written = if setup.on_host() {

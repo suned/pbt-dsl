@@ -119,7 +119,7 @@ fn item(out: &mut String, kind: &ItemKind) {
                 Plays::Run {
                     image,
                     entries,
-                    setup,
+                    setups,
                 } => {
                     out.push_str(&format!(
                         "  run {} at {}\n",
@@ -131,7 +131,7 @@ fn item(out: &mut String, kind: &ItemKind) {
                     }
                     // The setup's block is set apart from the lines before it by a blank line, as a
                     // platform's is.
-                    if let Some(setup) = setup {
+                    for setup in setups {
                         out.push('\n');
                         comments(out, &setup.comments, "  ");
                         out.push_str("  setup {\n");

@@ -226,7 +226,10 @@ ordinary processes (`--no-isolation`, `devbox run test-pbt`). A Lambda function 
 Runtime API by the guest agent ([ADR 0044](docs/adr/0044-serve-the-lambda-runtime-api-inside-the-function-s-vm.md)).
 A dependency run from its image, such as DynamoDB Local, starts before the services in a VM of its own,
 and its setup program creates its resources before they start
-([ADR 0045](docs/adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)).
+([ADR 0045](docs/adr/0045-run-infrastructure-from-its-own-image-beside-the-services.md)). `pbt run` given
+several specifications runs them together, each service live and checked against its own specification,
+and what they send each other against the receiver's
+([ADR 0063](docs/adr/0063-run-several-specifications-together.md)).
 
 ## Development environment
 
@@ -256,6 +259,7 @@ devbox run -- cargo run -q -p pbt -- fmt corpus/kv-store/kv-store.pbt          #
 devbox run -- cargo run -q -p pbt -- fmt --check corpus/kv-store/kv-store.pbt  # only report
 devbox run -- cargo run -q -p pbt -- run corpus/kv-store/kv-store.pbt          # in microVMs (macOS)
 devbox run -- cargo run -q -p pbt -- run corpus/kv-store/kv-store.pbt --no-isolation --free-ports
+devbox run -- cargo run -q -p pbt -- run users.pbt people.pbt                  # several together (ADR 0063)
 ```
 
 With `--no-isolation` the service's `command` runs on the host. A `workdir` inside a `layer`'s path, such

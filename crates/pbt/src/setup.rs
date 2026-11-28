@@ -210,6 +210,15 @@ fn processes<'a>(
         if let Some(i) = &infra {
             addresses.extend(spec.entry_addresses(i));
         }
+        // A dependency that runs live is reached through the framework, which carries what is sent to it
+        // (ADR 0063).
+        let mut dependencies = dependencies;
+        let observer = observer(spec, |port| {
+            addresses.get(port).and_then(|a| a.parse().ok())
+        });
+        if let Some(o) = &observer {
+            live_addresses(spec, o, &mut dependencies, &mut addresses);
+        }
         // Started one after another, in no order the services may rely on (ADR 0041). Those started
         // before one that fails are stopped as the map is dropped.
         let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
@@ -271,6 +280,9 @@ fn processes<'a>(
             suts.insert(service.name.clone(), Box::new(process));
         }
         let mut ports = spec.ports_of(suts, infra);
+        if let Some(o) = observer {
+            ports.observe(o);
+        }
         // Each function is kept for the platform's choices and reports, and each event source polls its
         // queue once the function is ready (ADR 0043).
         for (service, function) in functions {
@@ -618,7 +630,11 @@ fn vms<'a>(
         });
         let mut endpoints = destinations.clone();
         if let Some(infra) = &infra {
+            // A dependency that runs live is reached through the framework, below (ADR 0063).
             for (i, d) in spec.dependencies().iter().enumerate() {
+                if d.live.is_some() {
+                    continue;
+                }
                 endpoints.push(pbt_vm::Endpoint {
                     host: d.host.clone(),
                     port: d.port,
@@ -682,6 +698,40 @@ fn vms<'a>(
                     service: true,
                 });
                 gateways.insert(vm.name.clone(), listener);
+            }
+        }
+        // A dependency that runs live is reached where its imitation would be, through the framework,
+        // which carries what is sent to it into the live service's port (ADR 0063).
+        let observer = observer(spec, |port| {
+            let (service, name) = port.split_once('.')?;
+            let config = services_of.iter().find(|s| s.name == service)?;
+            if config.lambda.as_ref().and_then(|l| l.url.as_deref()) == Some(name) {
+                return gateways.get(service)?.local_addr().ok();
+            }
+            let k = saved.iter().position(|v| v.name == service)?;
+            let j = config.ports.iter().position(|(p, _)| p == name)?;
+            Some(relays[k][j].addr())
+        });
+        if let Some(o) = &observer {
+            for (i, entry, _) in spec.live_ports() {
+                let d = &spec.dependencies()[i];
+                let forward = o.addr(i, &entry);
+                if d.live.as_ref().is_some_and(|ports| ports.len() == 1) {
+                    endpoints.push(pbt_vm::Endpoint {
+                        host: d.host.clone(),
+                        port: d.port,
+                        server: None,
+                        forward,
+                        service: false,
+                    });
+                }
+                endpoints.push(pbt_vm::Endpoint {
+                    host: format!("{}.{}", entry_label(&entry), d.host),
+                    port: d.port,
+                    server: None,
+                    forward,
+                    service: false,
+                });
             }
         }
         type Restored = Vec<std::io::Result<pbt_vm::Vm>>;
@@ -779,6 +829,9 @@ fn vms<'a>(
             .map(|i| spec.dependency_addresses(i))
             .unwrap_or_default();
         let mut ports = spec.ports_of(suts, infra);
+        if let Some(o) = observer {
+            ports.observe(o);
+        }
         for (name, function) in functions {
             let service = services_of
                 .iter()
@@ -831,6 +884,55 @@ fn stay_awake() {
             );
         }
     });
+}
+
+/// The listeners that carry what the live services send each other, one in front of each port of each
+/// dependency that runs live (ADR 0063), where `target` finds the live service's port, `<service>.<port>`.
+/// `None` when no dependency runs live.
+fn observer(
+    spec: &Spec,
+    target: impl Fn(&str) -> Option<std::net::SocketAddr>,
+) -> Option<pbt_dsl::Observer> {
+    let live = spec.live_ports();
+    if live.is_empty() {
+        return None;
+    }
+    let targets: Vec<(usize, String, std::net::SocketAddr)> = live
+        .into_iter()
+        .map(|(i, entry, port)| {
+            let addr = target(&port).unwrap_or_else(|| {
+                std::panic::panic_any(SetupFailure(format!(
+                    "`{port}`, which plays `{}`, is not listening",
+                    spec.dependencies()[i].name
+                )))
+            });
+            (i, entry, addr)
+        })
+        .collect();
+    Some(pbt_dsl::Observer::start(&targets).unwrap_or_else(|e| {
+        std::panic::panic_any(SetupFailure(format!(
+            "the framework could not listen for the live services: {e}"
+        )))
+    }))
+}
+
+/// Each dependency that runs live, and each of its ports, at the observer's listener for it (ADR 0063).
+fn live_addresses(
+    spec: &Spec,
+    observer: &pbt_dsl::Observer,
+    dependencies: &mut BTreeMap<String, String>,
+    addresses: &mut BTreeMap<String, String>,
+) {
+    for (i, entry, _) in spec.live_ports() {
+        let d = &spec.dependencies()[i];
+        let Some(addr) = observer.addr(i, &entry) else {
+            continue;
+        };
+        if d.live.as_ref().is_some_and(|ports| ports.len() == 1) {
+            dependencies.insert(d.name.clone(), addr.to_string());
+        }
+        addresses.insert(format!("{}.{entry}", d.name), addr.to_string());
+    }
 }
 
 /// The name a service is reached at in a VM: its own, with each `_` written `-` (ADR 0041).

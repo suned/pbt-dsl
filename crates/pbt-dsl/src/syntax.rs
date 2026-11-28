@@ -98,11 +98,12 @@ pub enum Plays {
         settings: Vec<SettingLine>,
     },
     /// `run "<image>" at …`, then the entries of a `service` block that say what runs, and a `setup`
-    /// block (ADR 0045).
+    /// block (ADR 0045). A file has at most one; a run of several specifications gives a dependency they
+    /// share each one's, in the order they are named (ADR 0063).
     Run {
         image: Expr,
         entries: Vec<ServiceEntry>,
-        setup: Option<Setup>,
+        setups: Vec<Setup>,
     },
 }
 

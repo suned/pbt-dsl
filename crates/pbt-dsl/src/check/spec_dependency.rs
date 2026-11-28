@@ -242,6 +242,13 @@ impl Checker {
             tls,
             settings: Vec::new(),
             resources: Vec::new(),
+            // Run live, it is reached where its service is (ADR 0063).
+            live: self.live_specs.get(&name.name).map(|prefix| {
+                ports
+                    .iter()
+                    .map(|(entry, port)| (entry.clone(), format!("{prefix}__{port}")))
+                    .collect()
+            }),
             spec: Some(Arc::new(SpecDef {
                 file: path,
                 src,
