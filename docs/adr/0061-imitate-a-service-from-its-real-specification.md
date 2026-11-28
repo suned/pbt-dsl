@@ -39,15 +39,17 @@ cannot do that, imitated or live.
 ## Options considered
 
 1. **Which services of an imitated specification are imitated.**
-   - (a) **Its one service reached over HTTP answers requests, and its consumers consume** (3 below). One
-     address for the dependency, as now. A specification with two services reached over HTTP is still a
-     mistake to imitate.
-   - (b) Every service, each at an address of its own. More addresses in the `dependency` block, for a
-     case none of the three has.
+   - (a) Its one service reached over HTTP answers requests, and its consumers consume (3 below). One
+     address for the dependency, as now, and a specification with two services reached over HTTP, such as
+     an API and an admin API over one store, cannot be imitated, though ADR 0059 makes it the natural
+     specification of that service.
+   - (b) **Every service reached over HTTP answers requests, each at an address of its own, and its
+     consumers consume.** A request is matched against the actions of the service at the address it
+     arrived at, whose request lines already name that service. What it costs is naming: two functions may
+     both have `url public`, so a port's name alone no longer says which service is meant.
    - (c) One service only, as now. The stand-ins stay.
 2. **A function's URL as the port.**
-   - (a) **`url <name>` counts as its port**, and the dependency's address stands for it: `{core.public}`
-     is where the imitation is, as `{core}` is.
+   - (a) **`url <name>` counts as its port**, as a `server` platform's ports do.
    - (b) Only specifications on the `server` platform can be imitated. The stand-ins stay.
 3. **Messages to an imitated specification's consumers.**
    - (a) **Its consumers consume**: its own declarations of infrastructure, such as an EventBridge rule and
@@ -75,11 +77,17 @@ cannot do that, imitated or live.
 
 ## Decision
 
-1a, 2a, 3a, 4a, 5. This amends ADR 0031's rule that an imitated specification has one service and one
+1b, 2a, 3a, 4a, 5. This amends ADR 0031's rule that an imitated specification has one service and one
 port, and its rule that an imitated specification's own `dependency` blocks are not imitated with it.
 
-- **An imitated specification** may have services of any platform. The one reached over HTTP, by a port or
-  a function's `url`, answers requests at the dependency's address. Its other services consume.
+- **An imitated specification** may have services of any platform. Each service reached over HTTP, by a
+  port or a function's `url`, answers requests at an address of its own; a request is matched against the
+  actions of the service it arrived at. Its other services consume.
+- **Where the service under test reaches each one**: `{<dependency>.<port>}`, as now, when the
+  specification has one service reached over HTTP, and `{<dependency>.<service>.<port>}` when it has
+  several, as in `{core.api.public}`. `{<dependency>}` stands for the address when there is one such
+  service. Whether the `dependency` block gives an address for each service with `at`, or the framework
+  chooses them, as it answers every name a service looks up, is for the record that implements this.
 - **Its infrastructure joins the run's**, by the names the infrastructure knows things by. Two
   declarations of one queue or bus that disagree, such as in a visibility timeout, are a mistake in the
   specifications.
