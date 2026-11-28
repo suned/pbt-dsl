@@ -435,7 +435,7 @@ fn vms<'a>(
         for r in pbt_dsl::entry_points(d) {
             addresses.insert(
                 format!("{}.{r}", d.name),
-                format!("{r}.{}:{}", d.host, d.port),
+                format!("{}.{}:{}", entry_label(&r), d.host, d.port),
             );
         }
     }
@@ -628,7 +628,7 @@ fn vms<'a>(
                 });
                 for r in pbt_dsl::entry_points(d) {
                     endpoints.push(pbt_vm::Endpoint {
-                        host: format!("{r}.{}", d.host),
+                        host: format!("{}.{}", entry_label(&r), d.host),
                         port: d.port,
                         server: None,
                         forward: Some(infra.entry_addr(i, &r, pbt_imitation::Client::Service)),
@@ -1086,6 +1086,12 @@ fn cache_dir(options: &RunOptions) -> PathBuf {
             let home = std::env::var_os("HOME").map_or(PathBuf::from("."), PathBuf::from);
             home.join(".cache/pbt")
         })
+}
+
+/// An entry point's name as labels of a host name: a port of a dependency imitated from a specification may
+/// be `<service>.<port>`, and a name may have a `_`, which a host name may not (ADR 0061).
+fn entry_label(entry: &str) -> String {
+    entry.replace('_', "-")
 }
 
 #[cfg(test)]

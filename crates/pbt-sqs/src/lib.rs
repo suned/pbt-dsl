@@ -304,6 +304,10 @@ struct State {
 /// A message's attributes, by name: each a data type, `String` or `Number`, and its value as text.
 type Attributes = BTreeMap<String, (String, String)>;
 
+/// The operation by which a consumer the framework imitates takes a message from a queue and deletes it at
+/// once (ADR 0061). It is not one a specification writes.
+pub const TAKE: &str = "take";
+
 /// The most attributes on one message.
 const MAX_ATTRIBUTES: usize = 10;
 
@@ -1190,9 +1194,14 @@ impl Instance for State {
         };
         // Whether the service is waiting for messages does not matter: what is delivered waits for its
         // next receive, so that what may happen next does not depend on when that arrives.
-        operation == "deliver"
-            && q.pending.is_empty()
-            && (!self.visible(resource).is_empty() || !self.deleted(resource).is_empty())
+        let something = !self.visible(resource).is_empty() || !self.deleted(resource).is_empty();
+        match operation {
+            "deliver" => q.pending.is_empty() && something,
+            // Only while something new waits, so that what was taken is taken again only beside it, and a
+            // step boundary has something to take only finitely often.
+            TAKE => !self.visible(resource).is_empty(),
+            _ => false,
+        }
     }
 
     fn perform(
@@ -1265,6 +1274,33 @@ impl Instance for State {
                     })?;
                 Ok(Performed {
                     binds: vec![Val::Handle(index as u64)],
+                    ..Performed::default()
+                })
+            }
+            // A consumer the framework imitates takes one message, and is done with it at once (ADR 0061).
+            TAKE => {
+                if !self.ready(TAKE, resource) {
+                    return Err(Refusal::Mistake(format!(
+                        "nothing can be taken from `{resource}` now"
+                    )));
+                }
+                let visible = self.visible(resource);
+                let deleted = self.deleted(resource);
+                let again = c.choose("redelivery", u64::from(!deleted.is_empty())) == 1;
+                let pool = if again { &deleted } else { &visible };
+                let point = if again { "redelivery" } else { "reordering" };
+                let i = pool[c.choose(point, pool.len() as u64 - 1) as usize];
+                let m = &mut self.messages[i];
+                m.received += 1;
+                m.first_received.get_or_insert(self.now);
+                m.deleted = true;
+                Ok(Performed {
+                    delivered: vec![Val::Handle(i as u64)],
+                    departures: if again {
+                        vec!["redelivery"]
+                    } else {
+                        Vec::new()
+                    },
                     ..Performed::default()
                 })
             }
@@ -1373,6 +1409,19 @@ impl Instance for State {
 
     fn observations(&mut self) -> Vec<Observed> {
         std::mem::take(&mut self.observations)
+    }
+
+    fn put(&self, handle: u64) -> Option<Vec<(String, Val)>> {
+        let m = self.messages.get(usize::try_from(handle).ok()?)?;
+        let mut fields = vec![("body".to_string(), Val::from_body(&m.body))];
+        if let Some(g) = &m.group {
+            fields.push(("group".to_string(), Val::Text(g.clone())));
+        }
+        if let Some(d) = &m.deduplication {
+            fields.push(("deduplication".to_string(), Val::Text(d.clone())));
+        }
+        fields.push(("attributes".to_string(), attributes_val(&m.attributes)));
+        Some(fields)
     }
 }
 

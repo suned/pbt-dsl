@@ -818,6 +818,21 @@ impl Instance for State {
         std::mem::take(&mut self.observations)
     }
 
+    fn put(&self, handle: u64) -> Option<Vec<(String, Val)>> {
+        let e = &self.events.get(usize::try_from(handle).ok()?)?.envelope;
+        let mut fields = vec![
+            ("source".to_string(), Val::from_json(&e["source"])),
+            ("detail_type".to_string(), Val::from_json(&e["detail-type"])),
+            ("detail".to_string(), Val::from_json(&e["detail"])),
+        ];
+        if e.get("resources")
+            .is_some_and(|r| r.as_array().is_some_and(|r| !r.is_empty()))
+        {
+            fields.push(("resources".to_string(), Val::from_json(&e["resources"])));
+        }
+        Some(fields)
+    }
+
     fn route(&mut self, now: i64, c: &mut dyn Chooser) -> Vec<Forward> {
         self.now = self.now.max(now);
         if self.unrouted.is_empty() {

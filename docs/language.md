@@ -1067,14 +1067,24 @@ action placement(m from one of placed_order) {
 - **An operation that delivers to the service**, such as `deliver`, is chosen only when the contract
   allows a delivery, as when a queue has a message to deliver. What is delivered is the imitation's pick,
   and reaches the service when it next asks, so that what may happen next never depends on when its
-  requests arrive: each thing goes to the action whose argument can be drawn as it, with `one of <state>`, and such
-  an action has that one argument. Several things delivered at once, such as messages in one receive, are
+  requests arrive: each thing goes to the action that takes it. Several things delivered at once, such as messages in one receive, are
   that many actions in one step, in the order delivered, each seeing the model as the one before left it;
   a report shows them on one line, with the choice points at which the infrastructure departed from what
   it usually does, such as `(redelivery)`. What those actions expect is checked under the delivery's name,
   such as `sqs deliver on orders`, since a consumer may handle what comes together as one, and shrinking
-  may change which of them sees a failure first. A thing no action handles, or more than one would, is a
-  mistake in the specification.
+  may change which of them sees a failure first.
+- **What an action takes** ([ADR 0062](adr/0062-read-a-delivered-message-and-address-an-imitated-service.md))
+  is what its argument can be drawn as, with `one of <state>`, for an action with that one argument, as
+  `m` in `action handle(m from one of sent)`; or what meets the patterns after its delivery line's `with`,
+  for an action with no arguments. The patterns are on the fields of the operation that put the thing, all
+  of one: an EventBridge event's `source`, `detail_type` and `detail`, also when a rule sent it to a queue,
+  or a message's `body`, `group`, `deduplication` and `attributes`. They are patterns as an effect line's
+  are, with `any`, `where` and `...`, and a field left out is not checked. What they bind, the rest of the
+  action reads, its rules included. The slot is then `any <name>`, which names the thing, or left out:
+  `do sqs deliver from sqs.inbox with source "pluto.auth@UserCreated", detail {"userId": any person, ...}`.
+- **A thing more than one action takes** is a mistake in the specification. **A thing no action takes**
+  breaks what its consumer relies on: when the service put it, it is an `effect` violation naming the step
+  that put it; when the specification put it, with a `do` line, it is a mistake in the specification.
 - **The step ends when the service is done**: every imitation has nothing left to do, such as no message
   delivered and not yet deleted, or every Lambda event source reading it waits for messages again, and the
   service has sent nothing new for a moment. The `expect response`
@@ -1128,7 +1138,7 @@ and messages' attributes ([ADR 0055](adr/0055-imitate-sqs-message-attributes.md)
 | Settings | `account` (`"000000000000"`), `region` (`"eu-west-1"`) |
 | Resource | `queue`, with `name` (the resource's), `fifo` (`false`), `visibility_timeout` (`30s`), `delay` (`0s`), `receive_wait` (`0s`), `maximum_message_size` (`262144`), `retention`, `content_based_deduplication` (`false`), `deduplication_scope` (`"queue"` or `"message_group"`) |
 | `do sqs send new <message> to <dependency>.<queue> with body <value>[, group <text>][, deduplication <text>][, attributes <object>]` | another service sends a message; text is sent as it is, anything else as JSON |
-| `do sqs deliver <message> from <dependency>.<queue>` | the service's receive gets messages; result field `deleted`: whether the service deleted the message before it was done with the step |
+| `do sqs deliver [<message> \| any <message>] from <dependency>.<queue> [with <field> <pattern>, …]` | the service's receive gets messages; result field `deleted`: whether the service deleted the message before it was done with the step |
 | `expect sqs send to <dependency>.<queue> [with body <pattern>, group <text>, deduplication <text>, attributes <pattern>]` | the service sent a message, alone or in a batch |
 | `sqs.<queue>` | the bodies of the messages in the queue, oldest first, those in flight included; a body that is JSON is read as its value |
 
@@ -1189,7 +1199,7 @@ dependency eventbridge {
 | Resource `rule` | `bus`, a bus of the dependency (required); `pattern`, an EventBridge event pattern as JSON (required) |
 | Resource `target` | `rule` (required); exactly one of `queue`, an SQS queue of another dependency, and `function`, a service on `lambda`; `group`, a FIFO queue's message group; at most one of `input` (a constant JSON value), `input_path` (a JSONPath, such as `"$.detail"`), and `input_paths` with `input_template`; without them the target gets the event's envelope |
 | `do eventbridge put new <event> to <dependency>.<bus> with source <text>, detail_type <text>, detail <object>[, resources <list>]` | another service puts an event |
-| `do eventbridge deliver <event> to <dependency>.<target>` | for a target that names a function, its platform invokes it with the event; result field `succeeded`: whether the invocation returned without an error or a timeout |
+| `do eventbridge deliver [<event> \| any <event>] to <dependency>.<target> [with <field> <pattern>, …]` | for a target that names a function, its platform invokes it with the event; result field `succeeded`: whether the invocation returned without an error or a timeout |
 | `expect eventbridge put [new <event>] to <dependency>.<bus> [with source <text>, detail_type <text>, detail <pattern>, resources <list>]` | the service put an event, alone or with others in one call |
 | `eventbridge.<bus>` | the events the bus accepted, oldest first, each as `{"source": …, "detail-type": …, "detail": …}`; of a rule, those it matched; of a target, those it was sent |
 
@@ -1486,23 +1496,44 @@ services, is imitated from that specification
 
 ```text
 dependency provider {
-  imitate "provider.pbt" at "provider.test:80"
+  imitate "provider.pbt"
   webhook_url = "http://{deposits.api}/webhooks/provider"
   secret = "whsec_test"
 }
 ```
 
-- **`imitate "<file>" at "<host>:<port>"`** names the specification, relative to this one, and where the
-  service reaches it, as for any imitation: on the host, over TLS at an `https://` address, and at
-  `{<dependency>}` in `command` and `env`, or `{<dependency>.<port>}`, which stands for the same address.
+- **`imitate "<file>"`** names the specification, relative to this one. The framework places each of its
+  ports, at a host of its own ([ADR 0062](adr/0062-read-a-delivered-message-and-address-an-imitated-service.md)),
+  and the service reaches it only through `{…}` in `command` and `env`: `{<dependency>.<port>}`, or
+  `{<dependency>}` for the same address, when one of the specification's services is reached over HTTP;
+  `{<dependency>.<service>.<port>}` when several are, as in `{store.admin.public}`
+  ([ADR 0061](adr/0061-imitate-a-service-from-its-real-specification.md)). An effect line names a port
+  the same way after `to`. An `at` is a mistake, and so is `{<dependency>}` with several services.
   The other lines give each `setting` of the specification a value. A setting's value is text, in which
   `{<service>.<port>}` stands for where that port is reached. A setting the specification does not
   declare, and one it declares without a value, are mistakes.
-- **The dependency's specification** is an ordinary one, with one `service` block and one port. Its
-  `service` block declares `setting <name>` for each value its user gives, read by name in its actions as
+- **The dependency's specification** is an ordinary one, of services on any platform. Each port of a
+  service reached over HTTP, a `server` platform's ports and a function's `url`, answers requests, and a
+  request is matched against the actions of the service whose port it reached. A `service` block
+  declares `setting <name>` for each value its user gives, read by name in its actions as
   text. A service with settings may have no `image`: it can then only be imitated.
 - **What is imitated**: its request lines, rules, `expect response` lines and `afterwards` lines. Its effect
-  lines are not performed, and its own `dependency` blocks are not imitated with it.
+  lines are not performed. Its images, `command`s, `setup`s and the dependencies it runs from an image are
+  not used, nor are the dependencies it imitates from specifications of their own.
+- **Its infrastructure joins the run's** ([ADR 0061](adr/0061-imitate-a-service-from-its-real-specification.md)):
+  each queue and bus it declares is the run's of the same name in AWS, in a dependency of the same
+  imitation and account, and its other resources, such as an EventBridge rule and its target, are added to
+  that dependency, or to one of their own when the run has none. One queue or bus declared unlike the run's
+  declaration of it is a mistake in the specifications. A target that invokes one of its functions is not
+  imitated yet.
+- **What reaches one of its consumers**, a delivery action on one of its queues, is taken at a step
+  boundary the test case chooses, among the queues with something new waiting, and shrinks towards a test
+  case without it; it may take a message it took before. The report shows it as a step of its own, such as
+  `people: deliver UserCreated (from sign_up#1)`. The message goes to the action that takes it, which reads
+  it with patterns ([ADR 0062](adr/0062-read-a-delivered-message-and-address-an-imitated-service.md)), and
+  the imitation applies the action's rule and `afterwards` lines. What none takes is an `effect` violation
+  when the service put it, and a mistake in the specifications when a specification did. What is never
+  taken is not taken at settling.
 - **A request the service sends it** is answered by the action whose request line reads it back: the
   method, the path with each argument where `{…}` writes it, each header the line gives, and a body built
   from the arguments as they are. Every argument must be read back. The imitation applies the rule that

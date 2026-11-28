@@ -67,7 +67,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0028](0028-generate-structured-and-invalid-input.md) | Generate structured and invalid input | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0029](0029-shrink-structured-values-by-zeroing-and-realigning-spans.md) | Shrink structured values by zeroing and realigning spans | Accepted |
 | [0030](0030-resources-in-the-dsl.md) | Resources in the DSL | Accepted; amended by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) |
-| [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Accepted |
+| [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Accepted; amended by [0061](0061-imitate-a-service-from-its-real-specification.md), [0062](0062-read-a-delivered-message-and-address-an-imitated-service.md) |
 | [0032](0032-declare-a-protocol-s-request-form-fields-and-settings-as-data.md) | Declare a protocol's request form, fields and settings as data | Accepted; amended by [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0033](0033-graphql-in-the-dsl.md) | GraphQL in the DSL | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
 | [0034](0034-graphql-subscriptions-in-the-dsl.md) | GraphQL subscriptions in the DSL | Accepted; amended by [0036](0036-check-events-after-their-action-while-later-actions-run.md) (superseded by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md)), [0039](0039-mark-an-action-s-stimulus-with-do.md), [0040](0040-make-the-dsl-s-syntax-consistent.md) |
@@ -97,3 +97,5 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0058](0058-search-the-model-for-a-path-to-each-rule.md) | Search the model for a path to each rule | Proposed |
 | [0059](0059-keep-one-model-per-service-and-choose-per-run-how-each-runs.md) | Keep one model per service and choose per run how each runs | Proposed |
 | [0060](0060-state-rules-over-the-whole-run-in-invariants.md) | State rules over the whole run in invariants | Proposed |
+| [0061](0061-imitate-a-service-from-its-real-specification.md) | Imitate a service from its real specification | Accepted |
+| [0062](0062-read-a-delivered-message-and-address-an-imitated-service.md) | Read a delivered message and address an imitated service | Accepted |

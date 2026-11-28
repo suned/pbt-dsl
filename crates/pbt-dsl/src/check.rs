@@ -15,7 +15,10 @@ use crate::random::Alt;
 use crate::syntax::*;
 use crate::value::Value;
 
+mod joined;
 mod spec_dependency;
+
+pub use joined::ImitatedConsumer;
 pub use spec_dependency::SpecDef;
 use spec_dependency::SpecInfo;
 
@@ -46,6 +49,9 @@ pub struct Program {
     pub setting_names: Vec<String>,
     /// The blocks after `eventually … from` lines, as actions (ADR 0052).
     pub reactions: Vec<ActionDef>,
+    /// The consumers of the dependencies imitated from their specifications, which take what reaches
+    /// their queues at step boundaries (ADR 0061).
+    pub imitated_consumers: Vec<ImitatedConsumer>,
 }
 
 /// A dependency run from its own image, in a VM of its own (ADR 0045).
@@ -117,9 +123,25 @@ pub struct OperationDef {
     pub args: Vec<(String, Expr)>,
     /// The names the head's `any` slots bind, in order, which the rest of the action reads as arguments.
     pub binds: Vec<String>,
-    /// For an operation that delivers: the argument that is what is delivered, and the state it is drawn
-    /// from with `one of`.
-    pub delivers: Option<(String, String)>,
+    /// For an operation that delivers: what its actions take of what is delivered.
+    pub delivers: Option<Delivers>,
+}
+
+/// What an action whose stimulus delivers takes (ADR 0038, 0062): a thing goes to the action whose argument
+/// can be drawn as it, or whose patterns it meets.
+#[derive(Debug, Clone, Default)]
+pub struct Delivers {
+    /// The argument that is what is delivered, and the state it is drawn from with `one of`.
+    pub drawn: Option<(String, String)>,
+    /// The name `any` gives what is delivered, in the line's slot.
+    pub handle: Option<String>,
+    /// Patterns on the fields of the operation that put what is delivered, by name, such as an event's
+    /// `detail`.
+    pub reads: Vec<(String, Expr)>,
+    /// The names the patterns bind, in the order they bind them.
+    pub binds: Vec<String>,
+    /// The conditions after the patterns' `any`s, joined with `and` (ADR 0042).
+    pub where_: Option<Expr>,
 }
 
 /// A destination the service may connect to (ADR 0021).
@@ -447,6 +469,8 @@ pub enum EffectDefKind {
     /// patterns after `answered with` for what it got back (ADR 0031).
     Call {
         dependency: String,
+        /// The port it is to, as the user's specification names it (ADR 0061).
+        entry: String,
         method: String,
         path: PathPattern,
         headers: Option<Expr>,
@@ -648,6 +672,8 @@ struct Checker {
     setting_names: Vec<String>,
     /// The dependencies imitated from a specification, by name (ADR 0031).
     spec_deps: BTreeMap<String, SpecInfo>,
+    /// The consumers of the dependencies imitated from their specifications (ADR 0061).
+    imitated_consumers: Vec<ImitatedConsumer>,
     /// Their `random` definitions, which come first in the user's own.
     imported_randoms: Vec<RandomDef>,
     /// The ports their settings name, checked once the services are known.
@@ -966,6 +992,25 @@ pub(crate) fn binds_in_text(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Str(parts) if parts.iter().any(|p| matches!(p, StrPart::Interp(x) if matches!(x.kind, ExprKind::Any(..)))))
 }
 
+/// The conditions after the `any`s in pattern `e`, in order (ADR 0042).
+fn any_conditions(e: &Expr, out: &mut Vec<Expr>) {
+    match &e.kind {
+        ExprKind::Any(_, Some(c)) => out.push((**c).clone()),
+        ExprKind::Object { fields, .. } => {
+            fields.iter().for_each(|f| any_conditions(&f.value, out));
+        }
+        ExprKind::List { items, .. } => items.iter().for_each(|x| any_conditions(x, out)),
+        ExprKind::Str(parts) => {
+            for p in parts {
+                if let StrPart::Interp(x) = p {
+                    any_conditions(x, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether `e` reads any of `names`.
 fn mentions(e: &Expr, names: &BTreeMap<String, Ty>) -> bool {
     let sub = |x: &Expr| mentions(x, names);
@@ -1198,6 +1243,16 @@ impl Checker {
                 }
             }
         }
+        // The infrastructure of a dependency imitated from its specification joins the run's (ADR 0061).
+        let spans: BTreeMap<String, Span> = file
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Dependency(d) => Some((d.name.name.clone(), d.name.span.clone())),
+                _ => None,
+            })
+            .collect();
+        self.imitated_consumers = self.join_infrastructure(&spans);
         // Declarations first, so that order in the file does not matter.
         for item in &file.items {
             match &item.kind {
@@ -1481,6 +1536,7 @@ impl Checker {
             runs: std::mem::take(&mut self.runs),
             setting_names: std::mem::take(&mut self.setting_names),
             reactions: std::mem::take(&mut self.reactions),
+            imitated_consumers: std::mem::take(&mut self.imitated_consumers),
         }
     }
 
@@ -2271,6 +2327,25 @@ impl Checker {
                 StrPart::Lit(s) => out.push(TemplatePart::Lit(s.clone())),
                 StrPart::Interp(inner) => match &inner.kind {
                     ExprKind::Name(n) if own.contains(n) => out.push(TemplatePart::Port(n.clone())),
+                    // A dependency imitated from a specification with several services reached over HTTP has
+                    // no one address (ADR 0061).
+                    ExprKind::Name(n)
+                        if self.spec_deps.get(n).is_some_and(|i| i.ports.len() > 1) =>
+                    {
+                        let ports = self.spec_deps[n]
+                            .ports
+                            .iter()
+                            .map(|(e, _)| format!("`{{{n}.{e}}}`"))
+                            .collect::<Vec<_>>();
+                        self.error(
+                            inner.span.clone(),
+                            format!(
+                                "`{n}` is reached at several ports; name one: {}",
+                                ports.join(", ")
+                            ),
+                        );
+                        ok = false;
+                    }
                     // A dependency whose block has a mistake is reported there.
                     ExprKind::Name(n) if self.dependency_names.contains(n) => {
                         out.push(TemplatePart::Dependency(n.clone()))
@@ -2308,10 +2383,9 @@ impl Checker {
                     // The port of a dependency imitated from a specification is reached where the
                     // dependency is (ADR 0031).
                     ExprKind::Read(dependency, port)
-                        if self
-                            .spec_deps
-                            .get(&dependency.name)
-                            .is_some_and(|i| i.port == port.name) =>
+                        if self.spec_deps.get(&dependency.name).is_some_and(
+                            |i| matches!(i.ports.as_slice(), [(e, _)] if *e == port.name),
+                        ) =>
                     {
                         out.push(TemplatePart::Dependency(dependency.name.clone()))
                     }
@@ -2331,6 +2405,26 @@ impl Checker {
                             );
                             ok = false;
                         }
+                    }
+                    // Not a port of a dependency imitated from a specification (ADR 0061).
+                    ExprKind::Read(dependency, port)
+                        if self.spec_deps.contains_key(&dependency.name) =>
+                    {
+                        let ports = &self.spec_deps[&dependency.name].ports;
+                        let known = protocol::names(ports.iter().map(|(e, _)| e.as_str()));
+                        let its = if ports.len() == 1 {
+                            "its port is"
+                        } else {
+                            "its ports are"
+                        };
+                        self.error(
+                            port.span.clone(),
+                            format!(
+                                "`{}` is not a port of `{}`; {its} {known}",
+                                port.name, dependency.name
+                            ),
+                        );
+                        ok = false;
                     }
                     ExprKind::Read(dependency, output)
                         if self.dependency_names.contains(&dependency.name) =>
@@ -4001,7 +4095,11 @@ impl Checker {
             return None;
         };
         let decl = imitation.declaration();
-        let (host, port, tls) = self.dependency_at(&d.at, "\"sqs.test:80\"", true)?;
+        let (host, port, tls) = self.dependency_at(
+            d.at.as_ref().expect("parsed with `at`"),
+            "\"sqs.test:80\"",
+            true,
+        )?;
         let mut lines = Vec::new();
         let mut resources = Vec::new();
         // Settings that name another resource of this dependency, checked once all of them are known.
@@ -4200,7 +4298,11 @@ impl Checker {
             self.error(d.name.span.clone(), "the image cannot be empty");
         }
         let at = self
-            .dependency_at(&d.at, "\"dynamodb.test:8000\"", false)
+            .dependency_at(
+                d.at.as_ref().expect("parsed with `at`"),
+                "\"dynamodb.test:8000\"",
+                false,
+            )
             .map(|(host, port, _)| (host, port));
         let mut config = ServiceConfig::new(&name.name);
         self.runs_entries(entries, &mut config, "dependency");
@@ -4596,7 +4698,9 @@ impl Checker {
             s
         };
         let wrong_place = op.place.as_ref().filter(|p| p.word.name != od.place);
-        if op.head.len() != od.head.len() || wrong_place.is_some() {
+        // What a delivery delivers may be left unnamed, when the action reads it with patterns (ADR 0062).
+        let unnamed = od.delivers && op.head.is_empty();
+        if (op.head.len() != od.head.len() && !unnamed) || wrong_place.is_some() {
             let span = wrong_place.map_or(op.name.span.clone(), |p| p.word.span.clone());
             self.error(
                 span,
@@ -4617,7 +4721,8 @@ impl Checker {
         };
         let mut args = Vec::new();
         let mut binds = Vec::new();
-        let mut delivers = None;
+        let mut delivers = od.delivers.then(Delivers::default);
+        let mut read_binds: Vec<(String, Ty, Span)> = Vec::new();
         for (part, e) in od.head.iter().zip(&op.head) {
             match part {
                 Part::Word(w) => {
@@ -4657,6 +4762,21 @@ impl Checker {
                     }
                 },
                 Part::Slot { name, ty } if od.delivers && *ty == Type::Handle => {
+                    // `any <name>` names what is delivered, for an action that reads it with patterns
+                    // (ADR 0062).
+                    if let ExprKind::Any(id, cond) = &e.kind {
+                        if let Some(cond) = cond {
+                            self.error(
+                                cond.span.clone(),
+                                format!("the {name} is taken by the patterns after `with`; a condition belongs beside an `any` among them"),
+                            );
+                        }
+                        read_binds.push((id.name.clone(), Ty::Handle, id.span.clone()));
+                        if let Some(d) = delivers.as_mut() {
+                            d.handle = Some(id.name.clone());
+                        }
+                        continue;
+                    }
                     // What is delivered is the imitation's pick, which the action whose argument can be drawn
                     // as it handles (ADR 0038).
                     let drawn = match &e.kind {
@@ -4676,12 +4796,17 @@ impl Checker {
                         _ => None,
                     };
                     match drawn {
-                        Some(d) => delivers = Some(d),
+                        Some(drawn) => {
+                            if let Some(d) = delivers.as_mut() {
+                                d.drawn = Some(drawn);
+                            }
+                        }
                         None => self.error(
                             e.span.clone(),
                             format!(
-                                "the {name} `{}` delivers is its pick; write an argument drawn with `one of <state>`, such as `m` in `action handle(m from one of sent)`, and the action handles what can be drawn as it",
-                                dep.name
+                                "the {name} `{}` delivers is its pick; write an argument drawn with `one of <state>`, such as `m` in `action handle(m from one of sent)`, `any {}` with patterns after `with` on what put it, or leave it out (ADR 0062)",
+                                dep.name,
+                                &name[..1]
                             ),
                         ),
                     }
@@ -4692,7 +4817,10 @@ impl Checker {
                 }
             }
         }
-        for (field, value) in &op.with {
+        if od.delivers {
+            self.delivery_reads(op, &dep, &scope, &mut read_binds, delivers.as_mut());
+        }
+        for (field, value) in op.with.iter().filter(|_| !od.delivers) {
             let Some(f) = od.fields.iter().find(|f| f.name == field.name) else {
                 self.infer(value, &scope);
                 self.error(
@@ -4725,12 +4853,35 @@ impl Checker {
                 );
             }
         }
-        if od.delivers && params.len() != 1 {
+        let drawn = delivers.as_ref().is_some_and(|d| d.drawn.is_some());
+        // A slot that is neither has been reported; what the action has besides would only repeat it.
+        let named = !op.head.is_empty();
+        let slot_bad = named && !drawn && delivers.as_ref().is_some_and(|d| d.handle.is_none());
+        if od.delivers && drawn && params.len() != 1 {
             self.error(
                 op.name.span.clone(),
                 format!(
                     "an action that `{}` delivers to has one argument: what is delivered",
                     dep.name
+                ),
+            );
+        }
+        if od.delivers && !drawn && !slot_bad && !params.is_empty() {
+            self.error(
+                params[0].name.span.clone(),
+                format!(
+                    "an action that reads what `{}` delivers with patterns has no arguments: what it reads is bound by the patterns' `any`s (ADR 0062)",
+                    dep.name
+                ),
+            );
+        }
+        if od.delivers && !drawn && !slot_bad && op.with.is_empty() {
+            self.error(
+                op.name.span.clone(),
+                format!(
+                    "this action would take everything `{}` delivers on `{}`; say what it takes with patterns after `with`, on the fields of what put it, or draw it with `one of <state>` (ADR 0062)",
+                    dep.name,
+                    resource.as_deref().unwrap_or_default()
                 ),
             );
         }
@@ -4747,8 +4898,98 @@ impl Checker {
                 binds: binds.iter().map(|(n, _, _)| n.clone()).collect(),
                 delivers,
             },
-            binds,
+            binds.into_iter().chain(read_binds).collect(),
         ))
+    }
+
+    /// Checks a delivery line's fields (ADR 0062): patterns on the fields of the operation that put what is
+    /// delivered, of one imitation's operation, such as an event's `source` and `detail`, binding with `any`.
+    fn delivery_reads(
+        &mut self,
+        op: &Operation,
+        dep: &DependencyDef,
+        scope: &Scope,
+        bound: &mut Vec<(String, Ty, Span)>,
+        delivers: Option<&mut Delivers>,
+    ) {
+        if op.with.is_empty() {
+            return;
+        }
+        let puts = crate::imitation::put_fields(&dep.imitation);
+        let named: Vec<&str> = op.with.iter().map(|(f, _)| f.name.as_str()).collect();
+        let Some((_, fields)) = puts
+            .iter()
+            .find(|(_, fields)| named.iter().all(|n| fields.iter().any(|f| f.name == *n)))
+        else {
+            let forms: Vec<String> = puts
+                .iter()
+                .map(|(imitation, fields)| {
+                    format!(
+                        "{} for what `{imitation}` put",
+                        protocol::names(fields.iter().map(|f| f.name))
+                    )
+                })
+                .collect();
+            self.error(
+                op.with[0].0.span.clone(),
+                format!(
+                    "a delivery line reads the fields of the operation that put what it delivers, all of one: {}",
+                    forms.join("; ")
+                ),
+            );
+            for (_, value) in &op.with {
+                self.infer(value, scope);
+            }
+            return;
+        };
+        let mut reads = Vec::new();
+        let start = bound.len();
+        for (field, value) in &op.with {
+            if reads.iter().any(|(n, _): &(String, Expr)| *n == field.name) {
+                self.error(
+                    field.span.clone(),
+                    format!("`{}` is given twice", field.name),
+                );
+                continue;
+            }
+            let ty = fields
+                .iter()
+                .find(|f| f.name == field.name)
+                .expect("found above")
+                .ty;
+            self.imitation_pattern(ty, value, scope, bound, &format!("`{}`", field.name));
+            reads.push((field.name.clone(), value.clone()));
+        }
+        let names: Vec<String> = bound[start..].iter().map(|(n, _, _)| n.clone()).collect();
+        let mut conditions = Vec::new();
+        for (_, value) in &reads {
+            any_conditions(value, &mut conditions);
+        }
+        let mut params = scope.params.clone();
+        for (n, ty, _) in &bound[..] {
+            params.insert(n.clone(), ty.clone());
+        }
+        let cond_scope = Scope {
+            params: &params,
+            bindings: None,
+            states: true,
+            context: "",
+        };
+        for c in &conditions {
+            self.condition(c, &cond_scope, "`where`");
+        }
+        let where_ = conditions.into_iter().reduce(|a, b| {
+            let span = a.span.start..b.span.end;
+            Expr {
+                kind: ExprKind::Binary(BinOp::And, Box::new(a), Box::new(b)),
+                span,
+            }
+        });
+        if let Some(d) = delivers {
+            d.reads = reads;
+            d.binds = names;
+            d.where_ = where_;
+        }
     }
 
     /// Checks an effect line about an imitated dependency (ADR 0038): one of its observations, with values

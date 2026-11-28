@@ -25,6 +25,40 @@ pub fn imitation(name: &str) -> Option<&'static dyn Imitation> {
         .map(|i| &**i)
 }
 
+/// What a delivery line of imitation `name` may read of what it delivers (ADR 0062): for each operation
+/// that puts what reaches it, its own and that of any imitation whose resources send to it, the imitation's
+/// name and the operation's fields. The operation that puts is the one that makes a handle and delivers
+/// nothing, such as `sqs send`.
+pub fn put_fields(name: &str) -> Vec<(&'static str, &'static [pbt_imitation::Field])> {
+    IMITATIONS
+        .iter()
+        .map(|i| i.declaration())
+        .filter(|d| {
+            d.name == name
+                || d.resources.iter().any(|r| {
+                    r.settings.iter().any(
+                        |s| matches!(s.ty, Type::Reference { imitation, .. } if imitation == name),
+                    )
+                })
+        })
+        .filter_map(|d| {
+            let put = d.operations.iter().find(|o| {
+                !o.delivers
+                    && o.head.iter().any(|p| {
+                        matches!(
+                            p,
+                            pbt_imitation::Part::Binds {
+                                ty: Type::Handle,
+                                ..
+                            }
+                        )
+                    })
+            })?;
+            Some((d.name, put.fields.as_slice()))
+        })
+        .collect()
+}
+
 /// The names of the imitations, for messages: "`sqs`".
 pub fn known() -> String {
     IMITATIONS

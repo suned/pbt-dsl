@@ -17,10 +17,20 @@ fn dir(service: &str) -> PathBuf {
 }
 
 fn run(service: &str, variant: &str, cases: usize) -> stateful::Report<pbt_dsl::Call> {
+    let src = std::fs::read_to_string(dir(service).join(format!("{service}.pbt")))
+        .expect("the specification");
+    run_src(service, &src, variant, cases)
+}
+
+fn run_src(
+    service: &str,
+    src: &str,
+    variant: &str,
+    cases: usize,
+) -> stateful::Report<pbt_dsl::Call> {
     let dir = dir(service);
     let name = format!("{service}.pbt");
-    let src = std::fs::read_to_string(dir.join(&name)).expect("the specification");
-    let spec = Spec::parse_in(&name, &src, &dir).unwrap_or_else(|e| panic!("{e}"));
+    let spec = Spec::parse_in(&name, src, &dir).unwrap_or_else(|e| panic!("{e}"));
     let options = RunOptions {
         no_isolation: true,
         free_ports: true,
@@ -119,5 +129,30 @@ fn bugs_of_other_services_pass_each_service() {
             "{variant}: {:#?}",
             report.result
         );
+    }
+}
+
+// A call line outside the rules is taken whether or not it binds a value for them (ADR 0031): here the
+// stock is read before every placement, and the rules test the model instead of the answer.
+#[test]
+fn a_call_line_outside_the_rules_that_binds_nothing_is_taken() {
+    let src =
+        std::fs::read_to_string(dir("checkout").join("checkout.pbt")).expect("the specification");
+    let src = src
+        .replacen(
+            r#"expect http GET "/stock/{sku}" to inventory.api answered with status any found"#,
+            r#"expect http GET "/stock/{sku}" to inventory.api"#,
+            1,
+        )
+        .replacen(
+            "when found == 404 ->",
+            "when sku not in inventory.stock ->",
+            1,
+        );
+    let report = run_src("checkout", &src, "correct", 100);
+    let steps = steps(&report);
+    match report.result {
+        RunResult::Passed { .. } => {}
+        other => panic!("{other:#?}\n{steps:?}"),
     }
 }

@@ -45,7 +45,13 @@ fn correct() {
 // the shipment that the cancelled order's placement sends (`effect`), in a case of four steps.
 #[test]
 fn cancel_before_place() {
-    common::assert_caught_as(&FULFILMENT, Mode::Process, "cancel-before-place", 2000, "effect");
+    common::assert_caught_as(
+        &FULFILMENT,
+        Mode::Process,
+        "cancel-before-place",
+        2000,
+        "effect",
+    );
 }
 
 #[test]

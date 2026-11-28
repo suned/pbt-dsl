@@ -1029,7 +1029,22 @@ fn dependency_mistakes() {
         (
             "action invalid_message(m from one of others)",
             "action invalid_message(m from skus)",
-            "fulfilment.pbt:189:18: error: the message `sqs` delivers is its pick; write an argument drawn with `one of <state>`, such as `m` in `action handle(m from one of sent)`, and the action handles what can be drawn as it",
+            "fulfilment.pbt:189:18: error: the message `sqs` delivers is its pick; write an argument drawn with `one of <state>`, such as `m` in `action handle(m from one of sent)`, `any m` with patterns after `with` on what put it, or leave it out (ADR 0062)",
+        ),
+        (
+            "action invalid_message(m from one of others) {\n  do sqs deliver m from sqs.orders",
+            "action invalid_message() {\n  do sqs deliver from sqs.orders",
+            "fulfilment.pbt:189:10: error: this action would take everything `sqs` delivers on `orders`; say what it takes with patterns after `with`, on the fields of what put it, or draw it with `one of <state>` (ADR 0062)",
+        ),
+        (
+            "action invalid_message(m from one of others) {\n  do sqs deliver m from sqs.orders",
+            "action invalid_message(n from skus) {\n  do sqs deliver any m from sqs.orders with body any b",
+            "fulfilment.pbt:188:24: error: an action that reads what `sqs` delivers with patterns has no arguments: what it reads is bound by the patterns' `any`s (ADR 0062)",
+        ),
+        (
+            "action invalid_message(m from one of others) {\n  do sqs deliver m from sqs.orders",
+            "action invalid_message() {\n  do sqs deliver from sqs.orders with body any b, source \"s\"",
+            "fulfilment.pbt:189:39: error: a delivery line reads the fields of the operation that put what it delivers, all of one: `body`, `group`, `deduplication` and `attributes` for what `sqs` put; `source`, `detail_type`, `detail` and `resources` for what `eventbridge` put",
         ),
         (
             "expect response within 3s with deleted true",
@@ -1384,6 +1399,13 @@ fn imitated_dependency_errors() {
     assert_eq!(
         deposits_error("  secret = \"whsec_test\"\n", ""),
         "deposits.pbt:15:12: error: `provider.pbt` needs a value for its setting `secret`, as in `secret = \"…\"`"
+    );
+    assert_eq!(
+        deposits_error(
+            "  imitate \"provider.pbt\"\n",
+            "  imitate \"provider.pbt\" at \"provider.test:80\"\n"
+        ),
+        "deposits.pbt:16:29: error: the framework places a dependency imitated from a specification; leave out `at`, and reach it at `{provider}` or one of its ports (ADR 0062)"
     );
     assert_eq!(
         deposits_error("to provider.api with", "to provider.apii with"),

@@ -77,8 +77,9 @@ pub struct Dependency {
     pub name: Ident,
     /// What plays it: the line at its head and what follows.
     pub plays: Plays,
-    /// Where the service reaches it in a VM, after `at`: `"<host>:<port>"`.
-    pub at: Expr,
+    /// Where the service reaches it in a VM, after `at`: `"<host>:<port>"`. A dependency imitated from a
+    /// specification has none: the framework places its ports (ADR 0062).
+    pub at: Option<Expr>,
     /// Comments before the closing brace.
     pub trailing: Vec<String>,
 }
