@@ -96,6 +96,20 @@ pub struct Call {
     delivered: Option<Value>,
     /// Whether no action takes what is delivered, which breaks what its consumer relies on (ADR 0062).
     untaken: bool,
+    /// For a step in which a consumer of a dependency imitated from its specification takes what reached
+    /// its queue, what the step does (ADR 0061).
+    imitated: Option<Imitated>,
+}
+
+/// A delivery to a consumer of a dependency imitated from its specification (ADR 0061): from a resource of
+/// the run's dependencies, with the choices its imitation made taking the message, to the consumer that
+/// takes it, if one does, with the action's arguments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Imitated {
+    dependency: usize,
+    resource: String,
+    take: Vec<u64>,
+    consumer: Option<(usize, Vec<(String, Value)>)>,
 }
 
 /// A delivery an imitation chose when the step was drawn (ADR 0038): the choices it made, which it makes
@@ -2892,6 +2906,16 @@ impl StateMachine for Spec {
         }
         // What the dependencies hold for others reaches it first (ADR 0047).
         let (routed, routing, routing_choices) = self.routed(model, c, now);
+        // What reached a consumer of a dependency imitated from its specification is taken at a step
+        // boundary the test case chooses; which queue's is a choice among those with something waiting
+        // (ADR 0061).
+        let waiting = self.imitated_waiting(&routed);
+        if !waiting.is_empty() && c.draw(1) == 1 {
+            let (d, r) = &waiting[c.draw(waiting.len() as u64 - 1) as usize];
+            let mut call = self.imitated_delivery(model, &routed, &routing, *d, r, c, now);
+            call.routing = routing_choices;
+            return Some(call);
+        }
         let ready = |i: usize| {
             // What a dependency delivers is its pick, when its contract allows a delivery (ADR 0038).
             if let Some(op) = &actions[i].operation
@@ -2996,6 +3020,7 @@ impl StateMachine for Spec {
             reaction: None,
             delivered: None,
             untaken: false,
+            imitated: None,
         })
     }
 
@@ -3130,6 +3155,9 @@ impl Spec {
     fn run_drawn(&self, ports: &mut Ports, model: &Model, call: &Call) -> Response {
         if call.owed.is_some() {
             return self.run_owed(ports, model, call);
+        }
+        if call.imitated.is_some() {
+            return self.run_imitated(ports, call);
         }
         if call.new_environment
             && let Some(service) = self
@@ -4163,6 +4191,7 @@ impl Spec {
             reaction: None,
             delivered: None,
             untaken: false,
+            imitated: None,
         }
     }
 
@@ -4323,6 +4352,7 @@ impl Spec {
             reaction: Some(r),
             delivered: None,
             untaken: false,
+            imitated: None,
             ..call.clone()
         };
         let name = self.program.reactions[r].name.clone();
@@ -4589,17 +4619,21 @@ impl Spec {
     /// had the fields `put` (ADR 0038, 0062): its arguments and what its patterns bind, or `None` when it
     /// does not take it. An action takes what its argument can be drawn as, with `one of`, and what meets
     /// its patterns.
+    #[allow(clippy::too_many_arguments)]
     fn takes(
         &self,
         op: &check::OperationDef,
         value: &Value,
         put: Option<&[(String, Val)]>,
-        model: &Model,
+        state: &BTreeMap<String, Value>,
+        members: &BTreeMap<String, Vec<Value>>,
+        defs: &[RandomDef],
+        handle: &str,
     ) -> Result<Option<Vec<(String, Value)>>, EvalError> {
         let delivers = op.delivers.as_ref().expect("an operation that delivers");
         let mut args = Vec::new();
         if let Some((param, from)) = &delivers.drawn {
-            let held = match &model.state[from] {
+            let held = match &state[from] {
                 Value::Map(m) => m.contains_key(value),
                 Value::Set(s) => s.contains(value),
                 _ => false,
@@ -4621,16 +4655,15 @@ impl Spec {
         let env = Env {
             args: &args,
             bindings: &[],
-            state: &model.state,
-            defs: &self.program.randoms,
-            members: Some(&model.members),
+            state,
+            defs,
+            members: Some(members),
         };
         let kinds: Vec<(String, Scalar)> = delivers
             .binds
             .iter()
             .map(|n| (n.clone(), Scalar::Any))
             .collect();
-        let handle = self.handle_word(self.dependency_index(&op.dependency));
         let mut bound = Vec::new();
         for (field, pattern) in &delivers.reads {
             let Some((_, v)) = put.iter().find(|(n, _)| n == field) else {
@@ -4653,6 +4686,295 @@ impl Spec {
         }
         args.extend(bound);
         Ok(Some(args))
+    }
+
+    /// The resources of the run's dependencies from which a consumer of a dependency imitated from its
+    /// specification can take something now, in the order the consumers are declared (ADR 0061).
+    fn imitated_waiting(&self, routed: &[Box<dyn Instance>]) -> Vec<(usize, String)> {
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for ic in &self.program.imitated_consumers {
+            let d = self.dependency_index(&ic.dependency);
+            let here = (d, ic.resource.clone());
+            if !out.contains(&here) && routed[d].ready(pbt_sqs::TAKE, &ic.resource) {
+                out.push(here);
+            }
+        }
+        out
+    }
+
+    /// A step in which a consumer of a dependency imitated from its specification takes what reached
+    /// resource `resource` of dependency `d` (ADR 0061): what is taken is the imitation's pick, made on a
+    /// copy of its state with the test case's choices, and goes to the consumer that takes it.
+    #[allow(clippy::too_many_arguments)]
+    fn imitated_delivery(
+        &self,
+        model: &Model,
+        routed: &[Box<dyn Instance>],
+        routing: &infra::Routing,
+        d: usize,
+        resource: &str,
+        c: &mut Choices,
+        now: i64,
+    ) -> Call {
+        let mut chooser = Recording {
+            c,
+            drawn: Vec::new(),
+            departures: Vec::new(),
+        };
+        let mut state = routed[d].clone_box();
+        let performed = state
+            .perform(now, pbt_sqs::TAKE, resource, &[], &mut chooser)
+            .unwrap_or_else(|r| spec_error("an imitated consumer", refusal(r)));
+        let (take, mut departures) = (chooser.drawn, chooser.departures);
+        departures.extend(
+            performed
+                .departures
+                .iter()
+                .filter(|p| !departures.contains(p))
+                .collect::<Vec<_>>(),
+        );
+        let Some(Val::Handle(n)) = performed.delivered.first() else {
+            spec_error(
+                "an imitated consumer",
+                EvalError(format!("nothing was taken from `{resource}`")),
+            );
+        };
+        let origin = routing.origin(d, *n);
+        let value = self.handle_of(routing, origin.0, origin.1);
+        let put = routed[origin.0].put(origin.1);
+        let mut takers = Vec::new();
+        for (k, ic) in self.program.imitated_consumers.iter().enumerate() {
+            if self.dependency_index(&ic.dependency) != d || ic.resource != resource {
+                continue;
+            }
+            let s = self.dependency_index(&ic.spec);
+            let Some(imitation) = spec_imitation(&*routed[s]) else {
+                continue;
+            };
+            let (spec_state, members) = imitation.model();
+            let spec = self.program.dependencies[s]
+                .spec
+                .as_ref()
+                .expect("a specification");
+            let action = &spec.program.actions[ic.action];
+            let op = action.operation.as_ref().expect("a delivery");
+            match self.takes(
+                op,
+                &value,
+                put.as_deref(),
+                spec_state,
+                members,
+                &spec.program.randoms,
+                "message",
+            ) {
+                Ok(Some(args)) => takers.push((k, args)),
+                Ok(None) => {}
+                Err(e) => spec_error(&action.name, e),
+            }
+        }
+        if takers.len() > 1 {
+            let names: Vec<String> = takers
+                .iter()
+                .map(|(k, _)| {
+                    let ic = &self.program.imitated_consumers[*k];
+                    let spec = self.program.dependencies[self.dependency_index(&ic.spec)]
+                        .spec
+                        .as_ref()
+                        .expect("a specification");
+                    format!("`{}`", spec.program.actions[ic.action].name)
+                })
+                .collect();
+            spec_error(
+                "an imitated consumer",
+                EvalError(format!(
+                    "{value} on `{resource}` is taken by more than one action: {}",
+                    names.join(", ")
+                )),
+            );
+        }
+        let consumer = takers.pop();
+        let spec_name = consumer
+            .as_ref()
+            .map(|(k, _)| self.program.imitated_consumers[*k].spec.clone())
+            .or_else(|| {
+                self.program
+                    .imitated_consumers
+                    .iter()
+                    .find(|ic| {
+                        self.dependency_index(&ic.dependency) == d && ic.resource == resource
+                    })
+                    .map(|ic| ic.spec.clone())
+            })
+            .unwrap_or_default();
+        let label = put
+            .as_ref()
+            .and_then(|f| f.iter().find(|(n, _)| n == "detail_type"))
+            .and_then(|(_, v)| match v {
+                Val::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| value.to_string());
+        let cause = match model.put_by.get(&value) {
+            Some((step, action, _)) => format!(" (from {action}#{step})"),
+            None => String::new(),
+        };
+        Call {
+            action: format!("{spec_name}: deliver {label}{cause}"),
+            args: Vec::new(),
+            index: 0,
+            now,
+            delivery: None,
+            new_environment: false,
+            routing: Vec::new(),
+            chosen: Vec::new(),
+            departures,
+            disconnect: 0,
+            owed: None,
+            reaction: None,
+            untaken: consumer.is_none(),
+            delivered: Some(value),
+            imitated: Some(Imitated {
+                dependency: d,
+                resource: resource.to_string(),
+                take,
+                consumer,
+            }),
+        }
+    }
+
+    /// Runs a step in which a consumer of a dependency imitated from its specification takes what reached
+    /// its queue (ADR 0061): the message is taken, and the imitation applies the consumer's rule.
+    fn run_imitated(&self, ports: &mut Ports, call: &Call) -> Response {
+        let imitated = call.imitated.as_ref().expect("an imitated delivery");
+        let mut response = Response::without_request(ports.sessions.take());
+        let Some(infra) = &ports.infra else {
+            return response;
+        };
+        infra.advance(call.now);
+        infra
+            .route(&mut Replay {
+                choices: &call.routing,
+                at: 0,
+            })
+            .unwrap_or_else(|e| spec_error(&call.action, EvalError(e)));
+        infra
+            .perform(
+                imitated.dependency,
+                pbt_sqs::TAKE,
+                &imitated.resource,
+                &[],
+                &mut Replay {
+                    choices: &imitated.take,
+                    at: 0,
+                },
+            )
+            .unwrap_or_else(|r| spec_error(&call.action, refusal(r)));
+        if let Some((k, args)) = &imitated.consumer {
+            let ic = &self.program.imitated_consumers[*k];
+            let s = self.dependency_index(&ic.spec);
+            let spec = self.program.dependencies[s]
+                .spec
+                .as_ref()
+                .expect("a specification");
+            let args: Vec<(String, Val)> =
+                args.iter().map(|(n, v)| (n.clone(), to_val(v))).collect();
+            infra
+                .perform(
+                    s,
+                    "deliver",
+                    &spec.program.actions[ic.action].name,
+                    &args,
+                    &mut pbt_imitation::WellBehaved,
+                )
+                .unwrap_or_else(|r| spec_error(&call.action, refusal(r)));
+        }
+        let start = Instant::now();
+        response.infra =
+            Some(self.infra_step(infra, start + IO_TIMEOUT, IO_TIMEOUT, Vec::new(), None));
+        response
+    }
+
+    /// Checks a step in which a consumer of a dependency imitated from its specification took what reached
+    /// its queue (ADR 0061). What no consumer takes breaks what they rely on (ADR 0062).
+    fn check_imitated(
+        &self,
+        model: &mut Model,
+        call: &Call,
+        response: &Response,
+    ) -> Result<(), Violation> {
+        let imitated = call.imitated.as_ref().expect("an imitated delivery");
+        if let Some(step) = &response.infra {
+            model.infra = step.snapshot.clone();
+            model.routing = step.routing.clone();
+            let mut state = std::mem::take(&mut model.state);
+            self.read_infra(&model.infra, &mut state);
+            model.state = state;
+            for (i, d) in self.program.dependencies.iter().enumerate() {
+                if let Some(mistake) =
+                    spec_imitation(&*step.snapshot[i]).and_then(|s| s.mistakes.last())
+                {
+                    return Err(Violation {
+                        kind: Kind::Specification,
+                        check: call.action.clone(),
+                        expected: String::new(),
+                        observed: format!("in `{}`'s specification: {mistake}", d.name),
+                    });
+                }
+            }
+        }
+        self.record_puts(model, &call.action, &[]);
+        model.step += 1;
+        if !call.untaken {
+            return Ok(());
+        }
+        let value = call.delivered.clone().expect("what was taken");
+        let what = self.shown_put(model, &value);
+        let dep = &self.program.dependencies[imitated.dependency].name;
+        let consumers: Vec<String> = self
+            .program
+            .imitated_consumers
+            .iter()
+            .filter(|ic| ic.dependency == *dep && ic.resource == imitated.resource)
+            .map(|ic| {
+                let spec = self.program.dependencies[self.dependency_index(&ic.spec)]
+                    .spec
+                    .as_ref()
+                    .expect("a specification");
+                format!("`{}`'s `{}`", ic.spec, spec.program.actions[ic.action].name)
+            })
+            .collect();
+        let consumer = format!(
+            "`{dep}.{}`'s consumers ({})",
+            imitated.resource,
+            consumers.join(", ")
+        );
+        let check = format!("{dep} take on {}", imitated.resource);
+        Err(match model.put_by.get(&value) {
+            Some((step, action, true)) => Violation {
+                kind: Kind::Effect,
+                check,
+                expected: format!(
+                    "what the service puts that reaches {consumer} is what one of them takes"
+                ),
+                observed: format!(
+                    "{what}, put during step {step} (`{action}`), is taken by none of them"
+                ),
+            },
+            Some((step, action, false)) => Violation {
+                kind: Kind::Specification,
+                check,
+                expected: String::new(),
+                observed: format!(
+                    "{what}, put by `{action}` at step {step}, reaches {consumer}, and none of them takes it"
+                ),
+            },
+            None => Violation {
+                kind: Kind::Specification,
+                check,
+                expected: String::new(),
+                observed: format!("{what} reaches {consumer}, and none of them takes it"),
+            },
+        })
     }
 
     /// A step in which a dependency delivers to the service (ADR 0038). What it delivers is its pick, made
@@ -4737,7 +5059,17 @@ impl Spec {
                         continue;
                     }
                     let put = infra[origin.0].put(origin.1);
-                    match self.takes(other_op, &value, put.as_deref(), model) {
+                    let handle = self.handle_word(self.dependency_index(&other_op.dependency));
+                    let taken = self.takes(
+                        other_op,
+                        &value,
+                        put.as_deref(),
+                        &model.state,
+                        &model.members,
+                        &self.program.randoms,
+                        handle,
+                    );
+                    match taken {
                         Ok(Some(args)) => takers.push((j, args)),
                         Ok(None) => {}
                         Err(e) => spec_error(&other.name, e),
@@ -4779,6 +5111,7 @@ impl Spec {
                     reaction: None,
                     delivered: Some(value),
                     untaken,
+                    imitated: None,
                 }
             })
             .collect();
@@ -5377,6 +5710,9 @@ impl Spec {
     ) -> Result<(), Violation> {
         if call.owed.is_some() {
             return self.check_owed(model, call, response);
+        }
+        if call.imitated.is_some() {
+            return self.check_imitated(model, call, response);
         }
         let Some(step) = &response.infra else {
             return self.check_one(

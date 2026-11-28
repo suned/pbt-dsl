@@ -15,7 +15,10 @@ use crate::random::Alt;
 use crate::syntax::*;
 use crate::value::Value;
 
+mod joined;
 mod spec_dependency;
+
+pub use joined::ImitatedConsumer;
 pub use spec_dependency::SpecDef;
 use spec_dependency::SpecInfo;
 
@@ -46,6 +49,9 @@ pub struct Program {
     pub setting_names: Vec<String>,
     /// The blocks after `eventually … from` lines, as actions (ADR 0052).
     pub reactions: Vec<ActionDef>,
+    /// The consumers of the dependencies imitated from their specifications, which take what reaches
+    /// their queues at step boundaries (ADR 0061).
+    pub imitated_consumers: Vec<ImitatedConsumer>,
 }
 
 /// A dependency run from its own image, in a VM of its own (ADR 0045).
@@ -666,6 +672,8 @@ struct Checker {
     setting_names: Vec<String>,
     /// The dependencies imitated from a specification, by name (ADR 0031).
     spec_deps: BTreeMap<String, SpecInfo>,
+    /// The consumers of the dependencies imitated from their specifications (ADR 0061).
+    imitated_consumers: Vec<ImitatedConsumer>,
     /// Their `random` definitions, which come first in the user's own.
     imported_randoms: Vec<RandomDef>,
     /// The ports their settings name, checked once the services are known.
@@ -1235,6 +1243,16 @@ impl Checker {
                 }
             }
         }
+        // The infrastructure of a dependency imitated from its specification joins the run's (ADR 0061).
+        let spans: BTreeMap<String, Span> = file
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Dependency(d) => Some((d.name.name.clone(), d.name.span.clone())),
+                _ => None,
+            })
+            .collect();
+        self.imitated_consumers = self.join_infrastructure(&spans);
         // Declarations first, so that order in the file does not matter.
         for item in &file.items {
             match &item.kind {
@@ -1518,6 +1536,7 @@ impl Checker {
             runs: std::mem::take(&mut self.runs),
             setting_names: std::mem::take(&mut self.setting_names),
             reactions: std::mem::take(&mut self.reactions),
+            imitated_consumers: std::mem::take(&mut self.imitated_consumers),
         }
     }
 
@@ -2386,6 +2405,26 @@ impl Checker {
                             );
                             ok = false;
                         }
+                    }
+                    // Not a port of a dependency imitated from a specification (ADR 0061).
+                    ExprKind::Read(dependency, port)
+                        if self.spec_deps.contains_key(&dependency.name) =>
+                    {
+                        let ports = &self.spec_deps[&dependency.name].ports;
+                        let known = protocol::names(ports.iter().map(|(e, _)| e.as_str()));
+                        let its = if ports.len() == 1 {
+                            "its port is"
+                        } else {
+                            "its ports are"
+                        };
+                        self.error(
+                            port.span.clone(),
+                            format!(
+                                "`{}` is not a port of `{}`; {its} {known}",
+                                port.name, dependency.name
+                            ),
+                        );
+                        ok = false;
                     }
                     ExprKind::Read(dependency, output)
                         if self.dependency_names.contains(&dependency.name) =>

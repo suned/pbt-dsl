@@ -1518,7 +1518,22 @@ dependency provider {
   declares `setting <name>` for each value its user gives, read by name in its actions as
   text. A service with settings may have no `image`: it can then only be imitated.
 - **What is imitated**: its request lines, rules, `expect response` lines and `afterwards` lines. Its effect
-  lines are not performed, and its own `dependency` blocks are not imitated with it.
+  lines are not performed. Its images, `command`s, `setup`s and the dependencies it runs from an image are
+  not used, nor are the dependencies it imitates from specifications of their own.
+- **Its infrastructure joins the run's** ([ADR 0061](adr/0061-imitate-a-service-from-its-real-specification.md)):
+  each queue and bus it declares is the run's of the same name in AWS, in a dependency of the same
+  imitation and account, and its other resources, such as an EventBridge rule and its target, are added to
+  that dependency, or to one of their own when the run has none. One queue or bus declared unlike the run's
+  declaration of it is a mistake in the specifications. A target that invokes one of its functions is not
+  imitated yet.
+- **What reaches one of its consumers**, a delivery action on one of its queues, is taken at a step
+  boundary the test case chooses, among the queues with something new waiting, and shrinks towards a test
+  case without it; it may take a message it took before. The report shows it as a step of its own, such as
+  `people: deliver UserCreated (from sign_up#1)`. The message goes to the action that takes it, which reads
+  it with patterns ([ADR 0062](adr/0062-read-a-delivered-message-and-address-an-imitated-service.md)), and
+  the imitation applies the action's rule and `afterwards` lines. What none takes is an `effect` violation
+  when the service put it, and a mistake in the specifications when a specification did. What is never
+  taken is not taken at settling.
 - **A request the service sends it** is answered by the action whose request line reads it back: the
   method, the path with each argument where `{…}` writes it, each header the line gives, and a body built
   from the arguments as they are. Every argument must be read back. The imitation applies the rule that

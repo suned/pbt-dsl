@@ -239,6 +239,40 @@ impl SpecImitation {
                 });
             }
         }
+        let fields = self.apply(index, &args, c)?;
+        let answer = response(&fields);
+        // A request the specification sends, as another part of the system, is not the service's call
+        // (ADR 0031).
+        if request.client == pbt_imitation::Client::Service {
+            let body = String::from_utf8_lossy(&answer.body).into_owned();
+            let observed = self.observed(request, Some(answer.status), &answer.headers, &body);
+            self.calls.push(observed);
+        }
+        Ok(Handled::Answer {
+            answer,
+            poll: false,
+        })
+    }
+
+    /// Its state and the order of its members, for what a delivery to one of its consumers would take
+    /// (ADR 0061).
+    pub fn model(&self) -> (&BTreeMap<String, Value>, &BTreeMap<String, Vec<Value>>) {
+        (&self.state, &self.members)
+    }
+
+    /// Applies action `index` with `args`, with the test case's choices `c`: the rule that holds, one of its
+    /// alternatives, its `afterwards` lines, and what it owes (ADR 0031, 0052). Returns its response's
+    /// fields as the rule draws them.
+    fn apply(
+        &mut self,
+        index: usize,
+        args: &[(String, Value)],
+        c: &mut Choices,
+    ) -> Result<Vec<(String, Value)>, String> {
+        let def = Arc::clone(&self.def);
+        let program = &def.program;
+        let action = &program.actions[index];
+        let args = args.to_vec();
         let defs = &program.randoms;
         let env = Env {
             args: &args,
@@ -311,18 +345,7 @@ impl SpecImitation {
                 members: self.members.clone(),
             });
         }
-        let answer = response(&fields);
-        // A request the specification sends, as another part of the system, is not the service's call
-        // (ADR 0031).
-        if request.client == pbt_imitation::Client::Service {
-            let body = String::from_utf8_lossy(&answer.body).into_owned();
-            let observed = self.observed(request, Some(answer.status), &answer.headers, &body);
-            self.calls.push(observed);
-        }
-        Ok(Handled::Answer {
-            answer,
-            poll: false,
-        })
+        Ok(fields)
     }
 
     /// The port `request` reached, by the name the user's specification reaches it by and its own request
@@ -753,17 +776,42 @@ impl Instance for SpecImitation {
         false
     }
 
+    /// `deliver` to the action named `resource`, with its arguments `args`: one of its consumers takes what
+    /// reached its queue, and the imitation applies the action's rule and `afterwards` lines, but none of
+    /// its effect lines (ADR 0061).
     fn perform(
         &mut self,
-        _now: i64,
+        now: i64,
         operation: &str,
-        _resource: &str,
-        _args: &[(String, pbt_imitation::Val)],
+        resource: &str,
+        args: &[(String, pbt_imitation::Val)],
         _c: &mut dyn Chooser,
     ) -> Result<Performed, Refusal> {
-        Err(Refusal::Mistake(format!(
-            "`{operation}` is not an operation of a dependency imitated from its specification"
-        )))
+        let index = self
+            .def
+            .program
+            .actions
+            .iter()
+            .position(|a| a.name == resource)
+            .filter(|_| operation == "deliver");
+        let Some(index) = index else {
+            return Err(Refusal::Mistake(format!(
+                "`{operation}` is not an operation of a dependency imitated from its specification"
+            )));
+        };
+        let args: Vec<(String, Value)> = args
+            .iter()
+            .map(|(n, v)| (n.clone(), from_val(v, "message")))
+            .collect();
+        self.state.insert(NOW.to_string(), Value::Time(now));
+        let live = Arc::clone(&self.def.live);
+        let mut slot = live.lock().expect("choices");
+        let mut fallback = Choices::replay(&[]);
+        let c = slot.as_mut().unwrap_or(&mut fallback);
+        if let Err(mistake) = self.apply(index, &args, c) {
+            self.mistakes.push(mistake);
+        }
+        Ok(Performed::default())
     }
 
     fn results(
