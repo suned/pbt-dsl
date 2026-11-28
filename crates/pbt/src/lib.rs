@@ -62,18 +62,25 @@ impl Default for RunOptions {
 /// Runs the specification at `path`: the verdict and report on standard output, progress and diagnostics
 /// on standard error, and an exit code from `exit`.
 pub fn run(path: &Path, options: &RunOptions) -> ExitCode {
-    ExitCode::from(run_code(path, options))
+    run_together(&[path.to_path_buf()], options)
 }
 
-fn run_code(path: &Path, options: &RunOptions) -> u8 {
-    let spec = match Spec::load(path) {
+/// Runs the specifications at `paths` together, each live (ADR 0063); one path runs that specification
+/// alone, as `run` does.
+pub fn run_together(paths: &[std::path::PathBuf], options: &RunOptions) -> ExitCode {
+    ExitCode::from(run_code(paths, options))
+}
+
+fn run_code(paths: &[std::path::PathBuf], options: &RunOptions) -> u8 {
+    let spec = match Spec::load_together(paths) {
         Ok(spec) => spec,
         Err(e) => {
             eprint!("{e}");
             return exit::SPEC;
         }
     };
-    let dir = path.parent().unwrap_or(Path::new("."));
+    // Run together, every file the specifications name is named from where it is (ADR 0063).
+    let dir = paths[0].parent().unwrap_or(Path::new("."));
     let name = spec.name();
     let what = if spec.services().len() > 1 {
         "services"

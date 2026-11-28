@@ -26,7 +26,10 @@ use crate::value::{self, Value};
 use pbt_imitation::Performed;
 use pbt_imitation::{Chooser, Instance, Refusal, Val};
 
+mod live;
 mod spec_imitation;
+
+use live::{Exchanged, exchanged};
 pub(crate) use spec_imitation::SpecImitation;
 
 /// The time every test case starts at: 2030-01-01 00:00:00 UTC, in milliseconds (ADR 0020).
@@ -48,6 +51,8 @@ pub struct Spec {
     /// The run's certificate authority, and the server of each dependency at an `https://` address, by its
     /// index (ADR 0049), made when first needed. The same for the whole run, and for every copy.
     tls: std::sync::Arc<std::sync::OnceLock<Result<Tls, String>>>,
+    /// For several specifications run together, each of them, in the order named (ADR 0063).
+    members: Vec<crate::together::Member>,
 }
 
 /// The run's certificate authority, and what it signed.
@@ -499,6 +504,15 @@ pub struct Ports {
             Vec<pbt_lambda::event_source::EventSource>,
         ),
     >,
+    /// What the live services send each other, in a run of several specifications (ADR 0063).
+    observer: Option<crate::Observer>,
+}
+
+impl Ports {
+    /// Gives the listeners that carry what the live services send each other (ADR 0063).
+    pub fn observe(&mut self, observer: crate::Observer) {
+        self.observer = Some(observer);
+    }
 }
 
 /// What a request did: the response's fields, or why there is no response; how long it took; the effects
@@ -545,6 +559,8 @@ pub struct InfraStep {
     pub results: Vec<Vec<(String, Value)>>,
     /// What the framework keeps for routing between the dependencies, once the step has ended (ADR 0047).
     pub routing: infra::Routing,
+    /// What the live services sent each other during the step (ADR 0063).
+    pub exchanges: Vec<crate::Exchange>,
 }
 
 /// Sets every service's clock (ADR 0020, 0041).
@@ -632,10 +648,43 @@ impl Spec {
             reached: Default::default(),
             outputs: std::sync::OnceLock::new(),
             tls: Default::default(),
+            members: Vec::new(),
         };
         spec.initial_invariants()
             .map_err(|d| diag::render(name, src, &[d]))?;
         Ok(spec)
+    }
+
+    /// Loads the specifications at `paths` to run together, each live (ADR 0063): each is checked on its own,
+    /// and then all of them as one, each keeping its own names. One path loads that specification alone.
+    pub fn load_together(paths: &[std::path::PathBuf]) -> Result<Spec, String> {
+        if let [one] = paths {
+            return Spec::load(one);
+        }
+        let merged = crate::together::merge(paths)?;
+        let name = merged
+            .members
+            .iter()
+            .map(|m| m.stem.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let spec = Spec {
+            program: merged.program,
+            name: name.clone(),
+            src: String::new(),
+            reached: Default::default(),
+            outputs: std::sync::OnceLock::new(),
+            tls: Default::default(),
+            members: merged.members,
+        };
+        spec.initial_invariants()
+            .map_err(|d| format!("error: {name}: {}\n", d.message))?;
+        Ok(spec)
+    }
+
+    /// The checked specification.
+    pub(crate) fn program(&self) -> &Program {
+        &self.program
     }
 
     /// The invariants hold before the first action (ADR 0019). The starting state depends only on the
@@ -706,8 +755,12 @@ impl Spec {
         &self.program.services
     }
 
-    /// The name the specification goes by in reports: its service's, or its services' joined.
+    /// The name the specification goes by in reports: its service's, or its services' joined; for several
+    /// specifications run together, theirs (ADR 0063).
     pub fn name(&self) -> String {
+        if !self.members.is_empty() {
+            return self.name.clone();
+        }
         self.program
             .services
             .iter()
@@ -732,6 +785,7 @@ impl Spec {
             sessions: Sessions::default(),
             infra: None,
             functions: BTreeMap::new(),
+            observer: None,
         }
     }
 
@@ -786,7 +840,25 @@ impl Spec {
             sessions: Sessions::default(),
             infra,
             functions: BTreeMap::new(),
+            observer: None,
         }
+    }
+
+    /// Each port of each dependency imitated from a specification that the run runs live (ADR 0063): the
+    /// dependency's index, the port's name as the dependency's user reaches it, and the live service's
+    /// port, `<service>.<port>`, where the framework carries what is sent to it.
+    pub fn live_ports(&self) -> Vec<(usize, String, String)> {
+        self.program
+            .dependencies
+            .iter()
+            .enumerate()
+            .flat_map(|(i, d)| {
+                d.live
+                    .iter()
+                    .flatten()
+                    .map(move |(entry, port)| (i, entry.clone(), port.clone()))
+            })
+            .collect()
     }
 
     /// Adds a Lambda function, with the pollers of its event sources, each by the dependency it reads
@@ -2765,12 +2837,25 @@ impl Spec {
             }
         };
         for (i, action) in self.program.actions.iter().enumerate() {
-            section(action.name.clone(), &self.name, &self.src, action, &|g| {
+            // Run together, each action is shown in its own specification's lines (ADR 0063).
+            let (file, src) = self
+                .members
+                .iter()
+                .find(|m| action.name.starts_with(&format!("{}: ", m.stem)))
+                .map_or((self.name.as_str(), self.src.as_str()), |m| {
+                    (m.file.as_str(), m.src.as_str())
+                });
+            section(action.name.clone(), file, src, action, &|g| {
                 reached.own.get(&(i, g)).copied().unwrap_or(0)
             });
         }
         for (d, dependency) in self.program.dependencies.iter().enumerate() {
-            let Some(def) = &dependency.spec else {
+            // A dependency that runs live is counted in its own specification's actions (ADR 0063).
+            let Some(def) = dependency
+                .spec
+                .as_ref()
+                .filter(|_| dependency.live.is_none())
+            else {
                 continue;
             };
             for (i, action) in def.program.actions.iter().enumerate() {
@@ -3038,9 +3123,17 @@ impl StateMachine for Spec {
         };
         // Every such dependency shares the one sequence, in the order they draw.
         *live.lock().expect("choices") = Some(std::mem::replace(c, Choices::replay(&[])));
-        let response = self.run_drawn(ports, model, call);
+        let mut response = self.run_drawn(ports, model, call);
         if let Some(back) = live.lock().expect("choices").take() {
             *c = back;
+        }
+        // What the live services sent each other during the step (ADR 0063).
+        if let Some(observer) = &ports.observer {
+            observer.settle(Instant::now() + IO_TIMEOUT);
+            let exchanges = observer.take();
+            if let Some(step) = &mut response.infra {
+                step.exchanges = exchanges;
+            }
         }
         response
     }
@@ -5375,6 +5468,7 @@ impl Spec {
             binds,
             results,
             routing: infra.routing(),
+            exchanges: Vec::new(),
         }
     }
 
@@ -5731,6 +5825,12 @@ impl Spec {
             observed: step.observed.clone(),
             ..StepCalls::default()
         };
+        // What a live service sent another is a call to the dependency that plays it, as the sender's
+        // specification sees it, and an action of the receiver's specification (ADR 0063).
+        let exchanges: Vec<Exchanged> = step.exchanges.iter().map(exchanged).collect();
+        for x in &exchanges {
+            step_calls.observed.push((x.dependency, x.observed.clone()));
+        }
         let mut state = std::mem::take(&mut model.state);
         self.read_infra(&model.infra, &mut state);
         model.state = state;
@@ -5843,8 +5943,14 @@ impl Spec {
                 v
             })
         };
+        // Each request a live service sent another is read back into the receiver's action, which is
+        // checked after the step's own, against the receiver's model (ADR 0063).
+        let mut observed_calls = Vec::new();
+        for x in &exchanges {
+            observed_calls.push(self.observed_call(&call, x, &step_check)?);
+        }
         let mut expected = Vec::new();
-        step_calls.more_to_come = !more.is_empty();
+        step_calls.more_to_come = !more.is_empty() || !observed_calls.is_empty();
         named(
             &call,
             self.check_one(model, &call, response, &mut expected, &mut step_calls),
@@ -5853,7 +5959,7 @@ impl Spec {
         // the model as the one before left it.
         for (k, sub) in more.iter().enumerate() {
             step_calls.later = true;
-            step_calls.more_to_come = k + 1 < more.len();
+            step_calls.more_to_come = k + 1 < more.len() || !observed_calls.is_empty();
             let sub_response = Response {
                 fields: Ok(step.results.get(k + 1).cloned().unwrap_or_default()),
                 effects: None,
@@ -5866,6 +5972,11 @@ impl Spec {
                 sub,
                 self.check_one(model, sub, &sub_response, &mut expected, &mut step_calls),
             )?;
+        }
+        for (k, (sub, sub_response)) in observed_calls.iter().enumerate() {
+            step_calls.later = true;
+            step_calls.more_to_come = k + 1 < observed_calls.len();
+            self.check_one(model, sub, sub_response, &mut expected, &mut step_calls)?;
         }
         // Every call to a dependency imitated from a specification is one a line took (ADR 0031).
         let untaken: Vec<String> = step_calls

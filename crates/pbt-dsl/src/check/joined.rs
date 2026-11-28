@@ -19,7 +19,7 @@ pub struct ImitatedConsumer {
 }
 
 /// The settings of a resource of kind `kind`, with the defaults for those not given, but its name.
-fn settings_of(
+pub(crate) fn settings_of(
     kind: &pbt_imitation::ResourceKind,
     r: &pbt_imitation::Resource,
 ) -> Vec<(String, Val)> {
@@ -40,7 +40,10 @@ fn settings_of(
 
 /// A resource's name in AWS: its `name` setting, or, for a kind that has one, its own name. `None` for a
 /// kind without a name in AWS, such as an EventBridge target.
-fn aws_name(kind: &pbt_imitation::ResourceKind, r: &pbt_imitation::Resource) -> Option<String> {
+pub(crate) fn aws_name(
+    kind: &pbt_imitation::ResourceKind,
+    r: &pbt_imitation::Resource,
+) -> Option<String> {
     kind.settings.iter().any(|s| s.name == "name").then(|| {
         r.settings
             .iter()
@@ -60,9 +63,11 @@ impl Checker {
         &mut self,
         spans: &BTreeMap<String, Span>,
     ) -> Vec<ImitatedConsumer> {
+        // A specification the run runs live has its infrastructure in the run already (ADR 0063).
         let specs: Vec<(String, std::sync::Arc<SpecDef>)> = self
             .dependencies
             .iter()
+            .filter(|d| d.live.is_none())
             .filter_map(|d| d.spec.clone().map(|s| (d.name.clone(), s)))
             .collect();
         let mut consumers = Vec::new();

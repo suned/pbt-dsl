@@ -561,7 +561,7 @@ fn response(fields: &[(String, Value)]) -> Answer {
 /// Whether `request` reads back into the arguments of `action`'s request line, which `args` then holds:
 /// the method, the path, each header the line gives and the body, with every argument read where the line
 /// writes it (ADR 0017, 0031).
-fn read_request(
+pub(super) fn read_request(
     action: &ActionDef,
     req: &RequestDef,
     request: &Request,

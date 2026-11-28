@@ -1625,6 +1625,40 @@ eventually expect http POST "/webhooks/provider" to deposits.api from provider w
 Not yet: a rule of the dependency's specification that tests what its own effect lines bound; faults of
 the dependency; several ports; protocols other than HTTP.
 
+### Several specifications run together
+
+`pbt run` given several files runs every specification it names live, in one test case
+([ADR 0063](adr/0063-run-several-specifications-together.md)):
+
+```sh
+pbt run link.pbt legal-entity.pbt core.pbt
+```
+
+- **A dependency imitated from one of them runs live instead**: the service reaches it at the same `{…}`,
+  and the framework carries what it sends there to the live service. Every other dependency is played as
+  its block says. A run of one file is a run of that specification alone.
+- **Each specification is tested and observed.** Its actions are drawn among the run's. A request another
+  live service sends it is read back by its actions, as an imitation reads one: the rule that holds
+  applies to its model, and the live service's answer must be what the rule says. A request none of its
+  actions reads is the sender's `effect` violation, named after the sender's step.
+- **What a specification reads of another**, `<dependency>.<state>` and `<dependency>.<random>`, is the
+  other's own, as its actions and the requests it was sent left it.
+- **What has one name in production is one thing.** The dependencies of one imitation are one, at one
+  address, their queues and buses joined by their names in AWS; one declared differently in two
+  specifications is a mistake. The dependencies run from one image at one address are one, and each
+  specification's `setup` runs against it, in the order the files are named; two images at one address
+  are a mistake.
+- **Each specification's names are its own**: two may each have a service `api` or an action `sign_up`. A
+  report puts the specification's name, its file's name without `.pbt`, before each action and invariant,
+  as `legal-entity: create_person`. A consumer that draws its messages `one of` a state its own actions
+  fill takes nothing another live service puts; one that reads them with patterns does
+  ([ADR 0062](adr/0062-read-a-delivered-message-and-address-an-imitated-service.md)).
+
+Not yet: a specification only observed, whose actions are not drawn; a stand-in producer's messages
+checked against the real producer's specification; for a request another live service sent, its
+action's effect lines about files, connections and written-out destinations; delivery between live
+services within a step.
+
 ## Expressions
 
 | Kind | Forms |

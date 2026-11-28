@@ -19,6 +19,7 @@ mod joined;
 mod spec_dependency;
 
 pub use joined::ImitatedConsumer;
+pub(crate) use joined::{aws_name, settings_of};
 pub use spec_dependency::SpecDef;
 use spec_dependency::SpecInfo;
 
@@ -62,7 +63,8 @@ pub struct RunDef {
     /// Where the services reach it in a VM: the host name and the port after `run … at`.
     pub host: String,
     pub port: u16,
-    pub setup: Option<SetupDef>,
+    /// Its setups, in order: a file's one, or each of the specifications' that share it (ADR 0063).
+    pub setups: Vec<SetupDef>,
 }
 
 /// A dependency's `setup` block: a program run once, before any service starts (ADR 0045).
@@ -99,6 +101,10 @@ pub struct DependencyDef {
     /// For a dependency imitated from a specification, the specification (ADR 0031); `imitation` is then
     /// empty.
     pub spec: Option<std::sync::Arc<SpecDef>>,
+    /// For a dependency imitated from a specification that the run runs live instead (ADR 0063), each of its
+    /// ports reached over HTTP: the name this specification reaches it by, and the live service's port in
+    /// the run, `<service>.<port>`.
+    pub live: Option<Vec<(String, String)>>,
 }
 
 impl DependencyDef {
@@ -548,8 +554,19 @@ pub const DEFAULT_READY_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 /// Checks a specification. Files that settings name are read relative to `base` (ADR 0032).
 pub fn check(file: &File, base: &Path) -> Result<Program, Vec<Diagnostic>> {
+    check_together(file, base, BTreeMap::new())
+}
+
+/// Checks the specifications a run names, merged into one (ADR 0063). `live` gives each dependency imitated
+/// from one of them, by its name in the merged file, and the prefix of that specification's names.
+pub(crate) fn check_together(
+    file: &File,
+    base: &Path,
+    live: BTreeMap<String, String>,
+) -> Result<Program, Vec<Diagnostic>> {
     let mut c = Checker {
         base: base.to_path_buf(),
+        live_specs: live,
         ..Checker::default()
     };
     let program = c.file(file);
@@ -666,6 +683,9 @@ struct Checker {
     collections: Vec<(Ty, Ty)>,
     /// Whether this specification is checked as one a dependency is imitated from (ADR 0031).
     as_dependency: bool,
+    /// In a run of several specifications, each dependency imitated from one of them, which runs live, and
+    /// the prefix of that specification's names in the run (ADR 0063).
+    live_specs: BTreeMap<String, String>,
     /// Whether a service has no image, so that the specification can only be imitated (ADR 0031).
     imitated_only: bool,
     /// The `setting` lines of the service (ADR 0031).
@@ -1209,11 +1229,14 @@ impl Checker {
                         .collect();
                     self.entry_points.insert(d.name.name.clone(), points);
                 }
-                if let Plays::Run {
-                    setup: Some(setup), ..
-                } = &d.plays
+                if let Plays::Run { setups, .. } = &d.plays
+                    && !setups.is_empty()
                 {
-                    let outputs = setup.outputs.iter().map(|o| o.name.name.clone()).collect();
+                    let outputs = setups
+                        .iter()
+                        .flat_map(|s| &s.outputs)
+                        .map(|o| o.name.name.clone())
+                        .collect();
                     self.outputs.insert(d.name.name.clone(), outputs);
                 }
             }
@@ -1229,9 +1252,9 @@ impl Checker {
                     Plays::Run {
                         image,
                         entries,
-                        setup,
+                        setups,
                     } => {
-                        if let Some(def) = self.run_block(d, image, entries, setup.as_ref()) {
+                        if let Some(def) = self.run_block(d, image, entries, setups) {
                             self.runs.push(def);
                         }
                     }
@@ -4209,6 +4232,7 @@ impl Checker {
             settings,
             resources,
             spec: None,
+            live: None,
         })
     }
 
@@ -4289,7 +4313,7 @@ impl Checker {
         d: &Dependency,
         image: &Expr,
         entries: &[ServiceEntry],
-        setup: Option<&Setup>,
+        setups: &[Setup],
     ) -> Option<RunDef> {
         let name = &d.name;
         self.dependency_name(name);
@@ -4306,10 +4330,11 @@ impl Checker {
             .map(|(host, port, _)| (host, port));
         let mut config = ServiceConfig::new(&name.name);
         self.runs_entries(entries, &mut config, "dependency");
-        let setup = setup.map(|s| {
+        let mut outputs: Vec<String> = Vec::new();
+        let setups: Vec<SetupDef> = setups.iter().map(|s| {
             let mut config = ServiceConfig::new(&name.name);
             self.runs_entries(&s.entries, &mut config, "setup");
-            let mut outputs: Vec<String> = Vec::new();
+            let before = outputs.len();
             for o in &s.outputs {
                 if outputs.contains(&o.name.name) {
                     self.error(
@@ -4332,15 +4357,18 @@ impl Checker {
                     "a setup on the host has no `memory_limit`; only one in a VM, with an `image`, does",
                 );
             }
-            SetupDef { config, outputs }
-        });
+            SetupDef {
+                config,
+                outputs: outputs[before..].to_vec(),
+            }
+        }).collect();
         let (host, port) = at?;
         config.image = image?;
         Some(RunDef {
             config,
             host,
             port,
-            setup,
+            setups,
         })
     }
 

@@ -10,12 +10,14 @@ mod infra;
 mod interpret;
 mod lexer;
 mod names;
+mod observe;
 pub mod parser;
 mod pattern;
 mod protocol;
 mod random;
 mod sessions;
 pub mod syntax;
+mod together;
 mod value;
 
 pub use check::{
@@ -25,6 +27,7 @@ pub use infra::{Infra, entry_points};
 pub use interpret::{
     Call, Delivery, InfraStep, Model, NEW_ENVIRONMENT, Ports, Response, START, Spec, SpecMistake,
 };
+pub use observe::{Exchange, Observer};
 pub use protocol::server;
 pub use value::Value;
 

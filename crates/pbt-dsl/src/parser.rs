@@ -399,7 +399,7 @@ impl<'a> Parser<'a> {
         self.expect_word("at")?;
         let at = self.expr()?;
         let mut entries = Vec::new();
-        let mut setup: Option<Setup> = None;
+        let mut setups: Vec<Setup> = Vec::new();
         loop {
             let comments = self.comments();
             if self.peek().tok == Tok::RBrace {
@@ -409,7 +409,7 @@ impl<'a> Parser<'a> {
                     plays: Plays::Run {
                         image,
                         entries,
-                        setup,
+                        setups,
                     },
                     at: Some(at),
                     trailing: comments,
@@ -417,14 +417,14 @@ impl<'a> Parser<'a> {
             }
             let start = self.peek().span.start;
             if self.is_word("setup") {
-                if setup.is_some() {
+                if !setups.is_empty() {
                     return Err(Diagnostic::new(
                         self.peek().span.clone(),
                         "a dependency has at most one `setup` block, which can set up every dependency",
                     ));
                 }
                 self.next();
-                setup = Some(self.setup(comments, start)?);
+                setups.push(self.setup(comments, start)?);
                 continue;
             }
             if self.is_word("platform") {
