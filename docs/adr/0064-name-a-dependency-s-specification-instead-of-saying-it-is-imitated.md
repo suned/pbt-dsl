@@ -45,6 +45,26 @@ real queue is still an open question.
 Option 2, proposed. **A dependency described by a specification starts with `specification "<file>"`.
 How it is played is the run's choice: imitated unless the run runs that file live (ADR 0063).**
 
+`deposits`' payment provider, today written with `imitate "provider.pbt"`, becomes:
+
+```text
+dependency provider {
+  specification "provider.pbt"
+  webhook_url = "http://{deposits.api}/webhooks/provider"
+  secret = "whsec_test"
+}
+```
+
+The file is relative to this specification, as before. The lines after it give the values of the
+settings the named specification declares. A dependency whose specification declares no settings is just
+the first line:
+
+```text
+dependency people {
+  specification "people.pbt"
+}
+```
+
 - Everything ADR 0031, 0061, 0062 and 0063 say about such a dependency is unchanged: its ports, `{…}`,
   settings, joined infrastructure, consumers and live runs.
 - `imitate "<file>"` becomes a mistake whose message gives the new line. Nothing reads the old form, since
