@@ -76,41 +76,135 @@ the model and the test at once, which makes that part smaller.
    - (c) **Encode the model for an SMT solver directly** (z3). Handles arithmetic over values, such as a
      balance equal to a price, which (a) only finds if the values it keeps include them. The largest of
      the three: an encoding of every construct of the language.
+   - (d) **By the interpreter itself, at random.** As (a), but sequences of actions are drawn at random,
+     with each argument drawn by the run's own generators, and sequences that applied a rule first are
+     built on, as ADR 0057 does. For each rule, the first sequence that applied it is then shortened by
+     deleting steps while its last step still applies the rule. A path is kept as the choices each step's
+     arguments drew, not as values, so no generator has to produce a given value. It does not promise the
+     shortest path, nor prove a rule unreachable; a rule it finds no path to is only likely dead.
 5. **Search the model's states, not its rules**, for novelty in ADR 0057. Would count `rooms`' second
    subscription as new. Undecided how coarse a state must be for the count to mean anything; it does not
    find dead rules.
 
+## Measured with a prototype
+
+4a was to be prototyped on the referral specification first. Breadth-first search does not get far there:
+every sign-in adds a token and every signup an event, so the states grow with every step and the journey
+to a paid referral is ten or eleven steps deep. The prototype searched as 4d instead, on the branch
+`measure-search-strategies`, behind an experiment switch, and was measured beside two other ideas from the
+open question:
+
+- **pairs**: a test case is also new when it applies one rule right after another for the first time, so
+  that ADR 0057 builds on it (a form of option 5).
+- **rare**: a kept test case is built on in proportion to how rare its rarest rule is over the run so far,
+  rather than uniformly, so that one that reached a refusal many others reach is built on less.
+
+How the prototype searches and replays:
+
+- **The model alone.** Each step applies the rule that holds, one of its alternatives, and its
+  `afterwards` lines. Anything the service or a dependency chooses, an `any` in the response or a `new`
+  handle, is a fresh value, or the value its condition says it equals. Effects, invariants and what
+  dependencies imitated from their specification owe are left out, and a delivery may take any member
+  of the state it is drawn from.
+- **The search.** 20,000 sequences of up to 30 steps, then the shortening of 4d.
+- **The replay.** A path is replayed in the first test cases that start afresh, deepest first, by steering
+  the draws: each step's action and its arguments' choices, and 0, the simplest value, for every other
+  draw until the path ends. For a delivery, the dependency's draws are found by simulating the delivery
+  with a few candidate choices and keeping one that delivers what the step takes. What is drawn is
+  recorded as any choice, so the test case replays and shrinks as any other. Unlike the rule below,
+  the path's steps count towards `--max-steps`.
+
+**The referral specification, against the live services**, 6 seeds of 300 test cases each. In each cell,
+how many seeds applied the rule, and the median test case that first applied it:
+
+| Rule | ADR 0057 | pairs | rare | pairs and rare | 4d |
+|---|---|---|---|---|---|
+| A referral recorded | 4/6, 82 | 6/6, 112 | 4/6, 128 | 4/6, 107 | 6/6, 1 |
+| A signup for an account already referred | 2/6, 77 | 4/6, 122 | 2/6, 130 | 3/6, 68 | 6/6, 5 |
+| Both legs paid | 3/6, 228 | 2/6, 90 | 3/6, 290 | 4/6, 202 | 6/6, 2 |
+| The new account paid, its sharer excluded since | 2/6, 157 | 1/6, 111 | 2/6, 155 | 1/6, 249 | 5/6, 3 |
+| A later buy, finding the referral paid | 4/6, 227 | 3/6, 122 | 4/6, 158 | 2/6, 109 | 6/6, 2 |
+| The grant read after it was paid | 1/6, 200 | 1/6, 122 | 3/6, 107 | 1/6, 249 | 6/6, 2 |
+| The grant read before it was paid | 1/6, 135 | 1/6, 143 | 2/6, 155 | 1/6, 145 | 6/6, 8 |
+
+The search found a path to all 28 rules of the specification with every seed, in 3 to 8 seconds, the
+longest eleven steps. Of the 168 paths replayed, 166 applied the rule the search said they reach; one
+stopped when a delivery could not be steered, and with it seed 6 never paid a referral whose sharer was
+excluded since; one, with seed 4, did not apply its rule, which a later test case applied. So no rule of
+that specification is dead.
+
+**The corpus**, `crates/pbt-dsl/tests/detection.rs`, 100 seeds of `kv-store` and `accounts`. The median
+number of test cases before each bug was found:
+
+| Bug | ADR 0057 | pairs | rare | 4d |
+|---|---|---|---|---|
+| kv empty-value-crash | 2 | 2 | 2 | 1 |
+| kv delete-noop | 5 | 5 | 5 | 3 |
+| kv stale-overwrite | 15 | 13 | 15 | 7 |
+| kv size-overcount | 4 | 4 | 4 | 1 |
+| acc zero-deposit | 10 | 10 | 10 | 10 |
+| acc exact-withdraw | 83 | 73 | 73 | 4 |
+| acc self-transfer | 41 | 51 | 36 | 4 |
+| acc reused-id | 5 | 5 | 5 | 5 |
+| acc thousands | 6 | 6 | 6 | 1 |
+
+Every bug was found with every seed and shrunk to its minimal case with all four.
+
+**`rooms`' `double-delivery`**, against the live service, seeds 0 to 5, up to 500 test cases. The test
+cases before it was found, or `-` when it was not:
+
+| | Seed 0 | 1 | 2 | 3 | 4 | 5 |
+|---|---|---|---|---|---|---|
+| ADR 0057 | 48 | 44 | 184 | 185 | 107 | - |
+| pairs | 44 | 333 | 70 | 145 | - | - |
+| rare | 29 | 2 | 4 | 37 | 311 | - |
+| 4d | 1 | 8 | 110 | 7 | - | 203 |
+
+Six seeds of a bug this rare are too few to tell the strategies apart. 4d cannot aim at it, since the
+second subscription applies the rule the first did; its replayed paths only start test cases in states
+where it is likelier.
+
+What the measurements say: 4d reaches every rule of the referral specification within the first few test
+cases, with every seed but one for one rule, whose replayed path stopped at a delivery it could not
+steer, where every other strategy reaches its last rules with one to three seeds of six; and it finds two
+of the corpus's slowest bugs ten to twenty times sooner. pairs makes no difference anywhere. rare makes
+none on the referral specification or the corpus; on `rooms` it may help, which more seeds would tell.
+
 ## Decision
 
-Proposed: 4a, to be prototyped on the referral specification before it is accepted, with two things
-measured: whether the search finds a path to every rule of that specification within a depth of about 15
-in seconds, and whether those paths, replayed against the live services, apply the rules the search says
-they reach. 4b stays the route to a model the team reads, and 4c to arithmetic, should either be needed.
+Proposed: 4d, measured above. 4a stays the way to prove a rule unreachable within a depth, should a
+specification's states be small enough; 4b the route to a model the team reads, and 4c to arithmetic,
+should either be needed. Options 3 and 5 stay open for what no rule tells apart, with rare to be measured
+again on `rooms` with more seeds.
 
 ### Rules, if accepted
 
 - **The search runs before the run**, over the specification and every dependency imitated from its
-  specification, up to a depth and a time limit.
+  specification, up to a number of sequences and a time limit.
 - **A path is replayed as the start of test cases**, through the same choices a test case records, and
   goes on at random, as with building on test cases (ADR 0057). Its steps do not count towards
   `--max-steps`.
 - **A replayed path that does not apply its rule** against the services is reported. Either the services
-  answered otherwise, which is a violation and reported as one, or the search's cut of the values differs
-  from what a draw produces, which is a mistake of the search.
-- **A rule no path reaches within the depth** is reported as such beside ADR 0056's counts, so that 0
-  reads differently for a rule found unreachable and one not reached by chance.
+  answered otherwise, which is a violation and reported as one, or the path needed something the model
+  leaves out, which is a limit of the search.
+- **A rule the search finds no path to** is reported as such beside ADR 0056's counts, so that 0 reads
+  differently for a rule the model did not reach and one the run did not reach by chance.
 - **Shrinking and the seed are unchanged.** A failure found from a path shrinks as any.
 
 ## Consequences
 
 - Deep rules are reached on every seed, from the first test cases, and a rule no sequence reaches is
-  found before any service runs.
+  likely found before any service runs, though a random search cannot prove it unreachable.
 - What no rule tells apart, such as `rooms`' second subscription, is still found only by chance; option 5
   or 3 would be needed for it.
-- A run starts with a search whose cost grows with the specification. A specification with many actions or
-  large maps may need a smaller depth, or the search turned off.
+- A run starts with a search whose cost grows with the specification: 3 to 8 seconds for the referral
+  specification's 13 actions, against minutes for the run itself. A larger specification may need fewer
+  sequences, or the search turned off.
 - The search must follow everything the interpreter does when no service answers: expectations that bind
   values, `one of` over the state, readiness, dependencies imitated from their specification. Where it
   cannot, as with a value only the service's answer supplies, the path stops there.
-- Turning a path back into the choices a draw would make needs each draw able to produce a given value,
-  which generators for text and regular expressions do not offer today.
+- A path is kept as the choices its arguments drew, so no generator needs to produce a given value. A
+  replay relies on what the model and the services hold being in the same order, since `one of` draws by
+  position, and on the dependencies' simplest choices delivering what the path takes.
+- The model leaves out effects, invariants, readiness and what dependencies imitated from their
+  specification owe. A path that needs them may not apply its rule when replayed, which the report shows.
