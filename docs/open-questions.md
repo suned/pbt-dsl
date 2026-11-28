@@ -589,6 +589,15 @@ starting points, not recommendations.
   `referrals` and `loyalty`, keep their deliveries; what changes there is only a message one of their
   services sends to another, such as `loyalty`'s events from orders. A specification of a real system's referral journey across several services is to show how much
   of it is plumbing before a record is written.
+- **How a dependency is played, if the run chooses.** [ADR 0059](adr/0059-keep-one-model-per-service-and-choose-per-run-how-each-runs.md)
+  proposes that each run chooses whether a service is tested, imitated or observed. A `dependency` block
+  today says how it is played: `imitate "<file>"`, `imitate sqs`, `run "<image>"`. If the run chooses, the
+  block's verb either says only what the dependency is, such as the specification that describes it, or is
+  a default the run may override, and then the code says something a run may silently ignore. The same
+  holds for infrastructure: a run may want DynamoDB Local, LocalStack or real AWS where the block says
+  `imitate`. Undecided: what the block declares, how a run names its choices, and whether a dependency
+  without a specification of its own, such as a queue, is chosen the same way. It belongs with running
+  several specifications together.
 
 ## Protocol adapters
 

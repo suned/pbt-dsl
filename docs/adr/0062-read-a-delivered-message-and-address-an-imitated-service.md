@@ -41,18 +41,20 @@ its identity when it is routed, so an EventBridge event delivered from a queue i
    - (c) A pattern in the argument, such as `e from sqs.legal_entity_events where …`. A second meaning for
      an argument, and the conditions it needs (a field of the detail) are not expressions today.
 2. **Where each imitated service is.**
-   - (a) **An `at` line for each port, in the dependency block**: `at <service>.<port> "<host>:<port>"`,
-     and `imitate "<file>"` loses its own `at`. One form, whatever the specification has, and every
-     address is written where a reader of the run looks for it. The three imitations in the corpus change.
+   - (a) An `at` line for each port, in the dependency block: `at <service>.<port> "<host>:<port>"`, and
+     `imitate "<file>"` loses its own `at`. One form, but the lines grow with the dependency's services, not
+     with what the caller uses, and the host they add is read by nothing: the service under test reaches
+     each port through `{…}` in its `env`.
    - (b) `imitate "<file>" at …` stays for a specification with one port, and several ports need `at` lines.
      Nothing changes for today's specifications, and there are two forms.
-   - (c) The framework chooses every address, as `<service>.<dependency>.test`, and `imitate "<file>"`
-     has no `at`. Least to write; no address shows in the specification, and an imitation of
-     infrastructure still has one.
+   - (c) **The framework chooses every address**, and `imitate "<file>"` has no `at`. Nothing grows with the
+     dependency, and the address does not depend on how the dependency is played, so a run that plays it
+     live (ADR 0059) reaches it at the same `{…}`. An imitation of infrastructure still has an `at`, and a
+     service that does not take a dependency's address from its configuration cannot be given one.
 
 ## Decision
 
-1a and 2a.
+1a and 2c.
 
 - **A delivery line that reads its message** has `with` fields, those of the operation that put the thing:
   `source`, `detail_type` and `detail` for an EventBridge event, `body`, `group` and `attributes` for a
@@ -61,9 +63,11 @@ its identity when it is routed, so an EventBridge event delivered from a queue i
   handle; or left out. What the line binds with `any` is read in the rest of the action, rules included.
 - **A message goes to the action whose line matches it**: the action whose argument can draw it, or whose
   `with` fields it meets. Two actions that take one message, or none, are a mistake in the specification.
-- **An imitated specification's ports are placed by `at` lines** in the dependency block, one for each port
-  of each service reached over HTTP: `at <service>.<port> "<host>:<port>"`. A port without one is a mistake.
-  `imitate "<file>"` has no `at`.
+- **The framework places an imitated specification's ports**, each at a host of its own, and
+  `imitate "<file>"` has no `at`. The service under test reaches them only through `{<dependency>}`,
+  `{<dependency>.<port>}` and `{<dependency>.<service>.<port>}` (ADR 0061). Which host a port gets is the
+  framework's, and not part of the language. An `at` for a service that cannot be configured waits for one
+  that needs it.
 
 ### In the proposed syntax
 
@@ -81,17 +85,22 @@ action create_person() {
 }
 ```
 
-link-service imitating the other two from the specifications that test them:
+link-service imitating the other two from the specifications that test them, and reaching them as it
+does today:
 
 ```text
 dependency core {
   imitate "../../core-service/spec/core.pbt"
-  at core.public "core.test:80"
 }
 
 dependency legal_entity {
   imitate "../../legal-entity-service/spec/legal-entity.pbt"
-  at legal_entity.public "legal-entity.test:80"
+}
+
+service link {
+  …
+  env CORE_SERVICE_API_URL = "http://{core}"
+  env LEGAL_ENTITY_SERVICE_API_URL = "http://{legal_entity}"
 }
 ```
 
@@ -102,5 +111,7 @@ dependency legal_entity {
 - A consumer's specification no longer has to put the messages it consumes. Whether it still plays their
   producer, as legal-entity-service's plays the MitID webhook, is its author's choice, and decides whether
   it can test its service alone.
-- The corpus's three imitations, in `checkout` and `deposits`, change to `at` lines, and `language.md`
-  describes delivery lines that read their message and `at` lines once this is implemented.
+- The corpus's three imitations, in `checkout` and `deposits`, lose their `at`, and `language.md`
+  describes delivery lines that read their message and where imitated ports are once this is implemented.
+- Whether a `dependency` block should say `imitate` at all, once a run chooses how each dependency is
+  played, is left to the open question "How a dependency is played, if the run chooses".
