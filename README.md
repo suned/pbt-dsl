@@ -68,6 +68,8 @@ over the network, so that:
 | **Resource bound** | Limits on latency, CPU time, memory or similar, per request or per run. |
 | **Environment control** | Things the framework sets for the SUT: the clock, mocked external services, injected faults. |
 | **Shrinking** | Reducing a failing input or action sequence to a minimal case that still fails. |
+| **Stand-in specification** | A specification of another service written only to imitate it, restating what one specification needs of that service, as opposed to the service's own specification, which tests it. Nothing checks a stand-in against the service it restates. |
+| **Stand-in producer** | An action of one specification that puts what another service puts in production, such as an action that puts `UserCreated` in place of the service that signs users up. Nothing checks what it puts against that producer's own specification yet. |
 
 ## Architecture
 
