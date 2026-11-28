@@ -102,10 +102,12 @@ fn item(out: &mut String, kind: &ItemKind) {
                 }
                 Plays::Spec { file, settings } => {
                     match &d.at {
-                        Some(at) => {
-                            out.push_str(&format!("  imitate {} at {}\n", expr(file), expr(at)))
-                        }
-                        None => out.push_str(&format!("  imitate {}\n", expr(file))),
+                        Some(at) => out.push_str(&format!(
+                            "  specification {} at {}\n",
+                            expr(file),
+                            expr(at)
+                        )),
+                        None => out.push_str(&format!("  specification {}\n", expr(file))),
                     }
                     for setting in settings {
                         comments(out, &setting.comments, "  ");

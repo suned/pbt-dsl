@@ -592,8 +592,9 @@ starting points, not recommendations.
   services sends to another, such as `loyalty`'s events from orders. A specification of a real system's referral journey across several services is to show how much
   of it is plumbing before a record is written.
 - **How infrastructure is played, if the run chooses.** [ADR 0063](adr/0063-run-several-specifications-together.md)
-  settles it for a dependency imitated from a specification: `imitate "<file>"` is how it is played unless
-  the run names the specification, which then runs live. A dependency without a specification of its own
+  settles it for a dependency described by a specification: it is imitated unless the run names the
+  specification, which then runs live, and [ADR 0064](adr/0064-name-a-dependency-s-specification-instead-of-saying-it-is-imitated.md)
+  names it `specification "<file>"` for that reason. A dependency without a specification of its own
   is still played as its block says: `imitate sqs`, `run "<image>"`. Undecided: whether a run can play
   one differently, such as a real queue, LocalStack or real AWS where the block says `imitate`, and how
   the run would say so.

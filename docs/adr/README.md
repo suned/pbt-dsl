@@ -100,4 +100,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0061](0061-imitate-a-service-from-its-real-specification.md) | Imitate a service from its real specification | Accepted |
 | [0062](0062-read-a-delivered-message-and-address-an-imitated-service.md) | Read a delivered message and address an imitated service | Accepted |
 | [0063](0063-run-several-specifications-together.md) | Run several specifications together | Accepted |
-| [0064](0064-name-a-dependency-s-specification-instead-of-saying-it-is-imitated.md) | Name a dependency's specification instead of saying it is imitated | Proposed |
+| [0064](0064-name-a-dependency-s-specification-instead-of-saying-it-is-imitated.md) | Name a dependency's specification instead of saying it is imitated | Accepted |

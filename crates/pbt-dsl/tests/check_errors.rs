@@ -1402,10 +1402,17 @@ fn imitated_dependency_errors() {
     );
     assert_eq!(
         deposits_error(
-            "  imitate \"provider.pbt\"\n",
-            "  imitate \"provider.pbt\" at \"provider.test:80\"\n"
+            "  specification \"provider.pbt\"\n",
+            "  specification \"provider.pbt\" at \"provider.test:80\"\n"
         ),
-        "deposits.pbt:16:29: error: the framework places a dependency imitated from a specification; leave out `at`, and reach it at `{provider}` or one of its ports (ADR 0062)"
+        "deposits.pbt:16:35: error: the framework places a dependency described by a specification; leave out `at`, and reach it at `{provider}` or one of its ports (ADR 0062)"
+    );
+    assert_eq!(
+        deposits_error(
+            "  specification \"provider.pbt\"\n",
+            "  imitate \"provider.pbt\"\n"
+        ),
+        "deposits.pbt:16:11: error: a dependency described by a specification starts with `specification \"<file>\"`; whether it is imitated or run live is the run's choice (ADR 0064)"
     );
     assert_eq!(
         deposits_error("to provider.api with", "to provider.apii with"),

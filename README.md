@@ -274,7 +274,7 @@ It exits with 0 when the specification holds, 1 on a violation, 2 when the speci
 is wrong, and 3 when the service could not be set up.
 
 After a run that passes, it shows how many of the test cases applied each rule of each action, of the
-specification and of each dependency imitated from its specification, so that a rule no test case reached
+specification and of each dependency described by a specification, so that a rule no test case reached
 shows 0 ([ADR 0056](docs/adr/0056-report-which-rules-a-run-reached.md)).
 
 Actions are drawn among those that can run. A test case that applies a rule no earlier one applied is kept,

@@ -322,18 +322,25 @@ impl<'a> Parser<'a> {
         if !comments.is_empty() {
             return Err(Diagnostic::new(
                 self.peek().span.clone(),
-                "a dependency's first line is `imitate <imitation> at \"<host>:<port>\"` or `run \"<image>\" at \"<host>:<port>\"`; put comments about it above the block",
+                "a dependency's first line is `imitate <imitation> at \"<host>:<port>\"`, `run \"<image>\" at \"<host>:<port>\"` or `specification \"<file>\"`; put comments about it above the block",
             ));
         }
         if self.eat_word("run") {
             return self.run_dependency(name);
         }
+        if self.eat_word("specification") {
+            return self.spec_dependency(name);
+        }
         if !self.is_word("imitate") {
-            return Err(self.unexpected("`imitate <imitation> at \"<host>:<port>\"` or `run \"<image>\" at \"<host>:<port>\"`"));
+            return Err(self.unexpected("`imitate <imitation> at \"<host>:<port>\"`, `run \"<image>\" at \"<host>:<port>\"` or `specification \"<file>\"`"));
         }
         self.expect_word("imitate")?;
-        if matches!(self.peek().tok, Tok::Str(_)) {
-            return self.spec_dependency(name);
+        // How a dependency described by a specification is played is the run's choice (ADR 0064).
+        if let Tok::Str(_) = self.peek().tok {
+            return Err(Diagnostic::new(
+                self.peek().span.clone(),
+                "a dependency described by a specification starts with `specification \"<file>\"`; whether it is imitated or run live is the run's choice (ADR 0064)",
+            ));
         }
         let imitation = self.ident("an imitation, such as `sqs`")?;
         if self.is_word("on") {
@@ -360,7 +367,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A dependency imitated from a specification, after `imitate` (ADR 0031): the file, where it is reached,
+    /// A dependency described by a specification, after `specification` (ADR 0031, 0064): the file, where it is reached,
     /// and a value for each of its settings.
     fn spec_dependency(&mut self, name: Ident) -> Result<ItemKind> {
         let file = self.expr()?;

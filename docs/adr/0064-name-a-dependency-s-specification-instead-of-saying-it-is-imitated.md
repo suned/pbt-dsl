@@ -1,6 +1,6 @@
 # 0064. Name a dependency's specification instead of saying it is imitated
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-28
 - **Deciders:** project owner
 - **Related:** [0031](0031-imitated-dependencies-in-the-dsl.md),
