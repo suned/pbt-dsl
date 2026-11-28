@@ -1374,6 +1374,19 @@ impl Instance for State {
     fn observations(&mut self) -> Vec<Observed> {
         std::mem::take(&mut self.observations)
     }
+
+    fn put(&self, handle: u64) -> Option<Vec<(String, Val)>> {
+        let m = self.messages.get(usize::try_from(handle).ok()?)?;
+        let mut fields = vec![("body".to_string(), Val::from_body(&m.body))];
+        if let Some(g) = &m.group {
+            fields.push(("group".to_string(), Val::Text(g.clone())));
+        }
+        if let Some(d) = &m.deduplication {
+            fields.push(("deduplication".to_string(), Val::Text(d.clone())));
+        }
+        fields.push(("attributes".to_string(), attributes_val(&m.attributes)));
+        Some(fields)
+    }
 }
 
 #[cfg(test)]

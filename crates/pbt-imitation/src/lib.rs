@@ -650,6 +650,13 @@ pub trait Instance: Send + fmt::Debug {
     /// The state of a resource a specification reads, as `<dependency>.<resource>`.
     fn read(&self, resource: &str) -> Val;
 
+    /// The fields of the operation that put thing `handle`, as a specification would write them in that
+    /// operation's line, such as an event's `source`, `detail_type` and `detail`, so that a delivery line
+    /// can read what it delivers (ADR 0062). `None` for a handle the imitation has not made.
+    fn put(&self, _handle: u64) -> Option<Vec<(String, Val)>> {
+        None
+    }
+
     /// The observations since the last call.
     fn observations(&mut self) -> Vec<Observed>;
 

@@ -92,6 +92,10 @@ pub struct Call {
     /// For the block after the service's `eventually … from` line that such a step meets, its index in
     /// the reactions (ADR 0052).
     reaction: Option<usize>,
+    /// For an action a dependency delivers to, what it delivers, as the model holds it (ADR 0038).
+    delivered: Option<Value>,
+    /// Whether no action takes what is delivered, which breaks what its consumer relies on (ADR 0062).
+    untaken: bool,
 }
 
 /// A delivery an imitation chose when the step was drawn (ADR 0038): the choices it made, which it makes
@@ -154,6 +158,11 @@ pub struct Model {
     applied: BTreeSet<(usize, usize)>,
     /// What the framework keeps for routing between the dependencies after the last step (ADR 0047).
     routing: infra::Routing,
+    /// The step that put each thing a dependency holds, its action, and whether a live service put it,
+    /// rather than the specification's own `do` line, for a thing no action takes (ADR 0062).
+    put_by: BTreeMap<Value, (usize, String, bool)>,
+    /// How many handles each dependency had made after the last step.
+    puts_seen: Vec<u64>,
 }
 
 /// An `eventually` line a step made that nothing has met yet (ADR 0052), with the names it sees as the
@@ -2844,6 +2853,8 @@ impl StateMachine for Spec {
             infra,
             applied: BTreeSet::new(),
             routing: self.initial_routing(),
+            put_by: BTreeMap::new(),
+            puts_seen: vec![0; self.program.dependencies.len()],
             state,
             drawn: vec![Vec::new(); self.program.randoms.len()],
             members,
@@ -2977,6 +2988,8 @@ impl StateMachine for Spec {
             disconnect,
             owed: None,
             reaction: None,
+            delivered: None,
+            untaken: false,
         })
     }
 
@@ -4141,6 +4154,8 @@ impl Spec {
             disconnect: 0,
             owed: Some((d, o.id)),
             reaction: None,
+            delivered: None,
+            untaken: false,
         }
     }
 
@@ -4299,6 +4314,8 @@ impl Spec {
             args,
             owed: None,
             reaction: Some(r),
+            delivered: None,
+            untaken: false,
             ..call.clone()
         };
         let name = self.program.reactions[r].name.clone();
@@ -4561,6 +4578,76 @@ impl Spec {
         }
     }
 
+    /// What an action whose stimulus is operation `op` takes of `value`, delivered, whose putting operation
+    /// had the fields `put` (ADR 0038, 0062): its arguments and what its patterns bind, or `None` when it
+    /// does not take it. An action takes what its argument can be drawn as, with `one of`, and what meets
+    /// its patterns.
+    fn takes(
+        &self,
+        op: &check::OperationDef,
+        value: &Value,
+        put: Option<&[(String, Val)]>,
+        model: &Model,
+    ) -> Result<Option<Vec<(String, Value)>>, EvalError> {
+        let delivers = op.delivers.as_ref().expect("an operation that delivers");
+        let mut args = Vec::new();
+        if let Some((param, from)) = &delivers.drawn {
+            let held = match &model.state[from] {
+                Value::Map(m) => m.contains_key(value),
+                Value::Set(s) => s.contains(value),
+                _ => false,
+            };
+            if !held {
+                return Ok(None);
+            }
+            args.push((param.clone(), value.clone()));
+        }
+        if let Some(handle) = &delivers.handle {
+            args.push((handle.clone(), value.clone()));
+        }
+        if delivers.reads.is_empty() {
+            return Ok(Some(args));
+        }
+        let Some(put) = put else {
+            return Ok(None);
+        };
+        let env = Env {
+            args: &args,
+            bindings: &[],
+            state: &model.state,
+            defs: &self.program.randoms,
+            members: Some(&model.members),
+        };
+        let kinds: Vec<(String, Scalar)> = delivers
+            .binds
+            .iter()
+            .map(|n| (n.clone(), Scalar::Any))
+            .collect();
+        let handle = self.handle_word(self.dependency_index(&op.dependency));
+        let mut bound = Vec::new();
+        for (field, pattern) in &delivers.reads {
+            let Some((_, v)) = put.iter().find(|(n, _)| n == field) else {
+                return Ok(None);
+            };
+            if !field_matches(pattern, &from_val(v, handle), &env, &kinds, &mut bound)? {
+                return Ok(None);
+            }
+        }
+        if let Some(w) = &delivers.where_ {
+            let mut all = args.clone();
+            all.extend(bound.iter().cloned());
+            let env = Env {
+                args: &all,
+                ..env.with(&[])
+            };
+            if !truth(w, &env)? {
+                return Ok(None);
+            }
+        }
+        args.extend(bound);
+        Ok(Some(args))
+    }
+
     /// A step in which a dependency delivers to the service (ADR 0038). What it delivers is its pick, made
     /// on a copy of its state with the test case's choices; each thing delivered goes to the action whose
     /// argument can be drawn as it.
@@ -4583,7 +4670,9 @@ impl Spec {
         };
         // A function target's events are its platform's to deliver, one in each invocation (ADR 0047).
         let function = self.function_target(op);
-        let (delivered, forced): (Vec<Value>, Vec<&'static str>) = match function {
+        // Each thing delivered, as the model holds it, and the dependency and handle of what was first put.
+        type Delivered = Vec<(Value, (usize, u64))>;
+        let (delivered, forced): (Delivered, Vec<&'static str>) = match function {
             Some(f) => {
                 let mut queue = routing.queues[f].clone();
                 let (i, forced) = queue.deliver(now, &mut chooser);
@@ -4593,7 +4682,11 @@ impl Spec {
                 } else {
                     Vec::new()
                 };
-                (vec![self.handle_of(routing, origin.0, origin.1)], forced)
+                let origin = routing.origin(origin.0, origin.1);
+                (
+                    vec![(self.handle_of(routing, origin.0, origin.1), origin)],
+                    forced,
+                )
             }
             None => {
                 let mut state = infra[d].clone_box();
@@ -4603,7 +4696,13 @@ impl Spec {
                 let delivered = performed
                     .delivered
                     .iter()
-                    .map(|v| self.val_of(routing, d, v))
+                    .map(|v| {
+                        let origin = match v {
+                            Val::Handle(n) => routing.origin(d, *n),
+                            _ => (d, u64::MAX),
+                        };
+                        (self.val_of(routing, d, v), origin)
+                    })
                     .collect();
                 (delivered, performed.departures)
             }
@@ -4616,56 +4715,51 @@ impl Spec {
         }
         let mut calls: Vec<Call> = delivered
             .iter()
-            .map(|value| {
+            .map(|(value, origin)| {
                 let value = value.clone();
-                let handlers: Vec<usize> = (0..actions.len())
-                    .filter(|&j| {
-                        let Some(other) = &actions[j].operation else {
-                            return false;
-                        };
-                        let Some((_, from)) = &other.delivers else {
-                            return false;
-                        };
-                        other.dependency == op.dependency
-                            && other.operation == op.operation
-                            && other.resource == op.resource
-                            && match &model.state[from] {
-                                Value::Map(m) => m.contains_key(&value),
-                                Value::Set(s) => s.contains(&value),
-                                _ => false,
-                            }
-                    })
-                    .collect();
-                let j = match handlers.as_slice() {
-                    [j] => *j,
-                    [] => spec_error(
+                let mut takers = Vec::new();
+                for (j, other) in actions.iter().enumerate() {
+                    let Some(other_op) = &other.operation else {
+                        continue;
+                    };
+                    if other_op.delivers.is_none()
+                        || other_op.dependency != op.dependency
+                        || other_op.operation != op.operation
+                        || other_op.resource != op.resource
+                    {
+                        continue;
+                    }
+                    let put = infra[origin.0].put(origin.1);
+                    match self.takes(other_op, &value, put.as_deref(), model) {
+                        Ok(Some(args)) => takers.push((j, args)),
+                        Ok(None) => {}
+                        Err(e) => spec_error(&other.name, e),
+                    }
+                }
+                let (j, args, untaken) = match takers.len() {
+                    1 => {
+                        let (j, args) = takers.remove(0);
+                        (j, args, false)
+                    }
+                    // What no action takes is still delivered; the step reports it (ADR 0062).
+                    0 => (index, Vec::new(), true),
+                    _ => spec_error(
                         &actions[index].name,
                         EvalError(format!(
-                            "`{}` delivered {value} on `{}`, but no action handles it: none draws it with `one of`",
-                            op.dependency, op.resource
-                        )),
-                    ),
-                    more => spec_error(
-                        &actions[index].name,
-                        EvalError(format!(
-                            "`{}` delivered {value} on `{}`, which more than one action handles: {}",
+                            "`{}` delivered {value} on `{}`, which more than one action takes: {}",
                             op.dependency,
                             op.resource,
-                            more.iter()
-                                .map(|&j| format!("`{}`", actions[j].name))
+                            takers
+                                .iter()
+                                .map(|(j, _)| format!("`{}`", actions[*j].name))
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         )),
                     ),
                 };
-                let (param, _) = actions[j]
-                    .operation
-                    .as_ref()
-                    .and_then(|o| o.delivers.as_ref())
-                    .expect("an action that is delivered to");
                 Call {
                     action: actions[j].name.clone(),
-                    args: vec![(param.clone(), value)],
+                    args,
                     index: j,
                     now,
                     delivery: None,
@@ -4676,6 +4770,8 @@ impl Spec {
                     disconnect: 0,
                     owed: None,
                     reaction: None,
+                    delivered: Some(value),
+                    untaken,
                 }
             })
             .collect();
@@ -4825,7 +4921,7 @@ impl Spec {
         if let Some(delivery) = &call.delivery {
             let planned: Vec<Value> = std::iter::once(call)
                 .chain(&delivery.more)
-                .map(|c| c.args[0].1.clone())
+                .filter_map(|c| c.delivered.clone())
                 .collect();
             if planned != delivered {
                 let show = |vs: &[Value]| {
@@ -5149,7 +5245,122 @@ impl Change {
     }
 }
 
+/// The operation an action delivered to performs.
+fn op_of(action: &ActionDef) -> &check::OperationDef {
+    action
+        .operation
+        .as_ref()
+        .expect("an action a dependency delivers to")
+}
+
 impl Spec {
+    /// Records who put each thing the dependencies made during the step that is checked next, by action
+    /// `action`: the specification, when its `do` line made it (`binds`), or the live service (ADR 0062).
+    /// What a dependency made of a forward stands for what was first put, which is recorded already.
+    fn record_puts(&self, model: &mut Model, action: &str, binds: &[(String, Value)]) {
+        let step = model.step + 1;
+        for (d, seen) in model.puts_seen.iter_mut().enumerate() {
+            let mut n = *seen;
+            while model.infra[d].put(n).is_some() {
+                if model.routing.origin(d, n) == (d, n) {
+                    let handle = self.handle_of(&model.routing, d, n);
+                    let live = !binds.iter().any(|(_, v)| *v == handle);
+                    model
+                        .put_by
+                        .entry(handle)
+                        .or_insert((step, action.to_string(), live));
+                }
+                n += 1;
+            }
+            *seen = n;
+        }
+    }
+
+    /// The violation for a thing delivered that no action takes (ADR 0062): the live service that put it
+    /// broke what the consumer relies on, or, when the specification put it, the specification is wrong.
+    fn untaken(
+        &self,
+        model: &Model,
+        call: &Call,
+        op: &check::OperationDef,
+        check: String,
+    ) -> Violation {
+        let value = call.delivered.clone().expect("what was delivered");
+        let takers: Vec<&str> = self
+            .program
+            .actions
+            .iter()
+            .filter(|a| {
+                a.operation.as_ref().is_some_and(|o| {
+                    o.delivers.is_some()
+                        && o.dependency == op.dependency
+                        && o.operation == op.operation
+                        && o.resource == op.resource
+                })
+            })
+            .map(|a| a.name.as_str())
+            .collect();
+        let what = self.shown_put(model, &value);
+        let consumer = format!(
+            "`{}.{}`'s consumers ({})",
+            op.dependency,
+            op.resource,
+            takers
+                .iter()
+                .map(|t| format!("`{t}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        match model.put_by.get(&value) {
+            Some((step, action, true)) => Violation {
+                kind: Kind::Effect,
+                check,
+                expected: format!(
+                    "what the service puts that reaches {consumer} is what one of them takes"
+                ),
+                observed: format!(
+                    "{what}, put during step {step} (`{action}`), is taken by none of them"
+                ),
+            },
+            Some((step, action, false)) => Violation {
+                kind: Kind::Specification,
+                check,
+                expected: String::new(),
+                observed: format!(
+                    "{what}, put by `{action}` at step {step}, reaches {consumer}, and none of them takes it"
+                ),
+            },
+            None => Violation {
+                kind: Kind::Specification,
+                check,
+                expected: String::new(),
+                observed: format!("{what} reaches {consumer}, and none of them takes it"),
+            },
+        }
+    }
+
+    /// A thing a dependency holds, with the fields of the operation that put it, for reports.
+    fn shown_put(&self, model: &Model, value: &Value) -> String {
+        let Value::Handle(word, n) = value else {
+            return value.to_string();
+        };
+        let n = u64::from(*n);
+        let fields = (0..model.infra.len())
+            .filter(|&d| self.handle_word(d) == word && model.routing.origin(d, n) == (d, n))
+            .find_map(|d| model.infra[d].put(n).map(|f| (d, f)));
+        match fields {
+            Some((d, fields)) => {
+                let handle = self.handle_word(d);
+                let shown: Vec<String> = fields
+                    .iter()
+                    .map(|(k, v)| format!("{k} {}", from_val(v, handle)))
+                    .collect();
+                format!("{value} ({})", shown.join(", "))
+            }
+            None => value.to_string(),
+        }
+    }
+
     /// Checks a step's response, without what the platform did during it.
     fn check_step(
         &self,
@@ -5262,6 +5473,13 @@ impl Spec {
                 expected: format!("the service done with the step within {shown}"),
                 observed: format!("it was not done within {shown}"),
             });
+        }
+        self.record_puts(model, &action.name, &step.binds);
+        if let Some(sub) = std::iter::once(call)
+            .chain(call.delivery.iter().flat_map(|d| &d.more))
+            .find(|c| c.untaken)
+        {
+            return Err(self.untaken(model, sub, op_of(action), step_check));
         }
         let mut call = call.clone();
         call.args.extend(step.binds.iter().cloned());
