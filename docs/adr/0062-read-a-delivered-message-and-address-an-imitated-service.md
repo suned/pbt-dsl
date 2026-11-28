@@ -1,6 +1,6 @@
 # 0062. Read a delivered message and address an imitated service
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-28
 - **Deciders:** project owner
 - **Related:** [0031](0031-imitated-dependencies-in-the-dsl.md),

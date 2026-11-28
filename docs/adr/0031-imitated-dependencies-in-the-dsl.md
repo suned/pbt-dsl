@@ -1,6 +1,6 @@
 # 0031. Imitated dependencies in the DSL
 
-- **Status:** Accepted; amended by [0061](0061-imitate-a-service-from-its-real-specification.md)
+- **Status:** Accepted; amended by [0061](0061-imitate-a-service-from-its-real-specification.md), [0062](0062-read-a-delivered-message-and-address-an-imitated-service.md)
 - **Date:** 2026-10-30, revised 2026-11-13
 - **Deciders:** project owner
 - **Related:** [0013](0013-run-configuration.md), [0017](0017-test-services-that-depend-on-other-services.md),
