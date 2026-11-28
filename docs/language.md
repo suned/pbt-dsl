@@ -1512,7 +1512,9 @@ dependency provider {
   The other lines give each `setting` of the specification a value. A setting's value is text, in which
   `{<service>.<port>}` stands for where that port is reached. A setting the specification does not
   declare, and one it declares without a value, are mistakes.
-- **The dependency's specification** is an ordinary one, of services on any platform. Each port of a
+- **The dependency's specification** is the service's own, which tests it, or a stand-in specification:
+  one written only to imitate the service, which nothing checks against it.
+- **It is an ordinary specification**, of services on any platform. Each port of a
   service reached over HTTP, a `server` platform's ports and a function's `url`, answers requests, and a
   request is matched against the actions of the service whose port it reached. A `service` block
   declares `setting <name>` for each value its user gives, read by name in its actions as
@@ -1654,8 +1656,8 @@ pbt run link.pbt legal-entity.pbt core.pbt
   fill takes nothing another live service puts; one that reads them with patterns does
   ([ADR 0062](adr/0062-read-a-delivered-message-and-address-an-imitated-service.md)).
 
-Not yet: a specification only observed, whose actions are not drawn; a stand-in producer's messages
-checked against the real producer's specification; for a request another live service sent, its
+Not yet: a specification only observed, whose actions are not drawn; what an action puts in place of
+another service that puts it in production, checked against that service's own specification; for a request another live service sent, its
 action's effect lines about files, connections and written-out destinations; delivery between live
 services within a step.
 
