@@ -13,7 +13,7 @@ service deposits {
 }
 
 dependency provider {
-  imitate "provider.pbt" at "provider.test:80"
+  imitate "provider.pbt"
   webhook_url = "http://{deposits.api}/webhooks/provider"
   secret = "whsec_test"
 }

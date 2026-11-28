@@ -748,7 +748,7 @@ pub fn entry_points(d: &DependencyDef) -> Vec<String> {
     // A dependency imitated from its specification is reached at its port, by the services and by the
     // specification's request lines (ADR 0031).
     if let Some(spec) = &d.spec {
-        return vec![spec.port.clone()];
+        return spec.ports.iter().map(|(e, _)| e.clone()).collect();
     }
     let decl = crate::imitation::imitation(&d.imitation)
         .expect("checked: a known imitation")

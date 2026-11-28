@@ -1401,6 +1401,13 @@ fn imitated_dependency_errors() {
         "deposits.pbt:15:12: error: `provider.pbt` needs a value for its setting `secret`, as in `secret = \"…\"`"
     );
     assert_eq!(
+        deposits_error(
+            "  imitate \"provider.pbt\"\n",
+            "  imitate \"provider.pbt\" at \"provider.test:80\"\n"
+        ),
+        "deposits.pbt:16:29: error: the framework places a dependency imitated from a specification; leave out `at`, and reach it at `{provider}` or one of its ports (ADR 0062)"
+    );
+    assert_eq!(
         deposits_error("to provider.api with", "to provider.apii with"),
         "deposits.pbt:50:54: error: `apii` is not a port of `provider`; its port is `api`"
     );

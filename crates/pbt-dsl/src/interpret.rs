@@ -2017,6 +2017,7 @@ fn call_matches(
 ) -> Result<Option<Vec<(String, Value)>>, EvalError> {
     let EffectDefKind::Call {
         dependency: d,
+        entry,
         method,
         path,
         headers,
@@ -2026,7 +2027,11 @@ fn call_matches(
     else {
         return Ok(None);
     };
-    if d != dependency || o.name != "call" || o.fields.iter().any(|(n, _)| n == "outside") {
+    if d != dependency
+        || o.name != "call"
+        || o.resource != *entry
+        || o.fields.iter().any(|(n, _)| n == "outside")
+    {
         return Ok(None);
     }
     let field = |name: &str| {
@@ -2533,6 +2538,7 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
         }
         EffectDefKind::Call {
             dependency,
+            entry,
             method,
             path: p,
             headers,
@@ -2540,7 +2546,7 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
             answered,
         } => {
             let mut s = format!(
-                "http {method} {} to {dependency}",
+                "http {method} {} to {dependency}.{entry}",
                 path(p, &http::encode_path_segment)?
             );
             let mut sep = " with ";

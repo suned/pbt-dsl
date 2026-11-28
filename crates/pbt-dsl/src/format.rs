@@ -96,12 +96,17 @@ fn item(out: &mut String, kind: &ItemKind) {
                     out.push_str(&format!(
                         "  imitate {} at {}\n",
                         imitation.name,
-                        expr(&d.at)
+                        d.at.as_ref().map(expr).unwrap_or_default()
                     ));
                     block_entries(out, entries, true);
                 }
                 Plays::Spec { file, settings } => {
-                    out.push_str(&format!("  imitate {} at {}\n", expr(file), expr(&d.at)));
+                    match &d.at {
+                        Some(at) => {
+                            out.push_str(&format!("  imitate {} at {}\n", expr(file), expr(at)))
+                        }
+                        None => out.push_str(&format!("  imitate {}\n", expr(file))),
+                    }
                     for setting in settings {
                         comments(out, &setting.comments, "  ");
                         out.push_str(&format!(
@@ -116,7 +121,11 @@ fn item(out: &mut String, kind: &ItemKind) {
                     entries,
                     setup,
                 } => {
-                    out.push_str(&format!("  run {} at {}\n", expr(image), expr(&d.at)));
+                    out.push_str(&format!(
+                        "  run {} at {}\n",
+                        expr(image),
+                        d.at.as_ref().map(expr).unwrap_or_default()
+                    ));
                     for e in sorted_entries(entries) {
                         service_entry(out, e, "  ");
                     }

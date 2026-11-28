@@ -352,7 +352,7 @@ impl<'a> Parser<'a> {
                 return Ok(ItemKind::Dependency(Box::new(Dependency {
                     name,
                     plays: Plays::Imitate { imitation, entries },
-                    at,
+                    at: Some(at),
                     trailing: comments,
                 })));
             }
@@ -364,8 +364,12 @@ impl<'a> Parser<'a> {
     /// and a value for each of its settings.
     fn spec_dependency(&mut self, name: Ident) -> Result<ItemKind> {
         let file = self.expr()?;
-        self.expect_word("at")?;
-        let at = self.expr()?;
+        // The framework places its ports (ADR 0062); an `at` is read only so that the checker can say so.
+        let at = if self.eat_word("at") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
         let mut settings = Vec::new();
         loop {
             let comments = self.comments();
@@ -407,7 +411,7 @@ impl<'a> Parser<'a> {
                         entries,
                         setup,
                     },
-                    at,
+                    at: Some(at),
                     trailing: comments,
                 })));
             }
@@ -1014,7 +1018,17 @@ impl<'a> Parser<'a> {
         let service = self.ident("the service")?;
         let port = if self.peek().tok == Tok::Dot {
             self.next();
-            Some(self.ident("a port of the service")?)
+            let mut port = self.ident("a port of the service")?;
+            // A port of one of the services of a dependency imitated from a specification (ADR 0061).
+            if self.peek().tok == Tok::Dot {
+                self.next();
+                let inner = self.ident("a port of the dependency's service")?;
+                port = Ident {
+                    name: format!("{}.{}", port.name, inner.name),
+                    span: port.span.start..inner.span.end,
+                };
+            }
+            Some(port)
         } else if self.dependencies.contains(&service.name) {
             // A dependency run from an image is reached at its one address (ADR 0045); the checker
             // refuses any other dependency.
@@ -1629,7 +1643,17 @@ impl<'a> Parser<'a> {
                 span: e.span.clone(),
             };
             self.next();
-            let resource = self.ident("a resource of the dependency")?;
+            let mut resource = self.ident("a resource of the dependency")?;
+            // A port of one of the services of a dependency imitated from a specification,
+            // `<dependency>.<service>.<port>`, is read as the resource `<service>.<port>` (ADR 0061).
+            if self.peek().tok == Tok::Dot {
+                self.next();
+                let port = self.ident("a port of the dependency's service")?;
+                resource = Ident {
+                    name: format!("{}.{}", resource.name, port.name),
+                    span: resource.span.start..port.span.end,
+                };
+            }
             let span = e.span.start..resource.span.end;
             e = Expr {
                 kind: ExprKind::Read(dependency, Box::new(resource)),

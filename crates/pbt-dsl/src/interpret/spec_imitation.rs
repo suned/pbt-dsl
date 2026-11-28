@@ -168,15 +168,15 @@ impl SpecImitation {
     /// The actions whose request line reads back `request`, with the arguments read back.
     fn read_back(&self, request: &Request) -> Vec<(usize, Vec<(String, Value)>)> {
         let program = &self.def.program;
-        let port = format!(
-            "{}.{}",
-            program.services.first().map_or("", |s| s.name.as_str()),
-            self.def.port
-        );
+        // The port it arrived at: the one it was sent to, or the only one, for a request sent to the
+        // dependency's own address (ADR 0061).
+        let Some(port) = self.entry(request).map(|(_, port)| port) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for (i, a) in program.actions.iter().enumerate() {
             let Some(req) = &a.request else { continue };
-            if req.port != port || req.protocol != "http" {
+            if req.port != *port || req.protocol != "http" {
                 continue;
             }
             let mut args = Vec::new();
@@ -325,6 +325,19 @@ impl SpecImitation {
         })
     }
 
+    /// The port `request` reached, by the name the user's specification reaches it by and its own request
+    /// lines' (ADR 0061): the entry point it was sent to, or the dependency's only port.
+    fn entry(&self, request: &Request) -> Option<&(String, String)> {
+        let ports = &self.def.ports;
+        match &request.entry {
+            Some(e) => ports.iter().find(|(name, _)| name == e),
+            None => match ports.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            },
+        }
+    }
+
     /// What the service sent, and what it got back, as the imitation reports the call.
     fn observed(
         &self,
@@ -343,7 +356,10 @@ impl SpecImitation {
         };
         pbt_imitation::Observed {
             name: "call",
-            resource: self.def.port.clone(),
+            resource: self
+                .entry(request)
+                .map(|(e, _)| e.clone())
+                .unwrap_or_default(),
             fields: vec![
                 ("method".into(), Val::Text(request.method.clone())),
                 ("path".into(), Val::Text(request.path.clone())),

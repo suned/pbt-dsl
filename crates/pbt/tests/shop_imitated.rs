@@ -22,7 +22,12 @@ fn run(service: &str, variant: &str, cases: usize) -> stateful::Report<pbt_dsl::
     run_src(service, &src, variant, cases)
 }
 
-fn run_src(service: &str, src: &str, variant: &str, cases: usize) -> stateful::Report<pbt_dsl::Call> {
+fn run_src(
+    service: &str,
+    src: &str,
+    variant: &str,
+    cases: usize,
+) -> stateful::Report<pbt_dsl::Call> {
     let dir = dir(service);
     let name = format!("{service}.pbt");
     let spec = Spec::parse_in(&name, src, &dir).unwrap_or_else(|e| panic!("{e}"));
@@ -131,14 +136,19 @@ fn bugs_of_other_services_pass_each_service() {
 // stock is read before every placement, and the rules test the model instead of the answer.
 #[test]
 fn a_call_line_outside_the_rules_that_binds_nothing_is_taken() {
-    let src = std::fs::read_to_string(dir("checkout").join("checkout.pbt")).expect("the specification");
+    let src =
+        std::fs::read_to_string(dir("checkout").join("checkout.pbt")).expect("the specification");
     let src = src
         .replacen(
             r#"expect http GET "/stock/{sku}" to inventory.api answered with status any found"#,
             r#"expect http GET "/stock/{sku}" to inventory.api"#,
             1,
         )
-        .replacen("when found == 404 ->", "when sku not in inventory.stock ->", 1);
+        .replacen(
+            "when found == 404 ->",
+            "when sku not in inventory.stock ->",
+            1,
+        );
     let report = run_src("checkout", &src, "correct", 100);
     let steps = steps(&report);
     match report.result {

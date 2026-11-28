@@ -1496,20 +1496,26 @@ services, is imitated from that specification
 
 ```text
 dependency provider {
-  imitate "provider.pbt" at "provider.test:80"
+  imitate "provider.pbt"
   webhook_url = "http://{deposits.api}/webhooks/provider"
   secret = "whsec_test"
 }
 ```
 
-- **`imitate "<file>" at "<host>:<port>"`** names the specification, relative to this one, and where the
-  service reaches it, as for any imitation: on the host, over TLS at an `https://` address, and at
-  `{<dependency>}` in `command` and `env`, or `{<dependency>.<port>}`, which stands for the same address.
+- **`imitate "<file>"`** names the specification, relative to this one. The framework places each of its
+  ports, at a host of its own ([ADR 0062](adr/0062-read-a-delivered-message-and-address-an-imitated-service.md)),
+  and the service reaches it only through `{…}` in `command` and `env`: `{<dependency>.<port>}`, or
+  `{<dependency>}` for the same address, when one of the specification's services is reached over HTTP;
+  `{<dependency>.<service>.<port>}` when several are, as in `{store.admin.public}`
+  ([ADR 0061](adr/0061-imitate-a-service-from-its-real-specification.md)). An effect line names a port
+  the same way after `to`. An `at` is a mistake, and so is `{<dependency>}` with several services.
   The other lines give each `setting` of the specification a value. A setting's value is text, in which
   `{<service>.<port>}` stands for where that port is reached. A setting the specification does not
   declare, and one it declares without a value, are mistakes.
-- **The dependency's specification** is an ordinary one, with one `service` block and one port. Its
-  `service` block declares `setting <name>` for each value its user gives, read by name in its actions as
+- **The dependency's specification** is an ordinary one, of services on any platform. Each port of a
+  service reached over HTTP, a `server` platform's ports and a function's `url`, answers requests, and a
+  request is matched against the actions of the service whose port it reached. A `service` block
+  declares `setting <name>` for each value its user gives, read by name in its actions as
   text. A service with settings may have no `image`: it can then only be imitated.
 - **What is imitated**: its request lines, rules, `expect response` lines and `afterwards` lines. Its effect
   lines are not performed, and its own `dependency` blocks are not imitated with it.

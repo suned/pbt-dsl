@@ -463,6 +463,8 @@ pub enum EffectDefKind {
     /// patterns after `answered with` for what it got back (ADR 0031).
     Call {
         dependency: String,
+        /// The port it is to, as the user's specification names it (ADR 0061).
+        entry: String,
         method: String,
         path: PathPattern,
         headers: Option<Expr>,
@@ -2306,6 +2308,25 @@ impl Checker {
                 StrPart::Lit(s) => out.push(TemplatePart::Lit(s.clone())),
                 StrPart::Interp(inner) => match &inner.kind {
                     ExprKind::Name(n) if own.contains(n) => out.push(TemplatePart::Port(n.clone())),
+                    // A dependency imitated from a specification with several services reached over HTTP has
+                    // no one address (ADR 0061).
+                    ExprKind::Name(n)
+                        if self.spec_deps.get(n).is_some_and(|i| i.ports.len() > 1) =>
+                    {
+                        let ports = self.spec_deps[n]
+                            .ports
+                            .iter()
+                            .map(|(e, _)| format!("`{{{n}.{e}}}`"))
+                            .collect::<Vec<_>>();
+                        self.error(
+                            inner.span.clone(),
+                            format!(
+                                "`{n}` is reached at several ports; name one: {}",
+                                ports.join(", ")
+                            ),
+                        );
+                        ok = false;
+                    }
                     // A dependency whose block has a mistake is reported there.
                     ExprKind::Name(n) if self.dependency_names.contains(n) => {
                         out.push(TemplatePart::Dependency(n.clone()))
@@ -2343,10 +2364,9 @@ impl Checker {
                     // The port of a dependency imitated from a specification is reached where the
                     // dependency is (ADR 0031).
                     ExprKind::Read(dependency, port)
-                        if self
-                            .spec_deps
-                            .get(&dependency.name)
-                            .is_some_and(|i| i.port == port.name) =>
+                        if self.spec_deps.get(&dependency.name).is_some_and(
+                            |i| matches!(i.ports.as_slice(), [(e, _)] if *e == port.name),
+                        ) =>
                     {
                         out.push(TemplatePart::Dependency(dependency.name.clone()))
                     }
@@ -4036,7 +4056,11 @@ impl Checker {
             return None;
         };
         let decl = imitation.declaration();
-        let (host, port, tls) = self.dependency_at(&d.at, "\"sqs.test:80\"", true)?;
+        let (host, port, tls) = self.dependency_at(
+            d.at.as_ref().expect("parsed with `at`"),
+            "\"sqs.test:80\"",
+            true,
+        )?;
         let mut lines = Vec::new();
         let mut resources = Vec::new();
         // Settings that name another resource of this dependency, checked once all of them are known.
@@ -4235,7 +4259,11 @@ impl Checker {
             self.error(d.name.span.clone(), "the image cannot be empty");
         }
         let at = self
-            .dependency_at(&d.at, "\"dynamodb.test:8000\"", false)
+            .dependency_at(
+                d.at.as_ref().expect("parsed with `at`"),
+                "\"dynamodb.test:8000\"",
+                false,
+            )
             .map(|(host, port, _)| (host, port));
         let mut config = ServiceConfig::new(&name.name);
         self.runs_entries(entries, &mut config, "dependency");

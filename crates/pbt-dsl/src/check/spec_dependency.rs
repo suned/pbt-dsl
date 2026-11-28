@@ -1,15 +1,17 @@
 //! Dependencies imitated from their own specification (ADR 0031): reading and checking the specification,
 //! the values its user gives its settings, and what the user's specification may name of it.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use super::*;
 
-/// What a specification may name of a dependency imitated from a specification: its port, its states and
+/// What a specification may name of a dependency imitated from a specification: its ports, its states and
 /// their types, and the methods of the requests its obligations send.
 #[derive(Debug, Clone)]
 pub(super) struct SpecInfo {
-    pub port: String,
+    /// Each port of each service reached over HTTP, as `SpecDef::ports` has them.
+    pub ports: Vec<(String, String)>,
     pub states: BTreeMap<String, Ty>,
     pub sends: Vec<String>,
 }
@@ -26,8 +28,11 @@ pub struct SpecDef {
     /// The value given to each of its settings. `{<service>.<port>}` in one stands for the port, written
     /// `<service>.<port>`, which the framework reads as where to send.
     pub settings: Vec<(String, String)>,
-    /// The one port of its service.
-    pub port: String,
+    /// Each port of each of its services reached over HTTP, a function's URL included (ADR 0061): the name
+    /// the user's specification reaches it by, `<port>` when one service is reached over HTTP and
+    /// `<service>.<port>` when several are, and the port as its own request lines name it,
+    /// `<service>.<port>`.
+    pub ports: Vec<(String, String)>,
     /// The test case's choices, while a step runs, from which the imitation draws (ADR 0031).
     pub live: Arc<Mutex<Option<pbt_runtime::Choices>>>,
 }
@@ -113,28 +118,45 @@ impl Checker {
                 None
             }
         };
-        let (host, port, tls) = self.dependency_at(&d.at, "\"provider.test:80\"", true)?;
+        // The framework places its ports, each at a host of its own under the dependency's (ADR 0062).
+        if let Some(at) = &d.at {
+            self.error(
+                at.span.clone(),
+                format!(
+                    "the framework places a dependency imitated from a specification; leave out `at`, and reach it at `{{{}}}` or one of its ports (ADR 0062)",
+                    name.name
+                ),
+            );
+        }
+        let (host, port, tls) = (
+            format!("{}.imitated.test", name.name.replace('_', "-")),
+            80,
+            false,
+        );
         let program = program?;
-        let service = match program.services.as_slice() {
-            [s] => s.clone(),
-            _ => {
-                self.error(
-                    file.span.clone(),
-                    format!("`{path}` has several services; a dependency is imitated from a specification of one"),
-                );
-                return None;
+        // Every port of every service reached over HTTP: a server's ports and a function's URL (ADR 0061).
+        let mut reached: Vec<(String, String)> = Vec::new();
+        for s in &program.services {
+            let url = s.lambda.as_ref().and_then(|l| l.url.clone());
+            for p in s.ports.iter().map(|(p, _)| p.clone()).chain(url) {
+                if !reached.contains(&(s.name.clone(), p.clone())) {
+                    reached.push((s.name.clone(), p));
+                }
             }
-        };
-        let own_port = match service.ports.as_slice() {
-            [(p, _)] => p.clone(),
-            _ => {
-                self.error(
-                    file.span.clone(),
-                    format!("`{}` in `{path}` has no port or several; a dependency imitated from its specification has one", service.name),
-                );
-                return None;
-            }
-        };
+        }
+        let services: BTreeSet<&str> = reached.iter().map(|(s, _)| s.as_str()).collect();
+        let several = services.len() > 1;
+        let ports: Vec<(String, String)> = reached
+            .iter()
+            .map(|(s, p)| {
+                let entry = if several {
+                    format!("{s}.{p}")
+                } else {
+                    p.clone()
+                };
+                (entry, format!("{s}.{p}"))
+            })
+            .collect();
         // A value for each setting it declares, and none for another.
         let mut values = Vec::new();
         for line in settings {
@@ -203,13 +225,15 @@ impl Checker {
         self.spec_deps.insert(
             name.name.clone(),
             SpecInfo {
-                port: own_port.clone(),
+                ports: ports.clone(),
                 states,
                 sends,
             },
         );
-        self.entry_points
-            .insert(name.name.clone(), vec![own_port.clone()]);
+        self.entry_points.insert(
+            name.name.clone(),
+            ports.iter().map(|(e, _)| e.clone()).collect(),
+        );
         Some(DependencyDef {
             name: name.name.clone(),
             imitation: String::new(),
@@ -223,7 +247,7 @@ impl Checker {
                 src,
                 program,
                 settings: values,
-                port: own_port,
+                ports,
                 live: Arc::clone(&self.live),
             })),
         })
@@ -418,12 +442,18 @@ impl Checker {
         if let ExprKind::Read(target, port) = &destination.kind {
             // To a port of a dependency imitated from a specification (ADR 0031).
             if let Some(info) = self.spec_deps.get(&target.name).cloned() {
-                if port.name != info.port {
+                if !info.ports.iter().any(|(e, _)| *e == port.name) {
+                    let known = protocol::names(info.ports.iter().map(|(e, _)| e.as_str()));
+                    let its = if info.ports.len() == 1 {
+                        "its port is"
+                    } else {
+                        "its ports are"
+                    };
                     self.error(
                         port.span.clone(),
                         format!(
-                            "`{}` is not a port of `{}`; its port is `{}`",
-                            port.name, target.name, info.port
+                            "`{}` is not a port of `{}`; {its} {known}",
+                            port.name, target.name
                         ),
                     );
                 }
@@ -455,6 +485,7 @@ impl Checker {
                 let answered = self.expect(decl, &expect, scope, scope.params, bound);
                 return Some(EffectDefKind::Call {
                     dependency: target.name.clone(),
+                    entry: port.name.clone(),
                     method: method.name.clone(),
                     path: path?,
                     headers,
