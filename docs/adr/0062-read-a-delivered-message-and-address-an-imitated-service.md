@@ -62,7 +62,12 @@ its identity when it is routed, so an EventBridge event delivered from a queue i
 - **Its slot** is the name of an argument drawn `one of` a state, as today; or `any <name>`, which binds the
   handle; or left out. What the line binds with `any` is read in the rest of the action, rules included.
 - **A message goes to the action whose line matches it**: the action whose argument can draw it, or whose
-  `with` fields it meets. Two actions that take one message, or none, are a mistake in the specification.
+  `with` fields it meets. A message two actions take is a mistake in the specification.
+- **A message no action takes** breaks what its consumer relies on: the consumer's delivery lines state
+  what it needs of a message, as ADR 0059 has each consumer do. When a live service put it, that is an
+  `effect` violation naming the step that put it and the consumer. When a specification put it, from a `do`
+  line or as an imitation, it is a mistake in the specifications, naming the line that put it and the
+  consumer's specification.
 - **The framework places an imitated specification's ports**, each at a host of its own, and
   `imitate "<file>"` has no `at`. The service under test reaches them only through `{<dependency>}`,
   `{<dependency>.<port>}` and `{<dependency>.<service>.<port>}` (ADR 0061). Which host a port gets is the
@@ -108,6 +113,8 @@ service link {
 
 - legal-entity-service's specification drops `signups`, which only carried who an event was about, and
   states what its consumer needs of a `UserCreated` in the line that takes it.
+- A producer that drops a field a consumer reads, such as a `UserCreated` without its `userId`, is found
+  when the two run together, at the step that put the message, not later as a consumer that fails.
 - A consumer's specification no longer has to put the messages it consumes. Whether it still plays their
   producer, as legal-entity-service's plays the MitID webhook, is its author's choice, and decides whether
   it can test its service alone.
