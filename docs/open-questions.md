@@ -50,7 +50,15 @@ starting points, not recommendations.
   request after a restore, decides how far a bound must be from what the correct service takes. Memory is
   limited, not measured, so it has no such question. Noise also costs shrinking: `canvases`'
   `backtracking-name` takes 700 to 950 of its 1,000 shrink attempts when its VM runs alone, and once, with
-  three VMs at a time (`devbox run test-vm`), ran out of them at two steps instead of one.
+  three VMs at a time (`devbox run test-vm`), ran out of them at two steps instead of one; it did again
+  while the host showed its screensaver, and reached its minimal case when rerun alone. A locked screen has
+  disturbed VM tests before. Suspected, not measured: macOS throttling background processes while the
+  display sleeps (App Nap, timer coalescing), which the VM driver could opt out of by declaring a
+  latency-critical activity, or the scripts by running under `caffeinate`. Other ways out, in order of
+  cost: measuring that noise (one request replayed alone, beside other VMs, and with the display asleep);
+  keeping time-bound corpus tests out of the parallel VM run; accepting, while shrinking, only a candidate
+  that exceeds its bound by a margin, so the shrunk case fails every time; and bounding the CPU time the
+  guest measures rather than time on the host, for a bug that only computes, which would be public syntax.
 - **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
   as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   several processes in one VM first, one VM each later. Replicas restored from one saved state share its
