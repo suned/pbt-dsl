@@ -41,13 +41,32 @@ Property-based testing tools choose among the commands whose precondition holds 
 PropEr's state machines, Hedgehog, Hypothesis, proptest, fast-check), as ADR 0057 now does. For depth they
 offer weights written by hand (`eqc_statem`'s `weight`, `frequency`), metrics the author names for the
 search to maximise (targeted property-based testing in PropEr and Hypothesis), or a corpus of inputs kept
-for new code coverage (Zest, Crowbar, HypoFuzz), which is what ADR 0057 does with rules in place of code.
-Tools for model-based testing explore the model first: Spec Explorer explores a model program's states and
-emits test sequences that cover it; Modelator takes traces that Apalache finds in a TLA+ or Quint model,
-such as one that reaches a given state, and replays them against the implementation. The last is the
-closest to what this ADR is about. Its experience is that traces from a model checker make good tests,
-and that the hard part is turning the model's abstract values into concrete ones; a specification here is
-the model and the test at once, which makes that part smaller.
+for new code coverage (Zest, Crowbar, HypoFuzz, and FuzzChick for QuickChick, which reports finding
+bugs behind a sparse precondition within minutes), which is what ADR 0057 does with rules in place of code.
+None of them searches the state machine's model before the run, as far as this record found.
+
+Tools for model-based testing do, and use the paths found as the tests:
+
+- **Spec Explorer** explores a model program's states and emits test sequences that cover it.
+- **GraphWalker** walks a graph model of the system with a generator and a stop condition: at random
+  until a coverage goal or a named state is reached, or by A* along the shortest path to a named vertex
+  or edge, and generators can follow one another (`a_star(edge_coverage(100)) random(time_duration(900))`).
+  Its random walk to a goal and its A* are 4d and 4a below, side by side.
+- **Modelator** takes traces that Apalache finds in a TLA+ or Quint model, such as one that reaches a
+  given state, and replays them against the implementation. Its experience is that traces from a model
+  checker make good tests, and that the hard part is turning the model's abstract values into concrete
+  ones; a specification here is the model and the test at once, which makes that part smaller.
+
+Fuzzing has the closest form of using one search to seed another. **Driller** (NDSS 2016) runs AFL until
+it stops finding new paths, then lets concolic execution find inputs that get past the check it is
+stuck at, and hands them back to AFL to build on; on the DARPA Cyber Grand Challenge qualifying set it
+found crashes in more programs than either alone. The search of the model below plays the concolic
+engine's part, once, before the run, and ADR 0057's building on test cases plays AFL's.
+
+What is less common here is the combination: paths from a search of the model do not become the tests, as
+in model-based testing, but the start of random test cases that go on, are built on and shrink as any
+(ADR 0008, 0057). A test case being its choice sequence, as in Hypothesis, is what lets a path be
+replayed by steering the choices it draws.
 
 ## Options considered
 
