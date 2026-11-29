@@ -47,6 +47,14 @@ fn a_run_that_passes_counts_the_test_cases_that_applied_each_rule() {
         Some(format!("How many of the {cases} test cases applied each rule:").as_str()),
         "{reached}"
     );
+    // Then what the search of the model found (ADR 0058), naming `place`, which reads inventory's
+    // prices, a state the model does not follow.
+    let searched = lines.next().expect("the search's line");
+    assert!(
+        searched.starts_with("(a search of the model found a path to ")
+            && searched.ends_with("; it could not follow `place`)"),
+        "{reached}"
+    );
 
     // Each action under its name and line, the specification's first, then each dependency's, and each
     // rule as a count of test cases, at most all of them, and the rule as written.
@@ -68,6 +76,8 @@ fn a_run_that_passes_counts_the_test_cases_that_applied_each_rule() {
     let mut applied = 0;
     for line in lines.filter(|l| l.starts_with(' ')) {
         let (count, rule) = line.trim_start().split_once("  ").expect(line);
+        // What the search of the model says of the rule follows it (ADR 0058).
+        let rule = rule.split("  (").next().expect(line);
         let count: usize = count.parse().expect(line);
         assert!(count <= cases, "{line}");
         assert!(
@@ -106,7 +116,10 @@ fn a_rule_is_shown_as_written() {
         .lines()
         .skip(2)
         .take_while(|l| !l.is_empty())
-        .map(|l| l.trim_start().split_once("  ").expect(l).1)
+        .map(|l| {
+            let rule = l.trim_start().split_once("  ").expect(l).1;
+            rule.split("  (").next().expect(l)
+        })
         .collect();
     assert_eq!(
         rules,

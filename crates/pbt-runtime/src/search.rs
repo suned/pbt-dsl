@@ -459,6 +459,26 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
         }
     }
 
+    // 1d. Delete a span, and lower by one a choice in one of the next few spans. A later value that picked
+    // something an earlier step made by its position, such as a message to deliver, picks the one before
+    // it once the step that made one is deleted (ADR 0058).
+    for s in &by_size {
+        let deleted = [&drawn[..s.start], &drawn[s.end..]].concat();
+        let mut tried = 0;
+        for i in s.start..deleted.len() {
+            if tried == 16 {
+                break;
+            }
+            if deleted[i] == 0 {
+                continue;
+            }
+            tried += 1;
+            let mut lowered = deleted.clone();
+            lowered[i] -= 1;
+            out.push(lowered);
+        }
+    }
+
     // 2. Delete blocks of 8, 4, 2 and 1 choices.
     for k in [8, 4, 2, 1] {
         for i in (0..drawn.len().saturating_sub(k - 1)).rev() {

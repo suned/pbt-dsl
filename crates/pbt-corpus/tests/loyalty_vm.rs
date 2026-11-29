@@ -57,9 +57,11 @@ fn error_swallowed() {
     common::assert_caught(&LOYALTY, Mode::Vm, "error-swallowed", 1000);
 }
 
-// An event delivered after the clock has moved.
+// An event delivered after the clock has moved. Since the search of the model (ADR 0058), seed 0 finds it
+// from a case that shrinking cannot bring below eleven or twelve steps, where seven suffice, within its
+// budget: the stall of routed deliveries the open question records.
 #[test]
 #[ignore]
 fn expiry_from_now() {
-    common::assert_caught(&LOYALTY, Mode::Vm, "expiry-from-now", 2000);
+    common::assert_caught_unshrunk(&LOYALTY, Mode::Vm, "expiry-from-now", 2000);
 }

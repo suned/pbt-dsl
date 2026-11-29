@@ -1,6 +1,6 @@
 # 0058. Search the model for a path to each rule
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-25
 - **Deciders:** project owner
 - **Related:** [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),
@@ -189,6 +189,40 @@ steer, where every other strategy reaches its last rules with one to three seeds
 of the corpus's slowest bugs ten to twenty times sooner. pairs makes no difference anywhere. rare makes
 none on the referral specification or the corpus; on `rooms` it may help, which more seeds would tell.
 
+### Measured with the implementation
+
+Implemented as 4d, the search runs for every run, before the first test case, with the run's seed, and
+replays each path once, in the first test cases that start afresh. Three things changed from the
+prototype, for what the corpus showed:
+
+- **Only the choices that pick a step are steered.** What the step draws while it runs, such as a
+  dependency described by a specification answering, is drawn at random: with every draw at 0, `deposits`'
+  provider drew the same value for an `any` until it gave up.
+- **A rule that reads what a dependency answered during the step** (ADR 0031) is chosen at random among
+  the action's rules in the model, which cannot know the answer.
+- **The report names the actions the model could not follow**, such as `shop`'s `place`, whose
+  `afterwards` lines read a dependency's prices, a state that changes only when the service calls the
+  dependency. A rule after such an action may have no path in the model and still be reached by the run.
+  A dependency's own rules are counted as before, not searched: they apply when the service calls the
+  dependency, which no path chooses.
+
+On the corpus, `crates/pbt-dsl/tests/detection.rs` finds every bug with every seed and shrinks every one
+to its minimal case, with the medians of the prototype and somewhat more shrink attempts. Failures found
+from a replayed path start with steps they do not need, and the search changes which test case finds a
+bug first. The acceptance tests changed in six places:
+
+- `referrals`' `poison-hangs` stopped shrinking at four steps where two suffice: deleting the first two
+  leaves a delivery picking, by its position, a message no longer there. A shrinking pass that deletes a
+  span and lowers by one a choice in one of the next few spans shrinks it to its minimal case again, in
+  fewer attempts than before.
+- `fulfilment`'s `content-dedup` stops at five or six steps where four suffice, `projects`'
+  `assignee-email-leak` at three where two suffice, and `loyalty`'s `expiry-from-now`, in a VM, at eleven
+  or twelve where seven suffice; all three are checked as caught without comparing their size with the
+  minimal case, and the open question on shrinking routed deliveries records them.
+- `fulfilment`'s `cancel-before-place` is found as its minimal case records it, the order's status read
+  later (`response`), no longer first by the shipment its placement sends (ADR 0057).
+- Two tests of the interpreter shrink to other cases of the same size.
+
 ## Decision
 
 Proposed: 4d, measured above. 4a stays the way to prove a rule unreachable within a depth, should a
@@ -196,7 +230,7 @@ specification's states be small enough; 4b the route to a model the team reads, 
 should either be needed. Options 3 and 5 stay open for what no rule tells apart, with rare to be measured
 again on `rooms` with more seeds.
 
-### Rules, if accepted
+### Rules
 
 - **The search runs before the run**, over the specification and every dependency imitated from its
   specification, up to a number of sequences and a time limit.

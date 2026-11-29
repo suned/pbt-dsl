@@ -14,6 +14,12 @@ pub trait StateMachine {
 
     fn init_model(&self) -> Self::Model;
 
+    /// Called once before the run, with its seed, such as to search the model (ADR 0058).
+    fn prepare(&self, _seed: u64) {}
+
+    /// Called with each test case's choices before its first command, such as to steer them (ADR 0058).
+    fn begin(&self, _c: &mut Choices) {}
+
     /// The next command, or `None` when no command can be chosen in this model, which ends the test case.
     fn gen_command(&self, model: &Self::Model, c: &mut Choices) -> Option<Self::Command>;
 
@@ -57,13 +63,15 @@ pub struct Report<C> {
 }
 
 /// Runs command sequences of up to `max_steps` commands, each against a fresh SUT from `new_sut`. The
-/// commands a test case replays from another it builds on do not count (ADR 0057).
+/// commands a test case replays from another it builds on do not count (ADR 0057), nor those of a path
+/// the machine steers it through (ADR 0058).
 pub fn check<M: StateMachine>(
     machine: &M,
     new_sut: impl FnMut() -> M::Sut,
     config: &Config,
     max_steps: usize,
 ) -> Report<M::Command> {
+    machine.prepare(config.seed);
     let new_sut = RefCell::new(new_sut);
     let last_steps = RefCell::new(Vec::new());
     let mut test = |c: &mut Choices| {
@@ -97,11 +105,13 @@ fn run_case<M: StateMachine>(
 ) -> Outcome {
     let mut model = machine.init_model();
     let mut sut = new_sut();
+    machine.begin(c);
     let mut counted = 0;
     while counted < max_steps {
-        // Only commands drawn at random count: a replay is as long as its record, and a test case that
-        // builds on another goes on from where that one ended (ADR 0057).
-        if c.generating() {
+        // Only commands drawn at random count: a replay is as long as its record, a test case that builds
+        // on another goes on from where that one ended (ADR 0057), and one steered through a path found in
+        // the model goes on from the path's end (ADR 0058).
+        if c.generating() && !c.steering() {
             counted += 1;
         }
         // The "one more command?" choice is inside the command's span, and so is what the command draws

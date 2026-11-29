@@ -246,6 +246,15 @@ starting points, not recommendations.
   nothing and route nothing; why those were not deleted was not investigated.
   Undecided: whether routing's choices should be drawn per event rather than per step, and whether a
   delivery should name what it picks by something more stable than its position among those ready.
+  Failures found from a path the search of the model found
+  ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)) start with steps the failure does not
+  need, which makes such stalls likelier. A pass that deletes a span and lowers by one a choice in one of
+  the next few spans, so that a later pick by position picks the one before, shrinks `referrals`'
+  `poison-hangs` to its minimal case again; `fulfilment`'s `content-dedup` still stops at five or six steps
+  where four suffice, its placements delivered one at a time rather than in a batch, `projects`'
+  `assignee-email-leak` at three where two suffice, needing its two viewers swapped in one edit, and
+  `loyalty`'s `expiry-from-now`, in a VM, at eleven or twelve where seven suffice, with or without that
+  pass, its budget of shrink attempts spent.
 
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that
@@ -302,12 +311,13 @@ starting points, not recommendations.
     `double-delivery` is the same case: a viewer's second subscription to their own room applies the rule
     the first did, and seed 0 did not find it in 3000 test cases.
 
-  Undecided: whether weights are still needed; whether a pick such as a delivery should favour what was
-  made last; whether building on test cases should count something finer than rules, such as the size of
-  the model's state; and whether the path to a rule should come from the specification itself, the
-  shortest sequence of actions that a search of the model alone finds to it, replayed as the start of a
-  test case. That search would also show a rule that no sequence reaches, which a run cannot tell from
-  one it was unlucky with.
+  [ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md) takes the path to each rule from a
+  search of the model alone, replayed as the start of a test case: every rule of the referral
+  specification is applied within the first few test cases, and a rule the search finds no path to is
+  marked. Undecided: whether weights are still needed; whether a pick such as a delivery should favour what
+  was made last; and how to reach what no rule tells apart, such as `rooms`' second subscription: counting
+  pairs of rules applied one after the other did not help, and building on rarer test cases may, which six
+  seeds could not tell (ADR 0058).
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
