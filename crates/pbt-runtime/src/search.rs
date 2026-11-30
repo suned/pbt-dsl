@@ -385,6 +385,30 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
     let drawn = &record.drawn;
     let mut out = Vec::new();
 
+    // 0. Delete runs of consecutive outermost spans, such as a stateful test case's commands: half of them,
+    // then quarters, down to pairs. A long case, such as one found by building on another (ADR 0057, 0058),
+    // loses most of what it does not need in a few runs, rather than one span a run (ADR 0065).
+    let mut outer: Vec<&crate::choices::Span> = record
+        .spans
+        .iter()
+        .filter(|s| {
+            !record
+                .spans
+                .iter()
+                .any(|t| t.start <= s.start && s.end <= t.end && t.len() > s.len())
+        })
+        .collect();
+    outer.sort_by_key(|s| s.start);
+    outer.dedup_by_key(|s| (s.start, s.end));
+    let mut k = outer.len() / 2;
+    while k >= 2 {
+        for i in (0..=outer.len() - k).step_by(k) {
+            let (start, end) = (outer[i].start, outer[i + k - 1].end);
+            out.push([&drawn[..start], &drawn[end..]].concat());
+        }
+        k /= 2;
+    }
+
     // 1. Delete each span, largest first.
     let mut spans = record.spans.clone();
     spans.sort_by_key(|s| std::cmp::Reverse(s.len()));
@@ -459,6 +483,20 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
         }
     }
 
+    // 1d. Delete a span, and lower by one the first choice of one of the next few spans. A later value that
+    // picked something an earlier step made by its position, such as a message to deliver, picks the one
+    // before it once the step that made one is deleted (ADR 0065).
+    for s in &by_size {
+        let deleted = [&drawn[..s.start], &drawn[s.end..]].concat();
+        for at in next_starts(record, s) {
+            if deleted[at] > 0 {
+                let mut lowered = deleted.clone();
+                lowered[at] -= 1;
+                out.push(lowered);
+            }
+        }
+    }
+
     // 2. Delete blocks of 8, 4, 2 and 1 choices.
     for k in [8, 4, 2, 1] {
         for i in (0..drawn.len().saturating_sub(k - 1)).rev() {
@@ -490,6 +528,20 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
     }
 
     out
+}
+
+/// Where each of the next four spans after `s` starts, once `s` is deleted.
+fn next_starts(record: &Record, s: &crate::choices::Span) -> Vec<usize> {
+    let mut next: Vec<usize> = record
+        .spans
+        .iter()
+        .filter(|t| t.start >= s.end && t.start < s.end + 16)
+        .map(|t| t.start - s.len())
+        .collect();
+    next.sort();
+    next.dedup();
+    next.truncate(4);
+    next
 }
 
 /// Smaller values to try for a choice: 0, then values ever closer to `v` (v − v/2, v − v/4, …, v − 1), so

@@ -27,6 +27,7 @@ use pbt_imitation::Performed;
 use pbt_imitation::{Chooser, Instance, Refusal, Val};
 
 mod live;
+mod model_search;
 mod spec_imitation;
 
 use live::{Exchanged, exchanged};
@@ -45,6 +46,8 @@ pub struct Spec {
     /// How many test cases applied each rule, over the run's test cases that finished (ADR 0056). Shared by
     /// every copy.
     reached: std::sync::Arc<std::sync::Mutex<Reached>>,
+    /// The paths a search of the model found, and how their replays went (ADR 0058). Shared by every copy.
+    planning: std::sync::Arc<std::sync::Mutex<model_search::Planning>>,
     /// The outputs of the run dependencies' setups, by `<dependency>.<output>`, once they have run
     /// (ADR 0045). The same for the whole run.
     outputs: std::sync::OnceLock<BTreeMap<String, Value>>,
@@ -646,6 +649,7 @@ impl Spec {
             name: name.to_string(),
             src: src.to_string(),
             reached: Default::default(),
+            planning: Default::default(),
             outputs: std::sync::OnceLock::new(),
             tls: Default::default(),
             members: Vec::new(),
@@ -673,6 +677,7 @@ impl Spec {
             name: name.clone(),
             src: String::new(),
             reached: Default::default(),
+            planning: Default::default(),
             outputs: std::sync::OnceLock::new(),
             tls: Default::default(),
             members: merged.members,
@@ -2798,16 +2803,36 @@ impl Spec {
         if reached.cases == 0 {
             return String::new();
         }
+        let planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
         let width = reached.cases.to_string().len().max(3);
         let mut out = format!(
             "How many of the {} test cases applied each rule:\n",
             reached.cases
         );
+        // What the search of the model found, and how its paths did when replayed (ADR 0058).
+        if let Some(took) = planning.searched {
+            let rules: usize = self.program.actions.iter().map(groups_len).sum();
+            let unfollowed: Vec<String> = planning
+                .unfollowed
+                .iter()
+                .map(|&i| format!("`{}`", self.program.actions[i].name))
+                .collect();
+            let unfollowed = match unfollowed.as_slice() {
+                [] => String::new(),
+                names => format!("; it could not follow {}", names.join(", ")),
+            };
+            out.push_str(&format!(
+                "(a search of the model found a path to {} of the specification's {rules} rules in {:.1}s{unfollowed})\n",
+                planning.found.len(),
+                took.as_secs_f64()
+            ));
+        }
         let mut section = |title: String,
                            file: &str,
                            src: &str,
                            action: &ActionDef,
-                           count: &dyn Fn(usize) -> u64| {
+                           count: &dyn Fn(usize) -> u64,
+                           note: &dyn Fn(usize) -> &'static str| {
             let line = src[..action.span.start.min(src.len())]
                 .matches('\n')
                 .count()
@@ -2833,7 +2858,11 @@ impl Spec {
                             .unwrap_or_else(|| format!("when {}", crate::format::expr(cond))),
                     ),
                 };
-                out.push_str(&format!("{:>width$}  {shown}\n", count(r.group)));
+                out.push_str(&format!(
+                    "{:>width$}  {shown}{}\n",
+                    count(r.group),
+                    note(r.group)
+                ));
             }
         };
         for (i, action) in self.program.actions.iter().enumerate() {
@@ -2845,9 +2874,19 @@ impl Spec {
                 .map_or((self.name.as_str(), self.src.as_str()), |m| {
                     (m.file.as_str(), m.src.as_str())
                 });
-            section(action.name.clone(), file, src, action, &|g| {
-                reached.own.get(&(i, g)).copied().unwrap_or(0)
-            });
+            let note = |g: usize| match &planning.searched {
+                Some(_) if !planning.found.contains(&(i, g)) => "  (no path in the model)",
+                Some(_) if planning.missed.contains(&(i, g)) => "  (its path did not apply it)",
+                _ => "",
+            };
+            section(
+                action.name.clone(),
+                file,
+                src,
+                action,
+                &|g| reached.own.get(&(i, g)).copied().unwrap_or(0),
+                &note,
+            );
         }
         for (d, dependency) in self.program.dependencies.iter().enumerate() {
             // A dependency that runs live is counted in its own specification's actions (ADR 0063).
@@ -2865,6 +2904,7 @@ impl Spec {
                     &def.src,
                     action,
                     &|g| reached.dependencies.get(&(d, i, g)).copied().unwrap_or(0),
+                    &|_| "",
                 );
             }
         }
@@ -3021,6 +3061,8 @@ impl StateMachine for Spec {
             .filter(|&i| ready(i))
             .map(|i| i as u64)
             .collect();
+        // A path found in the model chooses the action and its arguments (ADR 0058).
+        self.steer_step(model, &routed, &routing, &ready, c, now);
         let first = c.draw_among(actions.len() as u64 - 1, &ready_now) as usize;
         let index = (0..actions.len())
             .map(|i| (first + i) % actions.len())
@@ -3110,6 +3152,7 @@ impl StateMachine for Spec {
     }
 
     fn run(&self, ports: &mut Ports, model: &Model, call: &Call, c: &mut Choices) -> Response {
+        self.step_runs(c);
         // The dependencies imitated from a specification draw from the test case's choices while the step
         // runs (ADR 0031).
         let lent: Vec<_> = self
@@ -3119,7 +3162,9 @@ impl StateMachine for Spec {
             .filter_map(|d| d.spec.as_ref().map(|s| std::sync::Arc::clone(&s.live)))
             .collect();
         let Some(live) = lent.first() else {
-            return self.run_drawn(ports, model, call);
+            let response = self.run_drawn(ports, model, call);
+            self.step_ran(c);
+            return response;
         };
         // Every such dependency shares the one sequence, in the order they draw.
         *live.lock().expect("choices") = Some(std::mem::replace(c, Choices::replay(&[])));
@@ -3127,6 +3172,7 @@ impl StateMachine for Spec {
         if let Some(back) = live.lock().expect("choices").take() {
             *c = back;
         }
+        self.step_ran(c);
         // What the live services sent each other during the step (ADR 0063).
         if let Some(observer) = &ports.observer {
             observer.settle(Instant::now() + IO_TIMEOUT);
@@ -3156,8 +3202,17 @@ impl StateMachine for Spec {
         std::mem::take(&mut reached.new)
     }
 
+    fn prepare(&self, seed: u64) {
+        self.plan(seed);
+    }
+
+    fn begin(&self, c: &mut Choices) {
+        self.begin_plan(c);
+    }
+
     fn finish(&self, ports: &mut Ports, model: &mut Model) -> Result<(), Violation> {
         self.count_reached(model);
+        self.plan_finished(model);
         // What the dependencies owe is sent first, and the service deals with it (ADR 0052).
         self.send_owed(ports, model)?;
         // A line for what a dependency never sent: the specifications disagree.

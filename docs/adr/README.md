@@ -94,10 +94,11 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0055](0055-imitate-sqs-message-attributes.md) | Imitate SQS message attributes | Accepted |
 | [0056](0056-report-which-rules-a-run-reached.md) | Report which rules a run reached | Accepted |
 | [0057](0057-build-on-test-cases-that-reached-a-rule-first.md) | Build on test cases that reached a rule first | Accepted |
-| [0058](0058-search-the-model-for-a-path-to-each-rule.md) | Search the model for a path to each rule | Proposed |
+| [0058](0058-search-the-model-for-a-path-to-each-rule.md) | Search the model for a path to each rule | Accepted |
 | [0059](0059-keep-one-model-per-service-and-choose-per-run-how-each-runs.md) | Keep one model per service and choose per run how each runs | Proposed |
 | [0060](0060-state-rules-over-the-whole-run-in-invariants.md) | State rules over the whole run in invariants | Proposed |
 | [0061](0061-imitate-a-service-from-its-real-specification.md) | Imitate a service from its real specification | Accepted |
 | [0062](0062-read-a-delivered-message-and-address-an-imitated-service.md) | Read a delivered message and address an imitated service | Accepted |
 | [0063](0063-run-several-specifications-together.md) | Run several specifications together | Accepted |
 | [0064](0064-name-a-dependency-s-specification-instead-of-saying-it-is-imitated.md) | Name a dependency's specification instead of saying it is imitated | Accepted |
+| [0065](0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md) | Delete runs of commands and shifted picks while shrinking | Proposed |

@@ -45,16 +45,18 @@
       "violation": "response",
       "minimal_case": [
         {
-          "op": "create",
+          "op": "import",
           "user": "ada",
-          "id": "a",
-          "text": ""
-        },
-        {
-          "op": "create",
-          "user": "ada",
-          "id": "b",
-          "text": ""
+          "notes": [
+            {
+              "id": "a",
+              "text": ""
+            },
+            {
+              "id": "b",
+              "text": ""
+            }
+          ]
         },
         {
           "op": "create",
@@ -68,7 +70,7 @@
         }
       ],
       "failure": {
-        "step": 3,
+        "step": 2,
         "expected": {
           "status": 200,
           "body": {
@@ -110,20 +112,22 @@
       "violation": "response",
       "minimal_case": [
         {
-          "op": "create",
-          "user": "ada",
-          "id": "a",
-          "text": ""
-        },
-        {
-          "op": "create",
-          "user": "ada",
-          "id": "b",
-          "text": ""
-        },
-        {
-          "op": "create",
+          "op": "import",
           "user": "bob",
+          "notes": [
+            {
+              "id": "a",
+              "text": ""
+            },
+            {
+              "id": "b",
+              "text": ""
+            }
+          ]
+        },
+        {
+          "op": "create",
+          "user": "ada",
           "id": "a",
           "text": ""
         },
@@ -133,13 +137,17 @@
         }
       ],
       "failure": {
-        "step": 3,
+        "step": 2,
         "expected": {
           "status": 200,
           "body": {
             "notes": [
               {
                 "id": "a",
+                "text": ""
+              },
+              {
+                "id": "b",
                 "text": ""
               }
             ]
@@ -148,7 +156,12 @@
         "observed": {
           "status": 200,
           "body": {
-            "notes": []
+            "notes": [
+              {
+                "id": "a",
+                "text": ""
+              }
+            ]
           }
         }
       }

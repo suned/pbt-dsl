@@ -282,6 +282,14 @@ and half of the later test cases replay one of those kept and go on from where i
 of many dependent steps is reached step by step; `--max-steps` counts only the steps after what is
 replayed ([ADR 0057](docs/adr/0057-build-on-test-cases-that-reached-a-rule-first.md)).
 
+Before the first test case, a search of the specification's model alone, without the services, finds a
+short sequence of actions that applies each rule of its actions. The first test cases that start afresh
+replay those sequences, the longest first, and go on at random from where each ends; their steps do not
+count towards `--max-steps` either. The report says how many rules the search found a path to and which
+actions the model could not follow, such as one that reads a dependency's state, and marks a rule it found
+no path to, `(no path in the model)`, and one whose path did not apply it when replayed, `(its path did not
+apply it)` ([ADR 0058](docs/adr/0058-search-the-model-for-a-path-to-each-rule.md)).
+
 ## Decisions and design records
 
 Architectural decisions and significant design choices are recorded as **ADRs** in [`docs/adr/`](docs/adr/).

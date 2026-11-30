@@ -46,6 +46,11 @@ pub struct Choices {
     open: Vec<usize>,
     /// Whether the test case ended by choosing to stop, rather than at its limit or with nothing to do.
     pub(crate) stopped: bool,
+    /// Values the next draws take while generating, in order, and whether draws after them take 0: a path
+    /// found in the model, replayed as the start of a test case (ADR 0058). What is drawn is recorded as
+    /// any choice, so the test case replays and shrinks as any.
+    steer: std::collections::VecDeque<u64>,
+    steer_zero: bool,
 }
 
 impl Choices {
@@ -68,6 +73,8 @@ impl Choices {
             record: Record::default(),
             open: Vec::new(),
             stopped: false,
+            steer: std::collections::VecDeque::new(),
+            steer_zero: false,
         }
     }
 
@@ -85,6 +92,11 @@ impl Choices {
             [] => rng.up_to(bound),
             _ => among[rng.up_to(among.len() as u64 - 1) as usize].min(bound),
         };
+        if self.generating() && (self.steer_zero || !self.steer.is_empty()) {
+            let value = self.steer.pop_front().unwrap_or(0).min(bound);
+            self.record.drawn.push(value);
+            return value;
+        }
         let value = match &mut self.source {
             Source::Random(rng) => random(rng),
             Source::Replay(choices) => choices.get(i).copied().unwrap_or(0).min(bound),
@@ -117,6 +129,25 @@ impl Choices {
             self.record.spans.push(Span { start, end });
         }
         result
+    }
+
+    /// Makes the next draws, while generating, take `values` in order.
+    pub fn steer(&mut self, values: &[u64]) {
+        self.steer.extend(values);
+    }
+
+    /// Whether draws are being steered (ADR 0058).
+    pub fn steering(&self) -> bool {
+        self.steer_zero || !self.steer.is_empty()
+    }
+
+    /// Makes every draw while generating take 0 when no steered value is left, or stops steering
+    /// altogether.
+    pub fn steer_rest_zero(&mut self, on: bool) {
+        self.steer_zero = on;
+        if !on {
+            self.steer.clear();
+        }
     }
 
     pub fn drawn(&self) -> &[u64] {

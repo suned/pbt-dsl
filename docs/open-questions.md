@@ -50,7 +50,15 @@ starting points, not recommendations.
   request after a restore, decides how far a bound must be from what the correct service takes. Memory is
   limited, not measured, so it has no such question. Noise also costs shrinking: `canvases`'
   `backtracking-name` takes 700 to 950 of its 1,000 shrink attempts when its VM runs alone, and once, with
-  three VMs at a time (`devbox run test-vm`), ran out of them at two steps instead of one.
+  three VMs at a time (`devbox run test-vm`), ran out of them at two steps instead of one; it did again
+  while the host showed its screensaver, and reached its minimal case when rerun alone. A locked screen has
+  disturbed VM tests before. Suspected, not measured: macOS throttling background processes while the
+  display sleeps (App Nap, timer coalescing), which the VM driver could opt out of by declaring a
+  latency-critical activity, or the scripts by running under `caffeinate`. Other ways out, in order of
+  cost: measuring that noise (one request replayed alone, beside other VMs, and with the display asleep);
+  keeping time-bound corpus tests out of the parallel VM run; accepting, while shrinking, only a candidate
+  that exceeds its bound by a margin, so the shrunk case fails every time; and bounding the CPU time the
+  guest measures rather than time on the host, for a bug that only computes, which would be public syntax.
 - **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
   as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   several processes in one VM first, one VM each later. Replicas restored from one saved state share its
@@ -209,14 +217,19 @@ starting points, not recommendations.
   each value while the case still fails, so it ends with every value just above what the others leave,
   and then no single deletion or lowering still fails: removing one contribution would need another raised,
   which no edit does. `canvases`' `delete-keeps-pixels` ends at four steps, with an extra canvas of 700 by
-  875 pixels, instead of its three: the same three steps with the shrunk sizes pass (replayed in a VM),
-  and the fake in `interpret_canvases.rs` stops at a case of the same form. Hypothesis has a pass for this: lower one
+  875 pixels, instead of its three: the same three steps with the shrunk sizes pass (replayed in a VM).
+  The fake in `interpret_canvases.rs` stopped at a case of the same form until deleting runs of commands
+  ([ADR 0065](adr/0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md)) removed the extra
+  canvas before the others were lowered; whether it does in a VM is not measured. Hypothesis has a pass for this: lower one
   value while raising another by as much. Open: whether to add one, how it pairs values that belong to
   different steps, and what it costs in a VM. Its acceptance test checks the violation but not the size
   until then. `fulfilment`'s `duplicate-reserve` stops the same way when it is found through an order
   placed twice: one placement's line names a second SKU, whose stock is a step of its own, and removing
   that step would need the line's SKU changed and the first SKU's stock raised at once. `shop`'s
-  `exact-balance-declined` stops at a price and balance of 2 instead of 1: lowering either alone passes. A time bound over a sum of sizes would stall the same way.
+  `exact-balance-declined` stops at a price and balance of 2 instead of 1: lowering either alone passes.
+  `fulfilment`'s `content-dedup`, found from a path the search of the model found
+  ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)), spends its budget at two orders of 2
+  and a stock of 8 where 1 and 2 suffice: lowering one quantity alone loses the bug. A time bound over a sum of sizes would stall the same way.
   `shop`'s `oversell` stops the same way: found with two units in stock, an order for one and then one for
   two, it would need the stock and the second order lowered at once to reach one unit and two orders for
   one. Its `charge-unit-price` shows a related stall:
@@ -246,6 +259,19 @@ starting points, not recommendations.
   nothing and route nothing; why those were not deleted was not investigated.
   Undecided: whether routing's choices should be drawn per event rather than per step, and whether a
   delivery should name what it picks by something more stable than its position among those ready.
+  Failures found from a path the search of the model found
+  ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)) start with steps the failure does not
+  need, which makes such stalls likelier; [ADR 0065](adr/0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md)
+  shrinks `referrals`' `poison-hangs` to its minimal case again, and ADR 0058's shortening `projects`'
+  `assignee-email-leak`, while `loyalty`'s `expiry-from-now`, in a VM, still stops at eleven steps where
+  seven suffice, its budget of shrink attempts spent. Most of a round's runs go to passes that rarely
+  succeed (ADR 0065); putting them after the others shrank some cases to larger ones. `loyalty`'s
+  `parcels-over-ten` stops at twelve parcels where eleven suffice, because ADR 0018 orders a length's
+  boundary values 1, 12, 2, 11 and shrinking only lowers which one is drawn; ordered by size they shrink
+  to eleven, but each change of this kind moves which test case finds a bug first, and the acceptance
+  tests, which compare one seed's shrunk case with one recorded minimal case, fail wherever the new
+  starting case stalls. Open: whether they should ask less of one seed, such as the minimal case on most
+  of several seeds.
 
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that
@@ -302,12 +328,13 @@ starting points, not recommendations.
     `double-delivery` is the same case: a viewer's second subscription to their own room applies the rule
     the first did, and seed 0 did not find it in 3000 test cases.
 
-  Undecided: whether weights are still needed; whether a pick such as a delivery should favour what was
-  made last; whether building on test cases should count something finer than rules, such as the size of
-  the model's state; and whether the path to a rule should come from the specification itself, the
-  shortest sequence of actions that a search of the model alone finds to it, replayed as the start of a
-  test case. That search would also show a rule that no sequence reaches, which a run cannot tell from
-  one it was unlucky with.
+  [ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md) takes the path to each rule from a
+  search of the model alone, replayed as the start of a test case: every rule of the referral
+  specification is applied within the first few test cases, and a rule the search finds no path to is
+  marked. Undecided: whether weights are still needed; whether a pick such as a delivery should favour what
+  was made last; and how to reach what no rule tells apart, such as `rooms`' second subscription: counting
+  pairs of rules applied one after the other did not help, and building on rarer test cases may, which six
+  seeds could not tell (ADR 0058).
 - **Exhaustiveness checking.** Whether the checker reports when an action's `when` rules do not cover every
   value its `random` definitions can produce, using types inferred from those definitions (never written by
   the author). Easy for booleans, membership and fixed lists of values, feasible for regular expressions,
