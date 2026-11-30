@@ -409,13 +409,13 @@ fn a_late_event_times_out() {
 
 #[test]
 fn the_memory_bugs_run_out_of_memory() {
-    // delete-keeps-pixels needs 3 actions, but shrinks to 4 here, as in a VM: an extra canvas holds the
-    // total over the limit while the others are lowered to just above it, and shrinking never raises a
-    // value (docs/open-questions.md, "Shrinking a threshold over a sum").
+    // delete-keeps-pixels needs 3 actions. It shrank to 4 here, an extra canvas holding the total over the
+    // limit while the others were lowered to just above it, until deleting runs of commands (ADR 0065)
+    // deleted the extra canvas before the others were lowered.
     for (bug, check, actions) in [
         (Bug::UndoHistory, "fill", 2),
         (Bug::FillCopies, "fill", 2),
-        (Bug::DeleteKeepsPixels, "put", 4),
+        (Bug::DeleteKeepsPixels, "put", 3),
     ] {
         let (f, steps) = failure(bug);
         assert_eq!(

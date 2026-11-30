@@ -18,12 +18,15 @@ use pbt_runtime::rng::Rng;
 
 use super::*;
 
-/// One step of a path: an action, the choices each of its arguments drew, and which of its rule's
-/// alternatives applied.
+/// One step of a path: an action, the choices each of its arguments drew and the values they drew, and
+/// which of its rule's alternatives applied. `id` names the fresh values it makes, so that they keep their
+/// names when an earlier step is deleted.
 #[derive(Debug, Clone)]
 pub(crate) struct Step {
+    id: usize,
     action: usize,
     args: Vec<Vec<u64>>,
+    values: Vec<Value>,
     alternative: usize,
 }
 
@@ -69,8 +72,8 @@ struct Abstract {
 }
 
 /// A value the service or a dependency chooses, unlike any other in the path.
-fn fresh(position: usize, k: usize) -> Value {
-    Value::Text(format!("~{position}.{k}"))
+fn fresh(step: usize, k: usize) -> Value {
+    Value::Text(format!("~{step}.{k}"))
 }
 
 impl Spec {
@@ -87,6 +90,7 @@ impl Spec {
         let mut found: BTreeMap<(usize, usize), Vec<Step>> = BTreeMap::new();
         let mut kept: Vec<Vec<Step>> = Vec::new();
         let mut unfollowed = BTreeSet::new();
+        let mut ids = 0;
         let mut rng = Rng::new(seed ^ 0x006d_6f64_656c);
         for _ in 0..SEQUENCES {
             if start.elapsed() > TIME_LIMIT {
@@ -97,7 +101,7 @@ impl Spec {
             if !kept.is_empty() && rng.up_to(1) == 1 {
                 let prefix = &kept[rng.up_to(kept.len() as u64 - 1) as usize];
                 for s in prefix {
-                    if self.model_step(&mut at, s, path.len()).is_none() {
+                    if self.model_step(&mut at, s).is_none() {
                         break;
                     }
                     path.push(s.clone());
@@ -105,10 +109,12 @@ impl Spec {
             }
             let mut new = false;
             for _ in 0..SEQUENCE_STEPS {
-                let Some(step) = self.random_step(&at, &mut rng) else {
+                let Some(mut step) = self.random_step(&at, &mut rng, ids) else {
                     break;
                 };
-                let Some(key) = self.model_step(&mut at, &step, path.len()) else {
+                ids += 1;
+                step.values = self.arg_values(&at, &step);
+                let Some(key) = self.model_step(&mut at, &step) else {
                     unfollowed.insert(step.action);
                     break;
                 };
@@ -139,7 +145,7 @@ impl Spec {
     }
 
     /// A step drawn at random among the actions that are ready in the model.
-    fn random_step(&self, at: &Abstract, rng: &mut Rng) -> Option<Step> {
+    fn random_step(&self, at: &Abstract, rng: &mut Rng, id: usize) -> Option<Step> {
         let defs = &self.program.randoms;
         let sources = random::Sources {
             earlier: &at.drawn,
@@ -168,23 +174,20 @@ impl Spec {
             })
             .collect();
         Some(Step {
+            id,
             action,
             args,
+            values: Vec::new(),
             alternative: rng.up_to(63) as usize,
         })
     }
 
-    /// Runs `step` on the model, as the `position`th step of its path. Returns the rule it applied, or
+    /// Runs `step` on the model. Returns the rule it applied, or
     /// `None` when it cannot run there, or the model cannot follow it: then the path stops there.
-    fn model_step(
-        &self,
-        at: &mut Abstract,
-        step: &Step,
-        position: usize,
-    ) -> Option<(usize, usize)> {
+    fn model_step(&self, at: &mut Abstract, step: &Step) -> Option<(usize, usize)> {
         let mut next = at.clone();
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.try_model_step(&mut next, step, position)
+            self.try_model_step(&mut next, step, step.id)
         }))
         .ok()
         .flatten()?;
@@ -354,16 +357,72 @@ impl Spec {
         }
     }
 
-    /// `path`, without every step it does not need to apply `rule` with its last.
+    /// The values `step`'s arguments draw in the model at `at`, with its choices.
+    fn arg_values(&self, at: &Abstract, step: &Step) -> Vec<Value> {
+        let defs = &self.program.randoms;
+        let sources = random::Sources {
+            earlier: &at.drawn,
+            members: &at.members,
+            defs,
+        };
+        self.program.actions[step.action]
+            .params
+            .iter()
+            .zip(&step.args)
+            .map(|((_, r), ch)| {
+                let alts = &defs[*r].alts;
+                if random::ready(alts, &sources) {
+                    random::draw(alts, &sources, &mut Choices::replay(ch))
+                } else {
+                    Value::Null
+                }
+            })
+            .collect()
+    }
+
+    /// Gives each of `step`'s arguments whose choices no longer draw the value they drew when the step was
+    /// made, after an earlier step was deleted, choices that draw it again, if a few small ones do: an
+    /// argument drawn as an earlier value may be drawn from its definition's other alternatives instead.
+    fn repair(&self, at: &Abstract, step: &mut Step) {
+        let defs = &self.program.randoms;
+        let sources = random::Sources {
+            earlier: &at.drawn,
+            members: &at.members,
+            defs,
+        };
+        let params = &self.program.actions[step.action].params;
+        for (k, (_, r)) in params.iter().enumerate() {
+            let alts = &defs[*r].alts;
+            let Some(target) = step.values.get(k) else {
+                continue;
+            };
+            let draws = |ch: &[u64]| {
+                random::ready(alts, &sources)
+                    && random::draw(alts, &sources, &mut Choices::replay(ch)) == *target
+            };
+            if draws(&step.args[k]) {
+                continue;
+            }
+            if let Some(found) = small_choices().into_iter().find(|ch| draws(ch)) {
+                step.args[k] = found;
+            }
+        }
+    }
+
+    /// `path`, without every step it does not need to apply `rule` with its last. A step after a deleted
+    /// one keeps the values its arguments drew where other choices draw them.
     fn shorten(&self, initial: &Abstract, path: &[Step], rule: (usize, usize)) -> Vec<Step> {
-        let applies = |steps: &[Step]| {
+        let applies = |steps: &mut [Step]| {
             let mut at = initial.clone();
             let mut last = None;
-            for (i, s) in steps.iter().enumerate() {
-                last = self.model_step(&mut at, s, i);
-                last?;
+            for s in steps.iter_mut() {
+                self.repair(&at, s);
+                last = self.model_step(&mut at, s);
+                if last.is_none() {
+                    return false;
+                }
             }
-            (last == Some(rule)).then_some(())
+            last == Some(rule)
         };
         let mut best = path.to_vec();
         loop {
@@ -371,7 +430,7 @@ impl Spec {
             for i in (0..best.len().saturating_sub(1)).rev() {
                 let mut candidate = best.clone();
                 candidate.remove(i);
-                if applies(&candidate).is_some() {
+                if applies(&mut candidate) {
                     best = candidate;
                     shorter = true;
                 }
@@ -447,7 +506,7 @@ impl Spec {
                     random::ready(alts, &sources)
                         .then(|| random::draw(alts, &sources, &mut Choices::replay(ch)))
                 });
-            let found = delivery_choices().into_iter().find(|candidate| {
+            let found = small_choices().into_iter().find(|candidate| {
                 let mut sim = Choices::replay(candidate);
                 let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.delivery(model, routed, routing, step.action, &mut sim, now)
@@ -506,8 +565,9 @@ impl Spec {
     }
 }
 
-/// The choices to try for a delivery, smallest first: every sequence of up to three values below 8.
-fn delivery_choices() -> Vec<Vec<u64>> {
+/// The choices to try for a delivery or an argument, smallest first: every sequence of up to three values
+/// below 8.
+fn small_choices() -> Vec<Vec<u64>> {
     let mut out = vec![Vec::new()];
     for len in 1..=3u32 {
         for n in 0..8u64.pow(len) {

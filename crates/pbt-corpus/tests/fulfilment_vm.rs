@@ -42,7 +42,7 @@ fn first_of_batch() {
     common::assert_caught(&FULFILMENT, Mode::Vm, "first-of-batch", 2000);
 }
 
-// As without a VM (fulfilment.rs), it stops shrinking at five or six steps where four suffice.
+// As without a VM (fulfilment.rs), it spends its budget before its values are as small as they can be.
 #[test]
 #[ignore]
 fn content_dedup() {

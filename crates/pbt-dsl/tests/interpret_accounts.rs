@@ -273,7 +273,7 @@ fn a_transfer_that_forgets_its_source_breaks_an_invariant() {
     let (f, steps) = failure(&without, Bug::None);
     assert_eq!(f.violation.kind, Kind::Invariant);
     assert_eq!(f.violation.check, "balances_add_up");
-    assert_eq!(steps, ["open", "open", "deposit 2 1", "transfer 2 1 1"]);
+    assert_eq!(steps, ["open", "deposit 1 1", "open", "transfer 1 2 1"]);
     assert_eq!(
         f.violation.expected,
         "sum(balances[id] for each id in balances) == net"

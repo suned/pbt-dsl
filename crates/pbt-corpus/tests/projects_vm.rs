@@ -27,11 +27,10 @@ fn anonymous_viewer() {
     common::assert_caught(&PROJECTS, Mode::Vm, "anonymous-viewer", 300);
 }
 
-// As without a VM (projects.rs), it stops shrinking at three steps where two suffice.
 #[test]
 #[ignore]
 fn assignee_email_leak() {
-    common::assert_caught_unshrunk(&PROJECTS, Mode::Vm, "assignee-email-leak", 300);
+    common::assert_caught(&PROJECTS, Mode::Vm, "assignee-email-leak", 300);
 }
 
 #[test]

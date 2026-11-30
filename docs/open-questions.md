@@ -217,14 +217,19 @@ starting points, not recommendations.
   each value while the case still fails, so it ends with every value just above what the others leave,
   and then no single deletion or lowering still fails: removing one contribution would need another raised,
   which no edit does. `canvases`' `delete-keeps-pixels` ends at four steps, with an extra canvas of 700 by
-  875 pixels, instead of its three: the same three steps with the shrunk sizes pass (replayed in a VM),
-  and the fake in `interpret_canvases.rs` stops at a case of the same form. Hypothesis has a pass for this: lower one
+  875 pixels, instead of its three: the same three steps with the shrunk sizes pass (replayed in a VM).
+  The fake in `interpret_canvases.rs` stopped at a case of the same form until deleting runs of commands
+  ([ADR 0065](adr/0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md)) removed the extra
+  canvas before the others were lowered; whether it does in a VM is not measured. Hypothesis has a pass for this: lower one
   value while raising another by as much. Open: whether to add one, how it pairs values that belong to
   different steps, and what it costs in a VM. Its acceptance test checks the violation but not the size
   until then. `fulfilment`'s `duplicate-reserve` stops the same way when it is found through an order
   placed twice: one placement's line names a second SKU, whose stock is a step of its own, and removing
   that step would need the line's SKU changed and the first SKU's stock raised at once. `shop`'s
-  `exact-balance-declined` stops at a price and balance of 2 instead of 1: lowering either alone passes. A time bound over a sum of sizes would stall the same way.
+  `exact-balance-declined` stops at a price and balance of 2 instead of 1: lowering either alone passes.
+  `fulfilment`'s `content-dedup`, found from a path the search of the model found
+  ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)), spends its budget at two orders of 2
+  and a stock of 8 where 1 and 2 suffice: lowering one quantity alone loses the bug. A time bound over a sum of sizes would stall the same way.
   `shop`'s `oversell` stops the same way: found with two units in stock, an order for one and then one for
   two, it would need the stock and the second order lowered at once to reach one unit and two orders for
   one. Its `charge-unit-price` shows a related stall:
@@ -256,13 +261,17 @@ starting points, not recommendations.
   delivery should name what it picks by something more stable than its position among those ready.
   Failures found from a path the search of the model found
   ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)) start with steps the failure does not
-  need, which makes such stalls likelier. A pass that deletes a span and lowers by one a choice in one of
-  the next few spans, so that a later pick by position picks the one before, shrinks `referrals`'
-  `poison-hangs` to its minimal case again; `fulfilment`'s `content-dedup` still stops at five or six steps
-  where four suffice, its placements delivered one at a time rather than in a batch, `projects`'
-  `assignee-email-leak` at three where two suffice, needing its two viewers swapped in one edit, and
-  `loyalty`'s `expiry-from-now`, in a VM, at eleven or twelve where seven suffice, with or without that
-  pass, its budget of shrink attempts spent.
+  need, which makes such stalls likelier; [ADR 0065](adr/0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md)
+  shrinks `referrals`' `poison-hangs` to its minimal case again, and ADR 0058's shortening `projects`'
+  `assignee-email-leak`, while `loyalty`'s `expiry-from-now`, in a VM, still stops at eleven steps where
+  seven suffice, its budget of shrink attempts spent. Most of a round's runs go to passes that rarely
+  succeed (ADR 0065); putting them after the others shrank some cases to larger ones. `loyalty`'s
+  `parcels-over-ten` stops at twelve parcels where eleven suffice, because ADR 0018 orders a length's
+  boundary values 1, 12, 2, 11 and shrinking only lowers which one is drawn; ordered by size they shrink
+  to eleven, but each change of this kind moves which test case finds a bug first, and the acceptance
+  tests, which compare one seed's shrunk case with one recorded minimal case, fail wherever the new
+  starting case stalls. Open: whether they should ask less of one seed, such as the minimal case on most
+  of several seeds.
 
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that

@@ -44,12 +44,9 @@ fn anonymous_viewer() {
     common::assert_caught(&PROJECTS, Mode::Process, "anonymous-viewer", 500);
 }
 
-// Found in the first test case, from a path the search of the model found (ADR 0058), it stops shrinking at
-// three steps where two suffice: another viewer creates the project and assigns the first, who must have
-// asked who they are first. Shrinking would have to swap the two viewers in one edit.
 #[test]
 fn assignee_email_leak() {
-    common::assert_caught_unshrunk(&PROJECTS, Mode::Process, "assignee-email-leak", 500);
+    common::assert_caught(&PROJECTS, Mode::Process, "assignee-email-leak", 500);
 }
 
 #[test]

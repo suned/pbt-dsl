@@ -17,11 +17,13 @@ fn correct() {
     common::assert_no_violation(&LOYALTY, Mode::Vm, "correct", 2, 50);
 }
 
-// A limit of `PutEvents` that the imitation enforces.
+// A limit of `PutEvents` that the imitation enforces. It shrinks to twelve parcels where eleven suffice: a
+// list's length drawn as a boundary value is lowered by lowering which boundary it is, and the order of
+// ADR 0018 puts the longest before the one below it (ADR 0065).
 #[test]
 #[ignore]
 fn parcels_over_ten() {
-    common::assert_caught(&LOYALTY, Mode::Vm, "parcels-over-ten", 500);
+    common::assert_caught_unshrunk(&LOYALTY, Mode::Vm, "parcels-over-ten", 500);
 }
 
 // A carrier's event that reaches the inbox twice: the bus's duplicate, or SQS's redelivery. Found with other
@@ -58,8 +60,8 @@ fn error_swallowed() {
 }
 
 // An event delivered after the clock has moved. Since the search of the model (ADR 0058), seed 0 finds it
-// from a case that shrinking cannot bring below eleven or twelve steps, where seven suffice, within its
-// budget: the stall of routed deliveries the open question records.
+// from a long case that shrinking does not bring below eleven steps, where seven suffice, within its
+// budget (ADR 0065): the stall of routed deliveries the open question records.
 #[test]
 #[ignore]
 fn expiry_from_now() {

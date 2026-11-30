@@ -68,8 +68,8 @@ fn first_of_batch() {
 }
 
 // It needs stock, and two placements with lines alike, both delivered. Found in the third test case, from a
-// path the search of the model found (ADR 0058), it stops shrinking at five or six steps where four
-// suffice, with the two placements delivered one at a time rather than in one batch.
+// path the search of the model found (ADR 0058), it shrinks to its four steps but spends its budget at
+// quantities of 2 and a stock of 8 where 1 and 2 suffice (ADR 0065).
 #[test]
 fn content_dedup() {
     common::assert_caught_unshrunk(&FULFILMENT, Mode::Process, "content-dedup", 2000);
