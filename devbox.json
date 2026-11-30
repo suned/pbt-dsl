@@ -46,7 +46,7 @@
         "npm ci --prefix corpus/notices --no-audit --no-fund",
         "go -C corpus/referrals build -o bin/ ./...",
         "go -C corpus/loyalty build -o bin/ ./...",
-        "PBT_MEASURE_SEEDS=${PBT_MEASURE_SEEDS:-10} cargo test -p pbt-corpus -- --nocapture --skip correct 2>&1 | grep '^shrinking ' | sort"
+        "PBT_MEASURE_SEEDS=${PBT_MEASURE_SEEDS:-10} cargo test -p pbt-corpus -- --nocapture --skip correct 2>&1 | grep -o 'shrinking [^ ]*/.*' | sort"
       ],
       "test-virt": [
         "guest/build.sh",
