@@ -42,7 +42,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0003](0003-black-box-testing-over-network-protocols.md) | Test the SUT as a black box over network protocols, inside a controlled environment | Accepted |
 | [0004](0004-verify-framework-with-planted-bug-corpus.md) | Verify the framework against a corpus of reference services with planted bugs | Accepted |
 | [0005](0005-manage-development-dependencies-with-devbox.md) | Manage development dependencies with devbox | Accepted |
-| [0006](0006-layout-of-a-reference-corpus-entry.md) | Layout of a reference corpus entry | Accepted; amended by [0041](0041-run-several-services-together.md) |
+| [0006](0006-layout-of-a-reference-corpus-entry.md) | Layout of a reference corpus entry | Accepted; amended by [0041](0041-run-several-services-together.md), [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) |
 | [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md) | Run each SUT in a microVM behind a per-platform VM driver | Proposed |
 | [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md) | Write the PBT runtime with choice-sequence shrinking | Accepted |
 | [0009](0009-pin-the-rust-toolchain-with-rustup-inside-devbox.md) | Pin the Rust toolchain with rustup inside devbox | Accepted |
@@ -64,7 +64,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0025](0025-control-the-service-s-infrastructure-within-its-contract.md) | Control the service's infrastructure within its contract | Proposed |
 | [0026](0026-write-protocol-adapters-in-rust-as-two-way-codecs.md) | Write protocol adapters in Rust as two-way codecs | Accepted |
 | [0027](0027-specify-eventual-consistency-as-safety-before-settling-and-convergence-after.md) | Specify eventual consistency as safety before settling and convergence after | Proposed |
-| [0028](0028-generate-structured-and-invalid-input.md) | Generate structured and invalid input | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md) |
+| [0028](0028-generate-structured-and-invalid-input.md) | Generate structured and invalid input | Accepted; amended by [0040](0040-make-the-dsl-s-syntax-consistent.md), [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) |
 | [0029](0029-shrink-structured-values-by-zeroing-and-realigning-spans.md) | Shrink structured values by zeroing and realigning spans | Accepted |
 | [0030](0030-resources-in-the-dsl.md) | Resources in the DSL | Accepted; amended by [0053](0053-wait-out-every-effect-line-s-bound-before-the-next-step.md) |
 | [0031](0031-imitated-dependencies-in-the-dsl.md) | Imitated dependencies in the DSL | Accepted; amended by [0061](0061-imitate-a-service-from-its-real-specification.md), [0062](0062-read-a-delivered-message-and-address-an-imitated-service.md) |
@@ -102,3 +102,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0063](0063-run-several-specifications-together.md) | Run several specifications together | Accepted |
 | [0064](0064-name-a-dependency-s-specification-instead-of-saying-it-is-imitated.md) | Name a dependency's specification instead of saying it is imitated | Accepted |
 | [0065](0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md) | Delete runs of commands and shifted picks while shrinking | Proposed |
+| [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) | Judge shrinking by an order and a ratchet, and measure it over seeds | Accepted |

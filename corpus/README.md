@@ -162,13 +162,17 @@ Two kinds of test use the corpus:
 
 - **The framework's acceptance tests**, in `crates/pbt-corpus/tests/`. For each entry they generate and
   shrink test cases against every variant, and check that the correct version raises no violation and
-  that every bug is caught with the expected kind, shrunk to no larger than its known minimal case. The
-  entry's specification is the `.pbt` file in its directory, such as `kv-store/kv-store.pbt`
+  that every bug is caught with the expected kind, shrunk to no larger than its known minimal case, fewest
+  steps first. A bug the shrinker is known to stop short for is held to the size it reaches instead, a
+  ratchet that only goes down
+  ([ADR 0066](../docs/adr/0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md)).
+  The entry's specification is the `.pbt` file in its directory, such as `kv-store/kv-store.pbt`
   ([language reference](../docs/language.md)).
 
   ```sh
   devbox run -- cargo test -p pbt-corpus -- --nocapture   # plain processes; prints the metrics
   devbox run test-vm                                      # every test case in a microVM (macOS)
+  devbox run measure-shrinking                            # how each bug shrinks over 10 seeds, not judged
   ```
 
   The service is set up by the specification's `service` block, through the same code as `pbt run`

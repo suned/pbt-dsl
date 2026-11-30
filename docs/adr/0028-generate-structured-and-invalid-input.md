@@ -1,6 +1,6 @@
 # 0028. Generate structured and invalid input
 
-- **Status:** Accepted; the `expect` line outside every action is removed, by [0040](0040-make-the-dsl-s-syntax-consistent.md)
+- **Status:** Accepted; the `expect` line outside every action is removed, by [0040](0040-make-the-dsl-s-syntax-consistent.md); the corpus harness's comparison by each measure, by [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md)
 - **Date:** 2026-10-30
 - **Deciders:** project owner
 - **Related:** [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

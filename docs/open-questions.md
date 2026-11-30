@@ -216,24 +216,27 @@ starting points, not recommendations.
   ([ADR 0030](adr/0030-resources-in-the-dsl.md)), can stop shrinking at a local minimum. Shrinking lowers
   each value while the case still fails, so it ends with every value just above what the others leave,
   and then no single deletion or lowering still fails: removing one contribution would need another raised,
-  which no edit does. `canvases`' `delete-keeps-pixels` ends at four steps, with an extra canvas of 700 by
-  875 pixels, instead of its three: the same three steps with the shrunk sizes pass (replayed in a VM).
-  The fake in `interpret_canvases.rs` stopped at a case of the same form until deleting runs of commands
+  which no edit does. `canvases`' `delete-keeps-pixels` ended at four steps, with an extra canvas, until
+  deleting runs of commands
   ([ADR 0065](adr/0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md)) removed the extra
-  canvas before the others were lowered; whether it does in a VM is not measured. Hypothesis has a pass for this: lower one
+  canvas before the others were lowered; it now reaches its three steps, in a VM too. Hypothesis has a pass for this: lower one
   value while raising another by as much. Open: whether to add one, how it pairs values that belong to
-  different steps, and what it costs in a VM. Its acceptance test checks the violation but not the size
-  until then. `fulfilment`'s `duplicate-reserve` stops the same way when it is found through an order
-  placed twice: one placement's line names a second SKU, whose stock is a step of its own, and removing
-  that step would need the line's SKU changed and the first SKU's stock raised at once. `shop`'s
-  `exact-balance-declined` stops at a price and balance of 2 instead of 1: lowering either alone passes.
-  `fulfilment`'s `content-dedup`, found from a path the search of the model found
+  different steps, and what it costs in a VM. Its acceptance test holds it to the size it reaches, a ratchet
+  ([ADR 0066](adr/0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md)), as for
+  the other stalls below. `fulfilment`'s `duplicate-reserve` stopped the same way when it was found through
+  an order placed twice, and `shop`'s `exact-balance-declined` at a price and balance of 2 instead of 1;
+  with seed 0 both now reach their minimal cases. `fulfilment`'s `content-dedup`, found from a path the search of the model found
   ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)), spends its budget at two orders of 2
-  and a stock of 8 where 1 and 2 suffice: lowering one quantity alone loses the bug. A time bound over a sum of sizes would stall the same way.
-  `shop`'s `oversell` stops the same way: found with two units in stock, an order for one and then one for
-  two, it would need the stock and the second order lowered at once to reach one unit and two orders for
-  one. Its `charge-unit-price` shows a related stall:
-  found at a later `get_balance`, it cannot reach its smallest case, which fails at the order itself,
+  and a stock of 8 where 1 and 2 suffice: lowering one quantity alone loses the bug. The order of
+  [ADR 0066](adr/0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) compares
+  characters before integers, and the manifest's example names are longer than the shrunk case's, so
+  this case counts as no larger than the minimal one; its test keeps a ratchet. Open: whether the order
+  should compare integers before characters, since a minimal case's strings are only examples (ADR 0006).
+  A time bound over a sum of sizes would stall the same way.
+  `shop`'s `oversell` stops the same way: found with two units in stock, an order for two and then one
+  for one, it would need the stock and the first order lowered at once to reach one unit and two orders
+  for one. Its `charge-unit-price` shows a related stall:
+  found at a later `get_account`, it cannot reach its smallest case, which fails at the order itself,
   because shrinking keeps only cases that fail the same check
   ([ADR 0008](adr/0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md)), and the balance that
   would move the failure there is the next value down. `deposits`' `late-processing` stalls likewise when
@@ -253,7 +256,7 @@ starting points, not recommendations.
   handle. Deleting a step changes which events are routed together and which handle a delivery picks, so
   the shrinker can stop at a local minimum: `loyalty`'s `count-not-set` is sometimes shrunk to six steps
   where four suffice, with a carrier's event delivered in a batch with others rather than alone and twice,
-  and `award-per-delivery` to nine where seven suffice. A specification of a real system's referral
+  and `award-per-delivery` stopped at nine where seven suffice, which with seed 0 it now reaches. A specification of a real system's referral
   payout, whose failing journey takes nine steps, was shrunk to seventeen, with an event delivered together
   with another and once twice, and with four registrations of a person already registered, which change
   nothing and route nothing; why those were not deleted was not investigated.
@@ -268,10 +271,10 @@ starting points, not recommendations.
   succeed (ADR 0065); putting them after the others shrank some cases to larger ones. `loyalty`'s
   `parcels-over-ten` stops at twelve parcels where eleven suffice, because ADR 0018 orders a length's
   boundary values 1, 12, 2, 11 and shrinking only lowers which one is drawn; ordered by size they shrink
-  to eleven, but each change of this kind moves which test case finds a bug first, and the acceptance
-  tests, which compare one seed's shrunk case with one recorded minimal case, fail wherever the new
-  starting case stalls. Open: whether they should ask less of one seed, such as the minimal case on most
-  of several seeds.
+  to eleven, but each change of this kind moves which test case finds a bug first. The acceptance tests
+  still judge one seed, but in one order, and hold a known stall to a ratchet; `devbox run
+  measure-shrinking` shows how each bug shrinks over ten seeds
+  ([ADR 0066](adr/0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md)).
 
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that

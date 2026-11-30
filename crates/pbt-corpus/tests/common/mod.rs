@@ -10,9 +10,15 @@ use pbt_corpus::expected::{Manifest, Step, entry_dir};
 use pbt_corpus::shape::{Size, same_shape};
 use pbt_dsl::{Call, Spec, Value};
 use pbt_runtime::stateful::{self, Report};
-use pbt_runtime::{Config, RunResult};
+use pbt_runtime::{Config, Failure, RunResult};
 
 pub const MAX_STEPS: usize = 20;
+
+/// The open questions a ratchet names (ADR 0066).
+#[allow(dead_code)]
+pub const THRESHOLD: &str = "Shrinking a threshold over a sum";
+#[allow(dead_code)]
+pub const ROUTED: &str = "Shrinking routed deliveries";
 
 /// A corpus entry, and how its test cases are written in its `expected.json`.
 pub struct Entry {
@@ -627,31 +633,58 @@ pub fn assert_no_violation(entry: &Entry, mode: Mode, variant: &str, seeds: usiz
     }
 }
 
+/// What a shrunk case is compared with (ADR 0066), in the order of [`Size`]: steps first.
+enum Judge {
+    /// No larger than the known minimal case.
+    Minimal,
+    /// No larger than the size a known stall reaches, the stall explained by an open question.
+    Ratchet(Size, &'static str),
+    /// Not compared: the bug is found first by another of its symptoms.
+    Unjudged,
+}
+
 /// Checks that `variant`'s bug is caught within `PBT_CASES` test cases (default `cases`), with the
 /// expected kind, and shrunk to no larger than the known minimal case.
 pub fn assert_caught(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
-    caught(entry, mode, variant, cases, 0, None, true);
+    caught(entry, mode, variant, cases, 0, None, Judge::Minimal);
 }
 
-/// As `assert_caught`, without comparing the shrunk case with the known minimal case, for a bug the
-/// shrinker is known not to shrink that far. The reason is an open question.
+/// As `assert_caught`, for a bug the shrinker is known to stop short for, for the reason the open question
+/// `question` gives: the shrunk case is compared with `ratchet`, the size it reached when the test was last
+/// changed, rather than with the known minimal case. A smaller case is reported, so that the ratchet can be
+/// lowered; it is never raised.
 #[allow(dead_code)]
-pub fn assert_caught_unshrunk(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
-    caught(entry, mode, variant, cases, 0, None, false);
+pub fn assert_caught_within(
+    entry: &Entry,
+    mode: Mode,
+    variant: &str,
+    cases: usize,
+    ratchet: Size,
+    question: &'static str,
+) {
+    caught(
+        entry,
+        mode,
+        variant,
+        cases,
+        0,
+        None,
+        Judge::Ratchet(ratchet, question),
+    );
 }
 
 /// As `assert_caught`, for a bug found first by another of its symptoms, of kind `kind`. Shrinking keeps
 /// only cases that fail the same check (ADR 0008), so the case is not compared with the known minimal one.
 #[allow(dead_code)]
 pub fn assert_caught_as(entry: &Entry, mode: Mode, variant: &str, cases: usize, kind: &str) {
-    caught(entry, mode, variant, cases, 0, Some(kind), false);
+    caught(entry, mode, variant, cases, 0, Some(kind), Judge::Unjudged);
 }
 
 /// As `assert_caught`, with seed `seed` rather than 0, for a bug that seed 0 does not find within a budget
 /// a test can afford.
 #[allow(dead_code)]
 pub fn assert_caught_with_seed(entry: &Entry, mode: Mode, variant: &str, cases: usize, seed: u64) {
-    caught(entry, mode, variant, cases, seed, None, true);
+    caught(entry, mode, variant, cases, seed, None, Judge::Minimal);
 }
 
 fn caught(
@@ -661,7 +694,7 @@ fn caught(
     cases: usize,
     seed: u64,
     kind: Option<&str>,
-    compare_size: bool,
+    judge: Judge,
 ) {
     let manifest = Manifest::load(&entry_dir(entry.name));
     let expected = &manifest.variants[variant];
@@ -672,8 +705,14 @@ fn caught(
             .expect("a bug variant has a violation kind")
     });
     let minimal = &expected.minimal_case;
+    let cases = env_or("PBT_CASES", cases);
 
-    let report = run(entry, mode, variant, seed, env_or("PBT_CASES", cases));
+    if let Ok(seeds) = std::env::var("PBT_MEASURE_SEEDS") {
+        let seeds = seeds.parse().expect("PBT_MEASURE_SEEDS is a number");
+        return measure(entry, mode, variant, cases, seeds, kind, &judge, minimal);
+    }
+
+    let report = run(entry, mode, variant, seed, cases);
     let steps: Vec<Step> = report.steps.iter().map(entry.to_step).collect();
     let failure = match report.result {
         RunResult::Failed(f) => f,
@@ -685,9 +724,14 @@ fn caught(
         Size::of(minimal, entry.references),
     );
     println!(
-        "[{variant}] caught after {} cases, {} shrink attempts\n  shrunk:  {}  ({size:?})\n  minimal: {}  ({minimal_size:?})\n  same shape: {}\n  violation: {:?}",
+        "[{variant}] caught after {} cases, {} shrink attempts{}\n  shrunk:  {}  ({size:?})\n  minimal: {}  ({minimal_size:?})\n  same shape: {}\n  violation: {:?}",
         failure.cases_to_detect,
         failure.shrink_attempts,
+        if spent_budget(&failure) {
+            ", the budget spent"
+        } else {
+            ""
+        },
         render(&steps),
         render(minimal),
         same_shape(&steps, minimal, entry.references),
@@ -709,8 +753,87 @@ fn caught(
             failure.violation
         );
     }
-    assert!(
-        !compare_size || size.within(minimal_size),
-        "[{variant}] shrunk case {size:?} is larger than the known minimal case {minimal_size:?}"
+    match judge {
+        Judge::Minimal => assert!(
+            size <= minimal_size,
+            "[{variant}] shrunk case {size:?} is larger than the known minimal case {minimal_size:?}"
+        ),
+        Judge::Ratchet(ratchet, question) => {
+            assert!(
+                size <= ratchet,
+                "[{variant}] shrunk case {size:?} is larger than its ratchet {ratchet:?} (open question \"{question}\")"
+            );
+            if size <= minimal_size {
+                println!(
+                    "[{variant}] shrunk to no larger than the known minimal case: `assert_caught` would pass"
+                );
+            } else if size < ratchet {
+                println!("[{variant}] shrunk below its ratchet: lower it to {size:?}");
+            }
+        }
+        Judge::Unjudged => {}
+    }
+}
+
+/// Whether shrinking stopped because it ran out of runs rather than at a case no pass could shrink.
+fn spent_budget(failure: &Failure) -> bool {
+    failure.shrink_attempts >= Config::default().max_shrinks
+}
+
+/// Runs `variant` with seeds 0 to `seeds` and prints one row of how it shrank, without judging it
+/// (ADR 0066): with how many seeds it was caught with the expected kind; of those, how many shrank to no
+/// larger than the known minimal case, and than the ratchet if it has one; how many distinct sizes they
+/// shrank to; the median and largest number of shrink runs; and how many spent the budget.
+#[allow(clippy::too_many_arguments)]
+fn measure(
+    entry: &Entry,
+    mode: Mode,
+    variant: &str,
+    cases: usize,
+    seeds: u64,
+    kind: &str,
+    judge: &Judge,
+    minimal: &[Step],
+) {
+    let minimal_size = Size::of(minimal, entry.references);
+    let mut sizes = Vec::new();
+    let mut runs = Vec::new();
+    let mut spent = 0;
+    for seed in 0..seeds {
+        let report = run(entry, mode, variant, seed, cases);
+        let steps: Vec<Step> = report.steps.iter().map(entry.to_step).collect();
+        let failure = match report.result {
+            RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => f,
+            RunResult::Passed { .. } => continue,
+        };
+        if failure.violation.kind.as_str() != kind {
+            continue;
+        }
+        sizes.push(Size::of(&steps, entry.references));
+        runs.push(failure.shrink_attempts);
+        spent += usize::from(spent_budget(&failure));
+    }
+    let count = |limit: Size| sizes.iter().filter(|&&s| s <= limit).count();
+    let caught = sizes.len();
+    let judged = match judge {
+        Judge::Minimal => format!("minimal {}/{caught}", count(minimal_size)),
+        Judge::Ratchet(ratchet, _) => format!(
+            "minimal {}/{caught}, within ratchet {}/{caught}",
+            count(minimal_size),
+            count(*ratchet)
+        ),
+        Judge::Unjudged => "not compared".into(),
+    };
+    let mut distinct = sizes.clone();
+    distinct.sort();
+    distinct.dedup();
+    runs.sort();
+    println!(
+        "shrinking {}/{variant} {mode:?}: caught {caught}/{seeds}, {judged}, {} distinct sizes, shrink runs median {} largest {}, budget spent {spent}",
+        entry.name,
+        distinct.len(),
+        runs.get(runs.len() / 2)
+            .map_or("-".into(), |r| r.to_string()),
+        runs.last().map_or("-".into(), |r| r.to_string()),
     );
 }

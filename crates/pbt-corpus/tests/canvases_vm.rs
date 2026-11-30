@@ -39,12 +39,10 @@ fn undo_history() {
     common::assert_caught(&CANVASES, Mode::Vm, "undo-history", 300);
 }
 
-/// Caught, but not shrunk to its minimal case: an extra canvas holds the total over the limit while the
-/// others are lowered to just above it (docs/open-questions.md, "Shrinking a threshold over a sum").
 #[test]
 #[ignore]
 fn delete_keeps_pixels() {
-    common::assert_caught_unshrunk(&CANVASES, Mode::Vm, "delete-keeps-pixels", 300);
+    common::assert_caught(&CANVASES, Mode::Vm, "delete-keeps-pixels", 300);
 }
 
 #[test]

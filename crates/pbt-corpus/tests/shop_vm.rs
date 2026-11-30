@@ -9,6 +9,7 @@
 mod common;
 
 use common::{Mode, SHOP};
+use pbt_corpus::shape::Size;
 
 #[test]
 #[ignore]
@@ -27,11 +28,23 @@ fn stale_price() {
 #[test]
 #[ignore]
 fn oversell() {
-    common::assert_caught_unshrunk(&SHOP, Mode::Vm, "oversell", 500);
+    common::assert_caught_within(
+        &SHOP,
+        Mode::Vm,
+        "oversell",
+        500,
+        Size {
+            steps: 4,
+            elements: 0,
+            chars: 6,
+            magnitude: 8,
+        },
+        common::THRESHOLD,
+    );
 }
 
 #[test]
 #[ignore]
 fn exact_balance_declined() {
-    common::assert_caught_unshrunk(&SHOP, Mode::Vm, "exact-balance-declined", 500);
+    common::assert_caught(&SHOP, Mode::Vm, "exact-balance-declined", 500);
 }

@@ -10,6 +10,7 @@
 mod common;
 
 use common::{LOYALTY, Mode};
+use pbt_corpus::shape::Size;
 
 #[test]
 #[ignore]
@@ -23,7 +24,19 @@ fn correct() {
 #[test]
 #[ignore]
 fn parcels_over_ten() {
-    common::assert_caught_unshrunk(&LOYALTY, Mode::Vm, "parcels-over-ten", 500);
+    common::assert_caught_within(
+        &LOYALTY,
+        Mode::Vm,
+        "parcels-over-ten",
+        500,
+        Size {
+            steps: 1,
+            elements: 12,
+            chars: 25,
+            magnitude: 1,
+        },
+        common::ROUTED,
+    );
 }
 
 // A carrier's event that reaches the inbox twice: the bus's duplicate, or SQS's redelivery. Found with other
@@ -32,17 +45,28 @@ fn parcels_over_ten() {
 #[test]
 #[ignore]
 fn count_not_set() {
-    common::assert_caught_unshrunk(&LOYALTY, Mode::Vm, "count-not-set", 1000);
+    common::assert_caught_within(
+        &LOYALTY,
+        Mode::Vm,
+        "count-not-set",
+        1000,
+        Size {
+            steps: 6,
+            elements: 3,
+            chars: 14,
+            magnitude: 3,
+        },
+        common::ROUTED,
+    );
 }
 
 // An event that a function target gets twice. It needs an enrolled customer's order placed, its parcel
 // delivered and its arrival handled, the award invoked twice, and the balance read, so it is rare among the
-// cases drawn; with seed 0 it is found after some 2600. It stops shrinking at a local minimum too, two steps
-// above the known case (see the open question on shrinking routed deliveries).
+// cases drawn.
 #[test]
 #[ignore]
 fn award_per_delivery() {
-    common::assert_caught_unshrunk(&LOYALTY, Mode::Vm, "award-per-delivery", 4000);
+    common::assert_caught(&LOYALTY, Mode::Vm, "award-per-delivery", 4000);
 }
 
 // A refund's event that reaches the function before the delivery's.
@@ -65,5 +89,17 @@ fn error_swallowed() {
 #[test]
 #[ignore]
 fn expiry_from_now() {
-    common::assert_caught_unshrunk(&LOYALTY, Mode::Vm, "expiry-from-now", 2000);
+    common::assert_caught_within(
+        &LOYALTY,
+        Mode::Vm,
+        "expiry-from-now",
+        2000,
+        Size {
+            steps: 11,
+            elements: 4,
+            chars: 15,
+            magnitude: 102,
+        },
+        common::ROUTED,
+    );
 }
