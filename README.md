@@ -244,6 +244,7 @@ devbox shell              # a shell with every project tool on PATH
 devbox run test-pbt       # the PBT framework: Rust tests, corpus acceptance with plain processes, test-corpus
 devbox run test-vm        # the corpus acceptance tests with every test case in a microVM (macOS only)
 devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
+devbox run measure-shrinking  # how each corpus bug shrinks over 10 seeds (PBT_MEASURE_SEEDS), with plain processes
 devbox run lint           # rustfmt and clippy, including the guest crate, and the layout of every .pbt file
 devbox run build-guest    # build the guest kernel, initrd and disk into guest/out/
 devbox run build-vmm      # build and sign the macOS VM driver

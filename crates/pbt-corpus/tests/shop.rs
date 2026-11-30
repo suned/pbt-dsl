@@ -14,6 +14,7 @@ mod common;
 
 use common::{Mode, SHOP};
 use pbt_corpus::expected::{Manifest, entry_dir};
+use pbt_corpus::shape::Size;
 
 #[test]
 fn manifest_lists_exactly_the_tested_variants() {
@@ -50,28 +51,50 @@ fn stale_price() {
 }
 
 // Its smallest case fails at the order, which is answered `201` instead of `402`. With seed 0 it is found
-// at a later `get_balance` instead, after a balance drawn as the boundary value 10, and shrinking keeps only
-// cases that fail the same check (ADR 0008): lowering the balance to 1 moves the failure to the order, so
-// the case stops at four steps (see the open question on shrinking a threshold over a sum).
+// at a later `get_account` instead, and shrinking keeps only cases that fail the same check (ADR 0008):
+// lowering the balance until the order is declined moves the failure to the order, so the case stops at
+// four steps (see the open question on shrinking a threshold over a sum).
 #[test]
 fn charge_unit_price() {
-    common::assert_caught_unshrunk(&SHOP, Mode::Process, "charge-unit-price", 500);
+    common::assert_caught_within(
+        &SHOP,
+        Mode::Process,
+        "charge-unit-price",
+        500,
+        Size {
+            steps: 4,
+            elements: 0,
+            chars: 5,
+            magnitude: 7,
+        },
+        common::THRESHOLD,
+    );
 }
 
 // It needs one unit too few for the second order. With seed 0 it is found with two units in stock, an order
-// for one and then one for two; lowering the stock or the second order alone makes the case pass, so both
+// for two and then one for one; lowering the stock or the first order alone makes the case pass, so both
 // would have to move at once (see the open question on shrinking a threshold over a sum).
 #[test]
 fn oversell() {
-    common::assert_caught_unshrunk(&SHOP, Mode::Process, "oversell", 500);
+    common::assert_caught_within(
+        &SHOP,
+        Mode::Process,
+        "oversell",
+        500,
+        Size {
+            steps: 4,
+            elements: 0,
+            chars: 6,
+            magnitude: 8,
+        },
+        common::THRESHOLD,
+    );
 }
 
-// It needs a balance equal to the order's amount. With seed 0 it is found with a price and balance of 2;
-// lowering either alone makes the case pass, so both would have to move at once (see the open question on
-// shrinking a threshold over a sum).
+// It needs a balance equal to the order's amount.
 #[test]
 fn exact_balance_declined() {
-    common::assert_caught_unshrunk(&SHOP, Mode::Process, "exact-balance-declined", 500);
+    common::assert_caught(&SHOP, Mode::Process, "exact-balance-declined", 500);
 }
 
 #[test]

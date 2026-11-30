@@ -38,6 +38,16 @@
         "for t in corpus/*/test_*.py; do python3 \"$t\" || exit 1; done",
         "for t in corpus/*/test_*.js; do node \"$t\" || exit 1; done"
       ],
+      "measure-shrinking": [
+        "npm ci --prefix corpus/projects --no-audit --no-fund",
+        "npm ci --prefix corpus/rooms --no-audit --no-fund",
+        "npm ci --prefix corpus/fulfilment --no-audit --no-fund",
+        "npm ci --prefix corpus/notes --no-audit --no-fund",
+        "npm ci --prefix corpus/notices --no-audit --no-fund",
+        "go -C corpus/referrals build -o bin/ ./...",
+        "go -C corpus/loyalty build -o bin/ ./...",
+        "PBT_MEASURE_SEEDS=${PBT_MEASURE_SEEDS:-10} cargo test -p pbt-corpus -- --nocapture --skip correct 2>&1 | grep '^shrinking ' | sort"
+      ],
       "test-virt": [
         "guest/build.sh",
         "cargo build -p pbt-vmm",

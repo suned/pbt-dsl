@@ -9,6 +9,7 @@
 mod common;
 
 use common::{FULFILMENT, Mode};
+use pbt_corpus::shape::Size;
 
 #[test]
 #[ignore]
@@ -28,12 +29,10 @@ fn poison_stops_consumer() {
     common::assert_caught(&FULFILMENT, Mode::Vm, "poison-stops-consumer", 500);
 }
 
-// Found by another order placed twice, as in `fulfilment.rs`, it stops shrinking one step short, with a
-// second SKU's stock (see the open question on shrinking a threshold over a sum).
 #[test]
 #[ignore]
 fn duplicate_reserve() {
-    common::assert_caught_unshrunk(&FULFILMENT, Mode::Vm, "duplicate-reserve", 2000);
+    common::assert_caught(&FULFILMENT, Mode::Vm, "duplicate-reserve", 2000);
 }
 
 #[test]
@@ -46,5 +45,17 @@ fn first_of_batch() {
 #[test]
 #[ignore]
 fn content_dedup() {
-    common::assert_caught_unshrunk(&FULFILMENT, Mode::Vm, "content-dedup", 2000);
+    common::assert_caught_within(
+        &FULFILMENT,
+        Mode::Vm,
+        "content-dedup",
+        2000,
+        Size {
+            steps: 4,
+            elements: 2,
+            chars: 17,
+            magnitude: 12,
+        },
+        common::THRESHOLD,
+    );
 }

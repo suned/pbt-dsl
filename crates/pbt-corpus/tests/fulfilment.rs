@@ -15,6 +15,7 @@ mod common;
 
 use common::{FULFILMENT, Mode};
 use pbt_corpus::expected::{Manifest, entry_dir};
+use pbt_corpus::shape::Size;
 
 #[test]
 fn manifest_lists_exactly_the_tested_variants() {
@@ -52,13 +53,10 @@ fn poison_stops_consumer() {
     common::assert_caught(&FULFILMENT, Mode::Process, "poison-stops-consumer", 500);
 }
 
-// It needs stock, a placement, its delivery, its delivery again, then the stock read, in that order. With
-// seed 0 it is found by another order placed twice instead, which stops shrinking at a local minimum: one
-// step more, a second SKU's stock, that no single deletion or lowering removes (see the open question on
-// shrinking a threshold over a sum).
+// It needs stock, a placement, its delivery, its delivery again, then the stock read, in that order.
 #[test]
 fn duplicate_reserve() {
-    common::assert_caught_unshrunk(&FULFILMENT, Mode::Process, "duplicate-reserve", 2000);
+    common::assert_caught(&FULFILMENT, Mode::Process, "duplicate-reserve", 2000);
 }
 
 // It needs two placements in one receive, then the second order read.
@@ -69,8 +67,21 @@ fn first_of_batch() {
 
 // It needs stock, and two placements with lines alike, both delivered. Found in the third test case, from a
 // path the search of the model found (ADR 0058), it shrinks to its four steps but spends its budget at
-// quantities of 2 and a stock of 8 where 1 and 2 suffice (ADR 0065).
+// quantities of 2 and a stock of 8 where 1 and 2 suffice (ADR 0065; see the open question on shrinking a
+// threshold over a sum).
 #[test]
 fn content_dedup() {
-    common::assert_caught_unshrunk(&FULFILMENT, Mode::Process, "content-dedup", 2000);
+    common::assert_caught_within(
+        &FULFILMENT,
+        Mode::Process,
+        "content-dedup",
+        2000,
+        Size {
+            steps: 4,
+            elements: 2,
+            chars: 17,
+            magnitude: 12,
+        },
+        common::THRESHOLD,
+    );
 }

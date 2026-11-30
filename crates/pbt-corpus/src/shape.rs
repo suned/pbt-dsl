@@ -1,4 +1,4 @@
-//! Comparing a shrunk case with a corpus entry's known minimal case (ADR 0006).
+//! Comparing a shrunk case with a corpus entry's known minimal case (ADR 0006, 0066).
 //!
 //! The concrete values in a minimal case are examples, so cases are compared by size and by shape, never
 //! by exact values. Strings count by length, integers by magnitude and lists by their elements, also inside
@@ -49,13 +49,20 @@ impl Size {
             .for_each(|(_, v)| measure(v, &mut size));
         size
     }
+}
 
-    /// Whether this size is no larger than `other` in every dimension.
-    pub fn within(self, other: Size) -> bool {
-        self.steps <= other.steps
-            && self.chars <= other.chars
-            && self.magnitude <= other.magnitude
-            && self.elements <= other.elements
+/// Sizes are ordered steps first (ADR 0066): fewer steps is smaller, and on equal steps fewer list
+/// elements, then fewer characters, then a smaller sum of integers.
+impl Ord for Size {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let key = |s: &Size| (s.steps, s.elements, s.chars, s.magnitude);
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for Size {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -266,11 +273,44 @@ mod tests {
             json!({"body": {"items": [{"sku": "AAA-000", "quantity": 1}, {"sku": "AAA-001", "quantity": 1}], "shipping": "pickup"}}),
         )];
         assert!(!same_shape(&longer, &minimal, &[]));
-        assert!(!Size::of(&longer, &[]).within(Size::of(&minimal, &[])));
+        assert!(Size::of(&longer, &[]) > Size::of(&minimal, &[]));
         let other_fields = [step(
             "create",
             json!({"body": {"items": [], "note": "pickup"}}),
         )];
         assert!(!same_shape(&other_fields, &minimal, &[]));
+    }
+
+    #[test]
+    fn fewer_steps_is_smaller_whatever_the_other_measures() {
+        // notes' first-page-only: an import of two notes in three steps, against four creates.
+        let import = [
+            step(
+                "import",
+                json!({"user": "ada", "notes": [{"id": "a"}, {"id": "b"}]}),
+            ),
+            step("create", json!({"user": "ada", "id": "c"})),
+            step("list", json!({"user": "ada"})),
+        ];
+        let creates = [
+            step("create", json!({"user": "ada", "id": "a"})),
+            step("create", json!({"user": "ada", "id": "b"})),
+            step("create", json!({"user": "ada", "id": "c"})),
+            step("list", json!({"user": "ada"})),
+        ];
+        assert!(Size::of(&import, &[]) < Size::of(&creates, &[]));
+    }
+
+    #[test]
+    fn on_equal_steps_elements_come_before_characters_and_integers() {
+        let size = |steps, elements, chars, magnitude| Size {
+            steps,
+            chars,
+            magnitude,
+            elements,
+        };
+        assert!(size(1, 11, 30, 5) < size(1, 12, 0, 0));
+        assert!(size(1, 2, 3, 100) < size(1, 2, 4, 0));
+        assert!(size(1, 2, 3, 4) <= size(1, 2, 3, 4));
     }
 }
