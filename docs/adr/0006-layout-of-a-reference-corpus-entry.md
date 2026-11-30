@@ -1,6 +1,6 @@
 # 0006. Layout of a reference corpus entry
 
-- **Status:** Accepted; amended by [0013](0013-run-configuration.md) (where the start command lives) and [0041](0041-run-several-services-together.md) (an entry of several services, each in a directory of its own and accepting every variant)
+- **Status:** Accepted; amended by [0013](0013-run-configuration.md) (where the start command lives), [0041](0041-run-several-services-together.md) (an entry of several services, each in a directory of its own and accepting every variant) and [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) (comparing a shrunk case with the minimal case in one order)
 - **Date:** 2026-10-26
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md), [0005](0005-manage-development-dependencies-with-devbox.md),
