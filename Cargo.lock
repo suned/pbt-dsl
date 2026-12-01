@@ -978,6 +978,7 @@ dependencies = [
  "pbt-http",
  "pbt-lambda-runtime",
  "pbt-runner",
+ "pbt-runtime",
  "serde_json",
 ]
 
@@ -993,6 +994,7 @@ name = "pbt-net"
 version = "0.1.0"
 dependencies = [
  "pbt-runner",
+ "pbt-runtime",
  "smoltcp",
 ]
 
@@ -1032,6 +1034,7 @@ dependencies = [
  "pbt-lambda",
  "pbt-net",
  "pbt-runner",
+ "pbt-runtime",
  "serde_json",
 ]
 

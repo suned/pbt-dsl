@@ -18,6 +18,7 @@ use pbt_agent_proto::{CONTROL_PORT, Change, FileEffect, Reply, Request, Version,
 pub use pbt_net::Endpoint;
 use pbt_net::{Mock, Network, Outbound};
 use pbt_runner::{Effect, FileChange};
+use pbt_runtime::timing;
 
 /// What every VM of one kind is booted from.
 #[derive(Debug, Clone)]
@@ -117,8 +118,10 @@ impl Vm {
     /// leaves it running, so that others can reach it before it is saved with `save_to` (ADR 0045).
     pub fn start(config: &VmConfig, start: &Start, endpoints: Vec<Endpoint>) -> io::Result<Vm> {
         let mut vm = Vm::launch(config, Vec::new(), endpoints, false, 0)?;
-        vm.control("start")?;
-        vm.wait_for_agent(Duration::from_secs(10))?;
+        timing::time("vm.start.boot", || {
+            vm.control("start")?;
+            vm.wait_for_agent(Duration::from_secs(10))
+        })?;
         vm.start_sut(config, start)?;
         Ok(vm)
     }
@@ -239,7 +242,8 @@ impl Vm {
 
     fn start_sut(&mut self, config: &VmConfig, start: &Start) -> io::Result<()> {
         let vm = self;
-        vm.prepare_root(config)?;
+        let _timer = timing::start("vm.start.sut");
+        timing::time("vm.start.sut: root", || vm.prepare_root(config))?;
         vm.trust(start)?;
         let ready_timeout_ms = start.ready_timeout.as_millis() as u64;
         let request = match &start.function {
@@ -260,7 +264,10 @@ impl Vm {
                 memory_limit: start.memory_limit,
             },
         };
-        match vm.agent().request(&request)? {
+        let spawned = timing::time("vm.start.sut: spawn until ready", || {
+            vm.agent().request(&request)
+        })?;
+        match spawned {
             Reply::Ready => {}
             Reply::Error { message } => {
                 return Err(io::Error::other(format!("{:?}: {message}", start.argv)));
@@ -285,14 +292,20 @@ impl Vm {
         // Virtualization.framework refuses to restore ("permission denied") while the screen is locked,
         // which no retry helps, and now and then when the Mac is short of memory, which a new driver
         // restores once some is free.
+        let _timer = timing::start("vm.restore");
         let mut attempts = 0;
         loop {
             attempts += 1;
             let mut vm = Vm::launch(config, mocks.clone(), endpoints.clone(), true, entry)?;
-            match vm.control(&format!("restore {}", state.display())) {
+            let restored = timing::time("vm.restore.restore", || {
+                vm.control(&format!("restore {}", state.display()))
+            });
+            match restored {
                 Ok(()) => {
-                    vm.control("resume")?;
-                    vm.wait_for_agent(Duration::from_secs(10))?;
+                    timing::time("vm.restore.resume", || vm.control("resume"))?;
+                    timing::time("vm.restore.agent", || {
+                        vm.wait_for_agent(Duration::from_secs(10))
+                    })?;
                     return Ok(vm);
                 }
                 Err(e) if screen_locked() => {
@@ -303,6 +316,7 @@ impl Vm {
                 }
                 Err(e) if attempts < RESTORE_ATTEMPTS => {
                     eprintln!("restore {}: {e}; trying again", state.display());
+                    let _retry = timing::start("vm.restore.retry");
                     drop(vm);
                     std::thread::sleep(
                         RESTORE_BACKOFF.min(Duration::from_millis(100) * (1 << attempts)),
@@ -328,18 +342,21 @@ impl Vm {
             std::process::id(),
             NEXT_VM.fetch_add(1, Ordering::SeqCst)
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        let network = Network::start(&dir.join("net"), mocks, endpoints)?;
+        let network = timing::time("vm.launch.network", || {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir)?;
+            Network::start(&dir.join("net"), mocks, endpoints)
+        })?;
         let writable = match &config.writable {
             Some(disk) if clone => {
                 // On APFS, `copy` clones the file, which copies nothing.
                 let copy = dir.join("disk");
-                std::fs::copy(disk, &copy)?;
+                timing::time("vm.launch.clone disk", || std::fs::copy(disk, &copy))?;
                 Some(copy)
             }
             other => other.clone(),
         };
+        let _driver = timing::start("vm.launch.driver");
         let mut command = Command::new(&config.vmm);
         command
             .arg("--kernel")
@@ -643,9 +660,13 @@ fn file_changes(before: &[FileEffect], after: &[FileEffect]) -> Vec<(String, Fil
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        timing::time("vm.drop.driver", || {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        });
+        timing::time("vm.drop.dir", || {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        });
     }
 }
 

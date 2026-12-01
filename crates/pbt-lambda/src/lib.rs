@@ -178,6 +178,7 @@ impl Function {
     pub fn invoke(&self, payload: &[u8]) -> Outcome {
         let mut slot = self.environment.lock().expect("environment");
         if slot.is_none() {
+            let _timer = pbt_runtime::timing::start("lambda.new environment");
             match self.new_environment_now() {
                 Ok(e) => *slot = Some(e),
                 Err(e) => return Outcome::Failed(e.to_string()),
@@ -186,7 +187,9 @@ impl Function {
         let environment = slot.as_mut().expect("an environment");
         let n = self.invocations.fetch_add(1, Ordering::SeqCst);
         let id = format!("00000000-0000-4000-8000-{n:012x}");
-        let outcome = environment.invoke(&id, payload, self.launch.timeout);
+        let outcome = pbt_runtime::timing::time("lambda.invoke", || {
+            environment.invoke(&id, payload, self.launch.timeout)
+        });
         if let Outcome::TimedOut(t) = outcome {
             self.timeouts.lock().expect("timeouts").push(t);
         }

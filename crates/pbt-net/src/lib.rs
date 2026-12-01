@@ -271,6 +271,9 @@ struct Forwarded {
     awaiting: bool,
     /// Whether bytes were read from either side in the last `pump`.
     moved: bool,
+    /// When it was opened, and when the guest's first bytes were passed to the host, for `PBT_TIMINGS`.
+    opened: StdInstant,
+    sent: Option<StdInstant>,
 }
 
 impl Forwarded {
@@ -291,6 +294,7 @@ impl Forwarded {
             match self.stream.write(&self.to_host) {
                 Ok(n) => {
                     self.to_host.drain(..n);
+                    self.sent.get_or_insert_with(StdInstant::now);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => self.host_closed = true,
@@ -306,6 +310,9 @@ impl Forwarded {
             match self.stream.read(&mut buf) {
                 Ok(0) => self.host_closed = true,
                 Ok(n) => {
+                    if let Some(sent) = self.sent.take() {
+                        pbt_runtime::timing::record("net.forwarded: host answers", sent.elapsed());
+                    }
                     self.to_guest.extend_from_slice(&buf[..n]);
                     self.awaiting = false;
                     self.moved = true;
@@ -533,6 +540,7 @@ fn run(
                     f.host_closed = true;
                 }
                 if socket.state() != tcp::State::Listen && f.pump(socket) {
+                    pbt_runtime::timing::record("net.forwarded: connection", f.opened.elapsed());
                     finished.push(handle);
                 } else if f.service && f.awaiting && !f.host_closed {
                     awaiting += 1;
@@ -612,6 +620,8 @@ fn forward(to: SocketAddr, service: bool) -> Option<Forwarded> {
         service,
         awaiting: false,
         moved: false,
+        opened: StdInstant::now(),
+        sent: None,
     })
 }
 

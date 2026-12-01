@@ -638,13 +638,21 @@ impl Infra {
     /// request is being handled, and the service has sent nothing new for a moment (ADR 0037). Whether it
     /// was done.
     pub fn settle(&self, deadline: Instant) -> bool {
+        let _timer = pbt_runtime::timing::start("wait.imitations");
         loop {
             let now = Instant::now();
             let mut wait = None;
+            // Why it waits, for `PBT_TIMINGS`.
+            let mut why = "wait.imitations: quiet";
             for (i, h) in self.hosts.iter().enumerate() {
                 let inner = h.shared.inner.lock().expect("imitation");
                 if inner.busy > 0 || !(inner.instance.idle() || self.consumed(i, inner.held.len()))
                 {
+                    why = if inner.busy > 0 {
+                        "wait.imitations: busy"
+                    } else {
+                        "wait.imitations: not idle"
+                    };
                     wait = Some(Duration::from_millis(2));
                     break;
                 }
@@ -659,7 +667,9 @@ impl Infra {
             if now >= deadline {
                 return false;
             }
-            thread::sleep(wait.min(deadline - now).max(Duration::from_millis(1)));
+            pbt_runtime::timing::time(why, || {
+                thread::sleep(wait.min(deadline - now).max(Duration::from_millis(1)))
+            });
         }
     }
 

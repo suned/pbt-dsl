@@ -571,6 +571,10 @@ fn run(entry: &Entry, mode: Mode, variant: &str, seed: u64, max_cases: usize) ->
         ),
         Err(payload) => std::panic::resume_unwind(payload),
     });
+    if let Some(timings) = pbt_runtime::timing::report() {
+        eprint!("[{variant}] seed {seed}: {timings}");
+        pbt_runtime::timing::reset();
+    }
     let ran = match &report.result {
         RunResult::Passed { cases } => *cases,
         RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => {
