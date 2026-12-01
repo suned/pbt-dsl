@@ -55,7 +55,9 @@ starting points, not recommendations.
   limited, not measured, so it has no such question. Noise also costs shrinking: `canvases`'
   `backtracking-name` takes 700 to 950 of its 1,000 shrink attempts when its VM runs alone, and once, with
   three VMs at a time (`devbox run test-vm`), ran out of them at two steps instead of one; it did again
-  while the host showed its screensaver, and reached its minimal case when rerun alone. A locked screen has
+  while the host showed its screensaver, and reached its minimal case when rerun alone. Of eight runs
+  alone on 2026-12-01, on master and on a branch, seven spent all 1,000 attempts and two stopped at two
+  steps, so its test holds it to a ratchet of two steps (ADR 0066). A locked screen has
   disturbed VM tests before. Suspected, not measured: macOS throttling background processes while the
   display sleeps (App Nap, timer coalescing), which the VM driver could opt out of by declaring a
   latency-critical activity, or the scripts by running under `caffeinate`. Other ways out, in order of

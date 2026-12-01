@@ -19,6 +19,8 @@ pub const MAX_STEPS: usize = 20;
 pub const THRESHOLD: &str = "Shrinking a threshold over a sum";
 #[allow(dead_code)]
 pub const ROUTED: &str = "Shrinking routed deliveries";
+#[allow(dead_code)]
+pub const NOISY_TIME: &str = "How noisy time is in a VM";
 
 /// A corpus entry, and how its test cases are written in its `expected.json`.
 pub struct Entry {
