@@ -989,6 +989,14 @@ fn serve(mut stream: impl Connection, secure: bool, reached: &Reached) -> io::Re
             inner.busy -= 1;
             shared.changed.notify_all();
             let (mut inner, handled) = invocations(reached, inner, id, handled);
+            // Once the test case is over, nothing will answer a held request or send on a session: its
+            // imitation has let go of those it held. Under the lock, so that one held just before is among
+            // them (`Drop for Infra`).
+            if matches!(handled, Handled::Held | Handled::Upgrade { .. })
+                && reached.stop.load(Ordering::SeqCst)
+            {
+                return Ok(());
+            }
             match handled {
                 Handled::Answer { answer, poll } => {
                     if !poll {
