@@ -271,7 +271,10 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
                 break 'improve;
             }
             let (outcome, record) = exec.run(candidate);
-            let lowered = lowered_choice(&best.drawn, candidate);
+            // Only when the run drew the lowered value: a test that behaves differently from run to run may
+            // fail the same way before it reaches that choice.
+            let lowered = lowered_choice(&best.drawn, candidate)
+                .filter(|&i| record.drawn.get(i) == Some(&candidate[i]));
             if let Outcome::Fail(v) = outcome
                 && v.same_failure(&violation)
                 && shortlex_lt(&record.drawn, &best.drawn)

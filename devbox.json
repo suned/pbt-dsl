@@ -19,7 +19,8 @@
     "firecracker": {
       "version":   "1.18.0",
       "platforms": ["aarch64-linux", "x86_64-linux"]
-    }
+    },
+    "gh": "latest"
   },
   "shell": {
     "scripts": {

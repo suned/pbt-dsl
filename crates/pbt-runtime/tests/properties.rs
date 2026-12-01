@@ -202,3 +202,32 @@ fn a_failure_at_a_noisy_threshold_steps_back_to_one_that_always_fails() {
     };
     assert!(f.choices[0] >= 100, "{:?}", f.choices);
 }
+
+/// A test whose failure comes earlier while it is shrunk, as a service's may when its timing varies from
+/// run to run: the candidate that lowers its last choice fails the same way before drawing that choice.
+/// Shrinking accepts the shorter case, and must not then look for the lowered choice in it.
+#[test]
+fn a_failure_that_ends_before_the_lowered_choice_is_accepted() {
+    let mut found: Option<(u64, u64)> = None;
+    let mut prefix_seen = 0;
+    let result = search::run(&config(0), |c| {
+        let (a, b) = (int_in(c, 0, 1000), int_in(c, 0, 1000));
+        if let Some(first) = found
+            && first == (a, b)
+        {
+            prefix_seen += 1;
+            // The first such candidate deletes the last choice; the next lowers it.
+            if prefix_seen >= 2 {
+                return fail("x");
+            }
+        }
+        let last = int_in(c, 0, 1000);
+        if found.is_none() && a > 0 && b > 0 && last > 0 {
+            found = Some((a, b));
+            return fail("x");
+        }
+        Outcome::Pass
+    });
+    let failure = failed(result).expect("caught");
+    assert_eq!(failure.choices.len(), 2, "{failure:?}");
+}

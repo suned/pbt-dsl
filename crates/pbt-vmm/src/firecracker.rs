@@ -507,7 +507,9 @@ fn proxy_one(client: UnixStream, uds: &Path) -> io::Result<()> {
 /// `OK <host port>`, or by closing the connection when nothing in the guest listens.
 fn connect(uds: &Path, port: u32) -> io::Result<UnixStream> {
     let mut stream = UnixStream::connect(uds)?;
-    writeln!(stream, "CONNECT {port}")?;
+    // In one write: Firecracker reads the command without waiting, and drops the connection when only
+    // part of it has arrived. `writeln!` may write it in pieces.
+    stream.write_all(format!("CONNECT {port}\n").as_bytes())?;
     // One byte at a time, so that nothing the guest sends after the answer is read here.
     let mut answer = Vec::new();
     let mut byte = [0];
