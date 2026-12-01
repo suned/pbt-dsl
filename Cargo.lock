@@ -993,6 +993,7 @@ dependencies = [
 name = "pbt-net"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pbt-runner",
  "pbt-runtime",
  "smoltcp",

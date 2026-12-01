@@ -178,6 +178,8 @@ pub struct Network {
     stop: Arc<AtomicBool>,
     /// Set to close every forwarded connection, and every one forwarded after.
     close: Arc<AtomicBool>,
+    /// Wakes the network thread, which otherwise waits for frames and host connections.
+    waker: UnixDatagram,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -201,7 +203,10 @@ impl Network {
     pub fn start(path: &Path, mocks: Vec<Mock>, endpoints: Vec<Endpoint>) -> io::Result<Network> {
         let _ = std::fs::remove_file(path);
         let socket = UnixDatagram::bind(path)?;
-        socket.set_read_timeout(Some(Duration::from_millis(2)))?;
+        socket.set_nonblocking(true)?;
+        let (waker, woken) = UnixDatagram::pair()?;
+        woken.set_nonblocking(true)?;
+        waker.set_nonblocking(true)?;
         let peer = PathBuf::from(format!("{}.vmm", path.display()));
         let log = Arc::new(Mutex::new(Log::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -213,6 +218,7 @@ impl Network {
                 stop: stop.clone(),
                 close: close.clone(),
                 adopt: adopt.clone(),
+                woken,
             };
             thread::spawn(move || run(socket, peer, mocks, endpoints, shared))
         };
@@ -221,8 +227,14 @@ impl Network {
             adopt,
             stop,
             close,
+            waker,
             thread: Some(thread),
         })
+    }
+
+    /// Wakes the network thread, to act on what was just asked of it.
+    fn wake(&self) {
+        let _ = self.waker.send(&[0]);
     }
 
     /// Closes every forwarded connection from the host's side, as a server or a load balancer closes an
@@ -231,6 +243,7 @@ impl Network {
     /// in the saved state whose other end belongs to this run (ADR 0045).
     pub fn close_forwarded(&self, timeout: Duration) -> bool {
         self.close.store(true, Ordering::SeqCst);
+        self.wake();
         let start = StdInstant::now();
         loop {
             if self.log.lock().expect("network log").forwarded == 0 {
@@ -255,6 +268,7 @@ impl Network {
     /// connection makes the guest acknowledge it (RFC 5961), which gives the sequence numbers to go on with.
     pub fn adopt(&self, held: Vec<Held>) {
         self.adopt.lock().expect("adopt").extend(held);
+        self.wake();
     }
 
     /// The outbound connection attempts so far, in order, each recorded once.
@@ -278,6 +292,7 @@ impl Network {
 impl Drop for Network {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -392,7 +407,7 @@ impl Forwarded {
             let _ = self.stream.shutdown(std::net::Shutdown::Write);
         }
         let mut buf = [0; 16384];
-        while !self.host_closed && self.to_guest.len() < 65536 {
+        while !self.host_closed && self.to_guest.len() < FORWARD_BUFFER {
             match self.stream.read(&mut buf) {
                 Ok(0) => self.host_closed = true,
                 Ok(n) => {
@@ -482,6 +497,8 @@ struct Shared {
     stop: Arc<AtomicBool>,
     close: Arc<AtomicBool>,
     adopt: Arc<Mutex<Vec<Held>>>,
+    /// Readable when the thread is woken (`Network::wake`).
+    woken: UnixDatagram,
 }
 
 fn run(
@@ -496,6 +513,7 @@ fn run(
         stop,
         close,
         adopt,
+        woken,
     } = shared;
     let mut device = Frames {
         socket,
@@ -542,6 +560,15 @@ fn run(
     let mut adopted: Vec<Adopted> = Vec::new();
 
     while !stop.load(Ordering::SeqCst) {
+        wait_ready(
+            &device,
+            &woken,
+            &accepted,
+            &adopted,
+            &mut iface,
+            &sockets,
+            now(),
+        );
         adopted.extend(
             std::mem::take(&mut *adopt.lock().expect("adopt"))
                 .into_iter()
@@ -735,6 +762,68 @@ fn run(
         iface.poll(now(), &mut device, &mut sockets);
     }
 }
+
+/// Waits until there is something to do: a frame from the guest, bytes from the host on a connection the
+/// gateway passes on (or room to write what waits for it), a wake-up, or the stack's next timer. Nothing is
+/// polled, so that what arrives is passed on at once.
+fn wait_ready(
+    device: &Frames,
+    woken: &UnixDatagram,
+    accepted: &HashMap<SocketHandle, Accepted>,
+    adopted: &[Adopted],
+    iface: &mut Interface,
+    sockets: &SocketSet,
+    now: Instant,
+) {
+    use std::os::fd::AsRawFd;
+    let ready = |fd: i32, events: i16| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let mut fds = vec![
+        ready(device.socket.as_raw_fd(), libc::POLLIN),
+        ready(woken.as_raw_fd(), libc::POLLIN),
+    ];
+    let mut host = |stream: &TcpStream, reading: bool, writing: bool| {
+        let events =
+            if reading { libc::POLLIN } else { 0 } | if writing { libc::POLLOUT } else { 0 };
+        if events != 0 {
+            fds.push(ready(stream.as_raw_fd(), events));
+        }
+    };
+    for conn in accepted.values() {
+        if let Serve::Forward(f) = &conn.serve {
+            host(
+                &f.stream,
+                !f.host_closed && f.to_guest.len() < FORWARD_BUFFER,
+                !f.to_host.is_empty(),
+            );
+        }
+    }
+    for a in adopted {
+        if let Some(stream) = &a.stream {
+            host(stream, !a.host_closed, !a.to_host.is_empty());
+        }
+    }
+    // At most this long, so that a missed wake-up costs no more.
+    let mut timeout = Duration::from_millis(100);
+    if let Some(d) = iface.poll_delay(now, sockets) {
+        timeout = timeout.min(Duration::from_micros(d.total_micros()));
+    }
+    if adopted.iter().any(|a| a.stream.is_none() && !a.done) {
+        timeout = timeout.min(Duration::from_millis(10));
+    }
+    // `poll` counts in milliseconds; rounding up keeps a timer just short of one from spinning.
+    let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    // SAFETY: `fds` is a valid array of `pollfd` of the length given, alive for the call.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    let mut drained = [0; 64];
+    while woken.recv(&mut drained).is_ok() {}
+}
+
+/// How much a forwarded connection reads from the host ahead of what the guest has taken.
+const FORWARD_BUFFER: usize = 65536;
 
 /// A connection of an earlier network taken over (ADR 0067), whose TCP this network speaks itself:
 /// smoltcp cannot adopt an established connection. The link to the guest loses nothing, so a segment is
