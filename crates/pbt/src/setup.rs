@@ -561,11 +561,29 @@ fn vms<'a>(
     for service in &services {
         eprintln!("{}: starting the service and saving the VM", service.name);
     }
+    // The imitated dependencies do not run yet. A connection the service opens to one while it starts is
+    // accepted and held without an answer, and answered by the test case's imitation once the VM is
+    // restored, rather than refused, which would leave the service backing off in every test case
+    // (ADR 0067).
+    let mut saving_endpoints = run_endpoints.clone();
+    for d in spec.dependencies().iter().filter(|d| d.live.is_none()) {
+        let held = |host: String| pbt_vm::Endpoint {
+            host,
+            port: d.port,
+            server: None,
+            forward: None,
+            service: false,
+        };
+        saving_endpoints.push(held(d.host.clone()));
+        for r in pbt_dsl::entry_points(d) {
+            saving_endpoints.push(held(format!("{}.{}", entry_label(&r), d.host)));
+        }
+    }
     let live: Vec<std::io::Result<pbt_vm::Vm>> = std::thread::scope(|scope| {
         let handles: Vec<_> = prepared
             .iter()
             .map(|(start, saved)| {
-                let endpoints = run_endpoints.clone();
+                let endpoints = saving_endpoints.clone();
                 scope.spawn(move || pbt_vm::Vm::start(&saved.config, start, endpoints))
             })
             .collect();

@@ -142,6 +142,15 @@ impl Vm {
         self.agent = None;
         std::thread::sleep(Duration::from_millis(50));
         self.pause()?;
+        // The connections held open without an answer, which the network of a restored VM takes over and
+        // answers (ADR 0067).
+        let held: String = self
+            .network
+            .held()
+            .iter()
+            .map(|h| h.to_line() + "\n")
+            .collect();
+        std::fs::write(held_path(state), held)?;
         let saved = self.save(state);
         drop(self);
         // The VM is gone, but what it wrote may still be in the host's cache. A clone must see it.
@@ -303,6 +312,7 @@ impl Vm {
             match restored {
                 Ok(()) => {
                     timing::time("vm.restore.resume", || vm.control("resume"))?;
+                    vm.network.adopt(read_held(state));
                     timing::time("vm.restore.agent", || {
                         vm.wait_for_agent(Duration::from_secs(10))
                     })?;
@@ -888,6 +898,20 @@ fn expect_done(reply: Reply) -> io::Result<()> {
         Reply::Done => Ok(()),
         other => Err(io::Error::other(format!("{other:?}"))),
     }
+}
+
+/// Where the connections a saved VM held open are listed, next to its state (ADR 0067).
+fn held_path(state: &Path) -> PathBuf {
+    state.with_extension("held")
+}
+
+/// The connections the VM saved at `state` held open; none if they were not listed.
+fn read_held(state: &Path) -> Vec<pbt_net::Held> {
+    std::fs::read_to_string(held_path(state))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(pbt_net::Held::from_line)
+        .collect()
 }
 
 #[cfg(test)]

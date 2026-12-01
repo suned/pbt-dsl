@@ -39,6 +39,9 @@ use smoltcp::wire::{
 /// The host's address on the guest network, the guest's default gateway and its name server.
 pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 
+/// The gateway's MAC address.
+const GATEWAY_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
+
 /// The port the gateway answers name lookups on.
 const DNS_PORT: u16 = 53;
 
@@ -109,9 +112,69 @@ pub struct Connection {
     pub complete: Option<StdInstant>,
 }
 
+/// A connection the gateway accepted and holds open without answering (ADR 0067): what a restored guest
+/// still waits on, and what the network that takes it over needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub guest_mac: [u8; 6],
+    pub guest: SocketAddrV4,
+    pub destination: SocketAddrV4,
+    /// The host the guest looked up for the destination.
+    pub host: String,
+    /// What the guest sent on it.
+    pub request: Vec<u8>,
+}
+
+impl Held {
+    /// One line: the guest's MAC address, its address, the destination, the host, and the request in hex.
+    pub fn to_line(&self) -> String {
+        let hex = |bytes: &[u8], sep: &str| {
+            bytes
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+        format!(
+            "{} {} {} {} {}",
+            hex(&self.guest_mac, ":"),
+            self.guest,
+            self.destination,
+            self.host,
+            hex(&self.request, "")
+        )
+    }
+
+    pub fn from_line(line: &str) -> Option<Held> {
+        let mut parts = line.split(' ');
+        let mac: Vec<u8> = parts
+            .next()?
+            .split(':')
+            .map(|b| u8::from_str_radix(b, 16).ok())
+            .collect::<Option<_>>()?;
+        let guest = parts.next()?.parse().ok()?;
+        let destination = parts.next()?.parse().ok()?;
+        let host = parts.next()?.to_string();
+        let hex = parts.next().unwrap_or("");
+        let request = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect::<Option<_>>()?;
+        Some(Held {
+            guest_mac: mac.try_into().ok()?,
+            guest,
+            destination,
+            host,
+            request,
+        })
+    }
+}
+
 /// The network of one VM. Dropping it stops the network thread.
 pub struct Network {
     log: Arc<Mutex<Log>>,
+    /// Connections of an earlier network to take over (`Network::adopt`).
+    adopt: Arc<Mutex<Vec<Held>>>,
     stop: Arc<AtomicBool>,
     /// Set to close every forwarded connection, and every one forwarded after.
     close: Arc<AtomicBool>,
@@ -128,6 +191,8 @@ struct Log {
     service_traffic: Option<StdInstant>,
     /// How many forwarded connections are open.
     forwarded: usize,
+    /// The connections accepted and not answered that are open.
+    held: Vec<Held>,
 }
 
 impl Network {
@@ -141,12 +206,19 @@ impl Network {
         let log = Arc::new(Mutex::new(Log::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let close = Arc::new(AtomicBool::new(false));
+        let adopt = Arc::new(Mutex::new(Vec::new()));
         let thread = {
-            let (log, stop, close) = (log.clone(), stop.clone(), close.clone());
-            thread::spawn(move || run(socket, peer, mocks, endpoints, log, stop, close))
+            let shared = Shared {
+                log: log.clone(),
+                stop: stop.clone(),
+                close: close.clone(),
+                adopt: adopt.clone(),
+            };
+            thread::spawn(move || run(socket, peer, mocks, endpoints, shared))
         };
         Ok(Network {
             log,
+            adopt,
             stop,
             close,
             thread: Some(thread),
@@ -169,6 +241,20 @@ impl Network {
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The connections the gateway accepted and holds open without answering: those to an endpoint with
+    /// neither a server nor a forward.
+    pub fn held(&self) -> Vec<Held> {
+        self.log.lock().expect("network log").held.clone()
+    }
+
+    /// Takes over connections a guest opened on another network, such as the one of the VM it was restored
+    /// from, and answers what it sent on them (ADR 0067): each is forwarded to this network's endpoint for
+    /// its host, with what the guest sent before, as if it had been opened here. A SYN on an established
+    /// connection makes the guest acknowledge it (RFC 5961), which gives the sequence numbers to go on with.
+    pub fn adopt(&self, held: Vec<Held>) {
+        self.adopt.lock().expect("adopt").extend(held);
     }
 
     /// The outbound connection attempts so far, in order, each recorded once.
@@ -337,6 +423,8 @@ impl Forwarded {
 /// A connection the gateway accepted, from listen to close.
 struct Accepted {
     serve: Serve,
+    /// The guest's side of it.
+    guest: Option<Held>,
     destination: SocketAddrV4,
     /// The connection's entry in the log.
     entry: usize,
@@ -388,15 +476,27 @@ impl Names {
     }
 }
 
+/// What the network thread shares with its `Network`.
+struct Shared {
+    log: Arc<Mutex<Log>>,
+    stop: Arc<AtomicBool>,
+    close: Arc<AtomicBool>,
+    adopt: Arc<Mutex<Vec<Held>>>,
+}
+
 fn run(
     socket: UnixDatagram,
     peer: PathBuf,
     mocks: Vec<Mock>,
     endpoints: Vec<Endpoint>,
-    log: Arc<Mutex<Log>>,
-    stop: Arc<AtomicBool>,
-    close: Arc<AtomicBool>,
+    shared: Shared,
 ) {
+    let Shared {
+        log,
+        stop,
+        close,
+        adopt,
+    } = shared;
     let mut device = Frames {
         socket,
         peer,
@@ -405,9 +505,7 @@ fn run(
     let start = StdInstant::now();
     let now = || Instant::from_micros(start.elapsed().as_micros() as i64);
 
-    let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
-        0x02, 0, 0, 0, 0, 0x02,
-    ])));
+    let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
     config.random_seed = 0x5eed;
     let mut iface = Interface::new(config, &mut device, now());
     iface.update_ip_addrs(|addrs| {
@@ -440,10 +538,25 @@ fn run(
     let mut accepted: HashMap<SocketHandle, Accepted> = HashMap::new();
     let mut seen: HashSet<(u16, Outbound)> = HashSet::new();
     let mut buf = vec![0; 65536];
+    // Connections of an earlier network taken over (ADR 0067).
+    let mut adopted: Vec<Adopted> = Vec::new();
 
     while !stop.load(Ordering::SeqCst) {
+        adopted.extend(
+            std::mem::take(&mut *adopt.lock().expect("adopt"))
+                .into_iter()
+                .map(Adopted::new),
+        );
+        for a in &mut adopted {
+            a.probe(&device);
+        }
         while let Ok(n) = device.socket.recv(&mut buf) {
             let frame = buf[..n].to_vec();
+            // A segment of a connection taken over is not the stack's, which would reset it.
+            if let Some(a) = adopted.iter_mut().find(|a| a.owns(&frame)) {
+                a.receive(&frame, &device, &endpoints);
+                continue;
+            }
             if let Some((source_port, outbound)) = outbound_of(&frame)
                 && outbound.destination != SocketAddrV4::new(GATEWAY, DNS_PORT)
                 && seen.insert((source_port, outbound))
@@ -502,6 +615,7 @@ fn run(
                             handle,
                             Accepted {
                                 serve,
+                                guest: guest_of(&frame, dest, &host),
                                 destination: dest,
                                 entry,
                                 read: Vec::new(),
@@ -597,12 +711,294 @@ fn run(
                 .values()
                 .filter(|c| matches!(c.serve, Serve::Forward(_)))
                 .count();
+            log.held = accepted
+                .iter()
+                .filter(|&(&handle, c)| {
+                    matches!(c.serve, Serve::Bytes)
+                        && !c.done
+                        && sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established
+                })
+                .filter_map(|(_, c)| {
+                    let mut held = c.guest.clone()?;
+                    held.request = c.read.clone();
+                    Some(held)
+                })
+                .collect();
             if service_moved {
                 log.service_traffic = Some(StdInstant::now());
             }
         }
+        for a in &mut adopted {
+            a.pump(&device);
+        }
+        adopted.retain(|a| !a.done);
         iface.poll(now(), &mut device, &mut sockets);
     }
+}
+
+/// A connection of an earlier network taken over (ADR 0067), whose TCP this network speaks itself:
+/// smoltcp cannot adopt an established connection. The link to the guest loses nothing, so a segment is
+/// sent once, and the guest's arrive in order.
+struct Adopted {
+    held: Held,
+    /// When the guest was last sent a SYN to acknowledge, until it has.
+    probed: Option<StdInstant>,
+    /// The connection to the endpoint, once the guest has acknowledged.
+    stream: Option<TcpStream>,
+    /// The next sequence number to send, and the next expected from the guest.
+    ours: u32,
+    theirs: u32,
+    to_host: Vec<u8>,
+    to_guest: Vec<u8>,
+    host_closed: bool,
+    guest_closed: bool,
+    fin_sent: bool,
+    done: bool,
+}
+
+impl Adopted {
+    fn new(held: Held) -> Adopted {
+        Adopted {
+            to_host: held.request.clone(),
+            held,
+            probed: None,
+            stream: None,
+            ours: 0,
+            theirs: 0,
+            to_guest: Vec::new(),
+            host_closed: false,
+            guest_closed: false,
+            fin_sent: false,
+            done: false,
+        }
+    }
+
+    /// Asks the guest to acknowledge the connection, every 10 ms until it has.
+    fn probe(&mut self, device: &Frames) {
+        if self.stream.is_some() || self.done {
+            return;
+        }
+        if self
+            .probed
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(10))
+        {
+            return;
+        }
+        self.probed = Some(StdInstant::now());
+        self.send(device, Flags::Syn, &[]);
+    }
+
+    /// Whether `frame` is the guest's, on this connection.
+    fn owns(&self, frame: &[u8]) -> bool {
+        !self.done
+            && tcp_of(frame).is_some_and(|(guest, destination, _)| {
+                guest == self.held.guest && destination == self.held.destination
+            })
+    }
+
+    fn receive(&mut self, frame: &[u8], device: &Frames, endpoints: &[Endpoint]) {
+        let Some((_, _, tcp)) = tcp_of(frame) else {
+            return;
+        };
+        if tcp.rst {
+            self.close();
+            return;
+        }
+        if self.stream.is_none() {
+            // The acknowledgement of the SYN: where each side is.
+            if !tcp.ack || tcp.syn {
+                return;
+            }
+            self.ours = tcp.ack_number;
+            self.theirs = tcp.seq;
+            // A connection on which the guest sent nothing is reset, as an idle one is (ADR 0045).
+            if self.held.request.is_empty() {
+                self.send(device, Flags::Rst, &[]);
+                self.close();
+                return;
+            }
+            let to = endpoints
+                .iter()
+                .find(|e| e.host == self.held.host && e.port == self.held.destination.port())
+                .and_then(|e| e.forward);
+            match to.and_then(|to| forward(to, false)) {
+                Some(f) => self.stream = Some(f.stream),
+                None => {
+                    self.send(device, Flags::Rst, &[]);
+                    self.close();
+                }
+            }
+            return;
+        }
+        let mut acknowledge = false;
+        if tcp.seq == self.theirs && !tcp.payload.is_empty() {
+            self.to_host.extend_from_slice(&tcp.payload);
+            self.theirs = self.theirs.wrapping_add(tcp.payload.len() as u32);
+            acknowledge = true;
+        }
+        if tcp.fin && !self.guest_closed {
+            self.theirs = self.theirs.wrapping_add(1);
+            self.guest_closed = true;
+            acknowledge = true;
+        }
+        if acknowledge {
+            self.send(device, Flags::Ack, &[]);
+        }
+    }
+
+    /// Passes on what each side has sent, and closes once both have.
+    fn pump(&mut self, device: &Frames) {
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        if !self.to_host.is_empty() {
+            match stream.write(&self.to_host) {
+                Ok(n) => {
+                    self.to_host.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => self.host_closed = true,
+            }
+        }
+        if self.guest_closed && self.to_host.is_empty() {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        let mut buf = [0; 16384];
+        while !self.host_closed {
+            match stream.read(&mut buf) {
+                Ok(0) => self.host_closed = true,
+                Ok(n) => self.to_guest.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => self.host_closed = true,
+            }
+        }
+        while !self.to_guest.is_empty() {
+            let n = self.to_guest.len().min(1400);
+            let chunk: Vec<u8> = self.to_guest.drain(..n).collect();
+            self.send(device, Flags::Psh, &chunk);
+            self.ours = self.ours.wrapping_add(n as u32);
+        }
+        if self.host_closed && !self.fin_sent {
+            self.send(device, Flags::Fin, &[]);
+            self.ours = self.ours.wrapping_add(1);
+            self.fin_sent = true;
+        }
+        if self.fin_sent && self.guest_closed {
+            self.close();
+        }
+    }
+
+    fn close(&mut self) {
+        self.stream = None;
+        self.done = true;
+    }
+
+    fn send(&self, device: &Frames, flags: Flags, payload: &[u8]) {
+        let frame = segment(&self.held, flags, self.ours, self.theirs, payload);
+        let _ = device.socket.send_to(&frame, &device.peer);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flags {
+    /// A SYN, for the guest to acknowledge.
+    Syn,
+    Ack,
+    /// Data, acknowledging the guest's.
+    Psh,
+    Fin,
+    Rst,
+}
+
+/// A TCP segment, as far as an adopted connection reads it.
+struct Segment {
+    seq: u32,
+    ack_number: u32,
+    syn: bool,
+    ack: bool,
+    fin: bool,
+    rst: bool,
+    payload: Vec<u8>,
+}
+
+/// The source, destination and segment of a TCP frame.
+fn tcp_of(frame: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, Segment)> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    if ip.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    Some((
+        SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
+        SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
+        Segment {
+            seq: tcp.seq_number().0 as u32,
+            ack_number: tcp.ack_number().0 as u32,
+            syn: tcp.syn(),
+            ack: tcp.ack(),
+            fin: tcp.fin(),
+            rst: tcp.rst(),
+            payload: tcp.payload().to_vec(),
+        },
+    ))
+}
+
+/// The guest's side of the connection `frame`, a SYN to `destination`, opens.
+fn guest_of(frame: &[u8], destination: SocketAddrV4, host: &str) -> Option<Held> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    let (guest, _, _) = tcp_of(frame)?;
+    Some(Held {
+        guest_mac: eth.src_addr().0,
+        guest,
+        destination,
+        host: host.to_string(),
+        request: Vec::new(),
+    })
+}
+
+/// A segment from `held`'s destination to the guest.
+fn segment(held: &Held, flags: Flags, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+    const ETH: usize = 14;
+    const IP: usize = 20;
+    const TCP: usize = 20;
+    let mut frame = vec![0; ETH + IP + TCP + payload.len()];
+    let mut eth = EthernetFrame::new_unchecked(&mut frame[..]);
+    eth.set_dst_addr(EthernetAddress(held.guest_mac));
+    eth.set_src_addr(EthernetAddress(GATEWAY_MAC));
+    eth.set_ethertype(EthernetProtocol::Ipv4);
+    let (src, dst) = (*held.destination.ip(), *held.guest.ip());
+    let mut ip = Ipv4Packet::new_unchecked(&mut frame[ETH..]);
+    ip.set_version(4);
+    ip.set_header_len(IP as u8);
+    ip.set_total_len((IP + TCP + payload.len()) as u16);
+    ip.set_hop_limit(64);
+    ip.set_next_header(IpProtocol::Tcp);
+    ip.set_src_addr(src);
+    ip.set_dst_addr(dst);
+    ip.fill_checksum();
+    let mut tcp = TcpPacket::new_unchecked(&mut frame[ETH + IP..]);
+    tcp.set_src_port(held.destination.port());
+    tcp.set_dst_port(held.guest.port());
+    tcp.set_header_len(TCP as u8);
+    tcp.set_window_len(65535);
+    tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(seq as i32));
+    match flags {
+        Flags::Syn => tcp.set_syn(true),
+        Flags::Rst => tcp.set_rst(true),
+        Flags::Ack | Flags::Psh | Flags::Fin => {
+            tcp.set_ack(true);
+            tcp.set_ack_number(smoltcp::wire::TcpSeqNumber(ack as i32));
+            tcp.set_psh(flags == Flags::Psh);
+            tcp.set_fin(flags == Flags::Fin);
+        }
+    }
+    tcp.payload_mut().copy_from_slice(payload);
+    tcp.fill_checksum(&src.into(), &dst.into());
+    frame
 }
 
 /// A connection to `to` on the host, to forward a guest's connection to; `None` when nothing listens there,
@@ -705,6 +1101,23 @@ fn outbound_of(frame: &[u8]) -> Option<(u16, Outbound)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_connection_is_read_back_as_written() {
+        let held = Held {
+            guest_mac: [2, 0, 0, 0, 0, 15],
+            guest: "10.0.2.15:33414".parse().unwrap(),
+            destination: "198.19.77.228:80".parse().unwrap(),
+            host: "sqs.test".into(),
+            request: b"POST / HTTP/1.1\r\n\r\n\x00\xff".to_vec(),
+        };
+        assert_eq!(Held::from_line(&held.to_line()), Some(held.clone()));
+        let empty = Held {
+            request: Vec::new(),
+            ..held
+        };
+        assert_eq!(Held::from_line(&empty.to_line()), Some(empty));
+    }
 
     #[test]
     fn answers_a_lookup_with_an_address_per_name() {
