@@ -141,14 +141,25 @@ impl Vm {
         // restored guest would otherwise start with a vsock connection whose host side no longer exists.
         self.agent = None;
         std::thread::sleep(Duration::from_millis(50));
+        // A request the guest is still writing on a held connection is waited for. One still being written
+        // after that is not kept, so that the restored guest's connection is reset rather than half a
+        // request answered (ADR 0067).
+        let complete = self
+            .network
+            .wait_held_quiet(Duration::from_millis(50), Duration::from_secs(1));
         self.pause()?;
         // The connections held open without an answer, which the network of a restored VM takes over and
         // answers (ADR 0067).
         let held: String = self
             .network
             .held()
-            .iter()
-            .map(|h| h.to_line() + "\n")
+            .into_iter()
+            .map(|mut h| {
+                if !complete {
+                    h.request.clear();
+                }
+                h.to_line() + "\n"
+            })
             .collect();
         std::fs::write(held_path(state), held)?;
         let saved = self.save(state);

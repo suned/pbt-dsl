@@ -23,7 +23,9 @@ starting points, not recommendations.
   the service started left its SDK backing off in every restore, for over a second per test case in the
   loyalty entry, until
   [ADR 0067](adr/0067-answer-a-request-open-at-the-save-once-the-vm-is-restored.md) answered such a
-  request instead.
+  request instead. It covers only imitated dependencies: no corpus service was waiting on another service
+  or a run dependency when it was saved (measured on 2026-12-01), so the connections closed before a save
+  were idle ones, which clients open again without backing off.
 - **Host platforms.** Linux-only isolation with a VM on macOS, or native support on several platforms. ADR 0007
   proposes native support: Firecracker on Linux, Virtualization.framework on macOS.
 - **Local images.** How to test an image that is not in a registry (an OCI layout directory, or a local

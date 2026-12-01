@@ -121,12 +121,16 @@ pub struct Held {
     pub destination: SocketAddrV4,
     /// The host the guest looked up for the destination.
     pub host: String,
+    /// The window scale the guest offered in its SYN, which applies to the windows it advertises: the
+    /// gateway accepts every one offered.
+    pub window_shift: Option<u8>,
     /// What the guest sent on it.
     pub request: Vec<u8>,
 }
 
 impl Held {
-    /// One line: the guest's MAC address, its address, the destination, the host, and the request in hex.
+    /// One line: the guest's MAC address, its address, the destination, the host, the window scale (`-` for
+    /// none), and the request in hex.
     pub fn to_line(&self) -> String {
         let hex = |bytes: &[u8], sep: &str| {
             bytes
@@ -136,11 +140,12 @@ impl Held {
                 .join(sep)
         };
         format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} {}",
             hex(&self.guest_mac, ":"),
             self.guest,
             self.destination,
             self.host,
+            self.window_shift.map_or("-".to_string(), |s| s.to_string()),
             hex(&self.request, "")
         )
     }
@@ -155,6 +160,10 @@ impl Held {
         let guest = parts.next()?.parse().ok()?;
         let destination = parts.next()?.parse().ok()?;
         let host = parts.next()?.to_string();
+        let window_shift = match parts.next()? {
+            "-" => None,
+            shift => Some(shift.parse().ok()?),
+        };
         let hex = parts.next().unwrap_or("");
         let request = (0..hex.len())
             .step_by(2)
@@ -165,6 +174,7 @@ impl Held {
             guest,
             destination,
             host,
+            window_shift,
             request,
         })
     }
@@ -193,8 +203,9 @@ struct Log {
     service_traffic: Option<StdInstant>,
     /// How many forwarded connections are open.
     forwarded: usize,
-    /// The connections accepted and not answered that are open.
+    /// The connections accepted and not answered that are open, and when bytes were last read on any.
     held: Vec<Held>,
+    held_read: Option<StdInstant>,
 }
 
 impl Network {
@@ -260,6 +271,22 @@ impl Network {
     /// neither a server nor a forward.
     pub fn held(&self) -> Vec<Held> {
         self.log.lock().expect("network log").held.clone()
+    }
+
+    /// Waits until nothing has been read on a held connection for `quiet`, so that a request the guest
+    /// was writing is complete, or until `timeout` has passed. Whether it was quiet.
+    pub fn wait_held_quiet(&self, quiet: Duration, timeout: Duration) -> bool {
+        let start = StdInstant::now();
+        loop {
+            let read = self.log.lock().expect("network log").held_read;
+            if read.is_none_or(|t| t.elapsed() >= quiet) {
+                return true;
+            }
+            if start.elapsed() > timeout {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Takes over connections a guest opened on another network, such as the one of the VM it was restored
@@ -444,6 +471,8 @@ struct Accepted {
     /// The connection's entry in the log.
     entry: usize,
     read: Vec<u8>,
+    /// When bytes were last read on it.
+    last_read: Option<StdInstant>,
     done: bool,
 }
 
@@ -646,6 +675,7 @@ fn run(
                                 destination: dest,
                                 entry,
                                 read: Vec::new(),
+                                last_read: None,
                                 done: false,
                             },
                         );
@@ -692,6 +722,9 @@ fn run(
             while socket.can_recv() {
                 let _ = socket.recv(|data| {
                     conn.read.extend_from_slice(data);
+                    if !data.is_empty() {
+                        conn.last_read = Some(StdInstant::now());
+                    }
                     (data.len(), ())
                 });
             }
@@ -738,14 +771,19 @@ fn run(
                 .values()
                 .filter(|c| matches!(c.serve, Serve::Forward(_)))
                 .count();
-            log.held = accepted
+            let held: Vec<&Accepted> = accepted
                 .iter()
                 .filter(|&(&handle, c)| {
                     matches!(c.serve, Serve::Bytes)
                         && !c.done
                         && sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established
                 })
-                .filter_map(|(_, c)| {
+                .map(|(_, c)| c)
+                .collect();
+            log.held_read = held.iter().filter_map(|c| c.last_read).max();
+            log.held = held
+                .iter()
+                .filter_map(|c| {
                     let mut held = c.guest.clone()?;
                     held.request = c.read.clone();
                     Some(held)
@@ -814,6 +852,9 @@ fn wait_ready(
     if adopted.iter().any(|a| a.stream.is_none() && !a.done) {
         timeout = timeout.min(Duration::from_millis(10));
     }
+    for a in adopted.iter().filter(|a| a.waits_for_guest()) {
+        timeout = timeout.min(RESEND_AFTER.saturating_sub(a.progress.elapsed()));
+    }
     // `poll` counts in milliseconds; rounding up keeps a timer just short of one from spinning.
     let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
     // SAFETY: `fds` is a valid array of `pollfd` of the length given, alive for the call.
@@ -826,8 +867,8 @@ fn wait_ready(
 const FORWARD_BUFFER: usize = 65536;
 
 /// A connection of an earlier network taken over (ADR 0067), whose TCP this network speaks itself:
-/// smoltcp cannot adopt an established connection. The link to the guest loses nothing, so a segment is
-/// sent once, and the guest's arrive in order.
+/// smoltcp cannot adopt an established connection. It sends no more than the guest's window allows, and
+/// sends again from the last byte acknowledged when nothing has been acknowledged for a while.
 struct Adopted {
     held: Held,
     /// When the guest was last sent a SYN to acknowledge, until it has.
@@ -837,6 +878,13 @@ struct Adopted {
     /// The next sequence number to send, and the next expected from the guest.
     ours: u32,
     theirs: u32,
+    /// The first sequence number the guest has not acknowledged, and how much it will take from there.
+    acked: u32,
+    window: u32,
+    /// The bytes sent from `acked` on, until they are acknowledged.
+    unacked: Vec<u8>,
+    /// When the guest last acknowledged something new, or what was unacknowledged was last sent again.
+    progress: StdInstant,
     to_host: Vec<u8>,
     to_guest: Vec<u8>,
     host_closed: bool,
@@ -844,6 +892,12 @@ struct Adopted {
     fin_sent: bool,
     done: bool,
 }
+
+/// How long the guest may leave sent bytes unacknowledged before they are sent again.
+const RESEND_AFTER: Duration = Duration::from_millis(200);
+
+/// The most a segment to the guest carries.
+const SEGMENT: usize = 1400;
 
 impl Adopted {
     fn new(held: Held) -> Adopted {
@@ -854,6 +908,10 @@ impl Adopted {
             stream: None,
             ours: 0,
             theirs: 0,
+            acked: 0,
+            window: 0,
+            unacked: Vec::new(),
+            progress: StdInstant::now(),
             to_guest: Vec::new(),
             host_closed: false,
             guest_closed: false,
@@ -874,7 +932,7 @@ impl Adopted {
             return;
         }
         self.probed = Some(StdInstant::now());
-        self.send(device, Flags::Syn, &[]);
+        self.send(device, Flags::Syn, self.ours, &[]);
     }
 
     /// Whether `frame` is the guest's, on this connection.
@@ -883,6 +941,11 @@ impl Adopted {
             && tcp_of(frame).is_some_and(|(guest, destination, _)| {
                 guest == self.held.guest && destination == self.held.destination
             })
+    }
+
+    /// Whether something sent waits for the guest's acknowledgement, so that it may need sending again.
+    fn waits_for_guest(&self) -> bool {
+        self.stream.is_some() && self.acked != self.ours
     }
 
     fn receive(&mut self, frame: &[u8], device: &Frames, endpoints: &[Endpoint]) {
@@ -899,10 +962,12 @@ impl Adopted {
                 return;
             }
             self.ours = tcp.ack_number;
+            self.acked = tcp.ack_number;
             self.theirs = tcp.seq;
+            self.window = self.advertised(&tcp);
             // A connection on which the guest sent nothing is reset, as an idle one is (ADR 0045).
             if self.held.request.is_empty() {
-                self.send(device, Flags::Rst, &[]);
+                self.send(device, Flags::Rst, self.ours, &[]);
                 self.close();
                 return;
             }
@@ -913,29 +978,52 @@ impl Adopted {
             match to.and_then(|to| forward(to, false)) {
                 Some(f) => self.stream = Some(f.stream),
                 None => {
-                    self.send(device, Flags::Rst, &[]);
+                    self.send(device, Flags::Rst, self.ours, &[]);
                     self.close();
                 }
             }
             return;
+        }
+        if tcp.ack {
+            // How far past `acked` this acknowledges, if it lies within what was sent.
+            let newly = tcp.ack_number.wrapping_sub(self.acked);
+            if newly > 0 && newly <= self.ours.wrapping_sub(self.acked) {
+                let data = (newly as usize).min(self.unacked.len());
+                self.unacked.drain(..data);
+                self.acked = tcp.ack_number;
+                self.progress = StdInstant::now();
+            }
+            self.window = self.advertised(&tcp);
         }
         let mut acknowledge = false;
         if tcp.seq == self.theirs && !tcp.payload.is_empty() {
             self.to_host.extend_from_slice(&tcp.payload);
             self.theirs = self.theirs.wrapping_add(tcp.payload.len() as u32);
             acknowledge = true;
+        } else if !tcp.payload.is_empty() {
+            // A segment again, or out of order: say again where the guest is.
+            acknowledge = true;
         }
-        if tcp.fin && !self.guest_closed {
+        if tcp.fin
+            && !self.guest_closed
+            && tcp.seq.wrapping_add(tcp.payload.len() as u32) == self.theirs
+        {
             self.theirs = self.theirs.wrapping_add(1);
             self.guest_closed = true;
             acknowledge = true;
         }
         if acknowledge {
-            self.send(device, Flags::Ack, &[]);
+            self.send(device, Flags::Ack, self.ours, &[]);
         }
     }
 
-    /// Passes on what each side has sent, and closes once both have.
+    /// The window `tcp` advertises, in bytes.
+    fn advertised(&self, tcp: &Segment) -> u32 {
+        u32::from(tcp.window) << self.held.window_shift.unwrap_or(0).min(14)
+    }
+
+    /// Passes on what each side has sent, sends again what the guest has not acknowledged in time, and
+    /// closes once both sides have closed and the guest has acknowledged everything.
     fn pump(&mut self, device: &Frames) {
         let Some(stream) = &mut self.stream else {
             return;
@@ -953,7 +1041,7 @@ impl Adopted {
             let _ = stream.shutdown(std::net::Shutdown::Write);
         }
         let mut buf = [0; 16384];
-        while !self.host_closed {
+        while !self.host_closed && self.to_guest.len() < FORWARD_BUFFER {
             match stream.read(&mut buf) {
                 Ok(0) => self.host_closed = true,
                 Ok(n) => self.to_guest.extend_from_slice(&buf[..n]),
@@ -961,20 +1049,55 @@ impl Adopted {
                 Err(_) => self.host_closed = true,
             }
         }
-        while !self.to_guest.is_empty() {
-            let n = self.to_guest.len().min(1400);
+        if self.waits_for_guest() && self.progress.elapsed() >= RESEND_AFTER {
+            self.resend(device);
+        }
+        // New bytes, as far as the window allows.
+        while !self.to_guest.is_empty() && !self.fin_sent {
+            let in_flight = self.ours.wrapping_sub(self.acked) as usize;
+            let room = (self.window as usize).saturating_sub(in_flight);
+            let n = self.to_guest.len().min(SEGMENT).min(room);
+            if n == 0 {
+                break;
+            }
             let chunk: Vec<u8> = self.to_guest.drain(..n).collect();
-            self.send(device, Flags::Psh, &chunk);
+            if self.unacked.is_empty() {
+                self.progress = StdInstant::now();
+            }
+            self.send(device, Flags::Psh, self.ours, &chunk);
+            self.unacked.extend_from_slice(&chunk);
             self.ours = self.ours.wrapping_add(n as u32);
         }
-        if self.host_closed && !self.fin_sent {
-            self.send(device, Flags::Fin, &[]);
+        if self.host_closed && self.to_guest.is_empty() && !self.fin_sent {
+            if self.unacked.is_empty() {
+                self.progress = StdInstant::now();
+            }
+            self.send(device, Flags::Fin, self.ours, &[]);
             self.ours = self.ours.wrapping_add(1);
             self.fin_sent = true;
         }
-        if self.fin_sent && self.guest_closed {
+        if self.fin_sent && self.guest_closed && self.acked == self.ours {
             self.close();
         }
+    }
+
+    /// Sends again, from the first byte the guest has not acknowledged, what the window allows, and the FIN
+    /// if it was sent and everything before it fits.
+    fn resend(&mut self, device: &Frames) {
+        let window = (self.window as usize).max(1);
+        let mut seq = self.acked;
+        let mut at = 0;
+        while at < self.unacked.len() && at < window {
+            let n = (self.unacked.len() - at).min(SEGMENT).min(window - at);
+            let chunk = self.unacked[at..at + n].to_vec();
+            self.send(device, Flags::Psh, seq, &chunk);
+            seq = seq.wrapping_add(n as u32);
+            at += n;
+        }
+        if self.fin_sent && at == self.unacked.len() {
+            self.send(device, Flags::Fin, seq, &[]);
+        }
+        self.progress = StdInstant::now();
     }
 
     fn close(&mut self) {
@@ -982,8 +1105,8 @@ impl Adopted {
         self.done = true;
     }
 
-    fn send(&self, device: &Frames, flags: Flags, payload: &[u8]) {
-        let frame = segment(&self.held, flags, self.ours, self.theirs, payload);
+    fn send(&self, device: &Frames, flags: Flags, seq: u32, payload: &[u8]) {
+        let frame = segment(&self.held, flags, seq, self.theirs, payload);
         let _ = device.socket.send_to(&frame, &device.peer);
     }
 }
@@ -1007,6 +1130,8 @@ struct Segment {
     ack: bool,
     fin: bool,
     rst: bool,
+    /// The window it advertises, before scaling.
+    window: u16,
     payload: Vec<u8>,
 }
 
@@ -1031,6 +1156,7 @@ fn tcp_of(frame: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, Segment)> {
             ack: tcp.ack(),
             fin: tcp.fin(),
             rst: tcp.rst(),
+            window: tcp.window_len(),
             payload: tcp.payload().to_vec(),
         },
     ))
@@ -1040,11 +1166,27 @@ fn tcp_of(frame: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, Segment)> {
 fn guest_of(frame: &[u8], destination: SocketAddrV4, host: &str) -> Option<Held> {
     let eth = EthernetFrame::new_checked(frame).ok()?;
     let (guest, _, _) = tcp_of(frame)?;
+    let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    let mut options = tcp.options();
+    let mut window_shift = None;
+    while !options.is_empty() {
+        let Ok((rest, option)) = smoltcp::wire::TcpOption::parse(options) else {
+            break;
+        };
+        match option {
+            smoltcp::wire::TcpOption::EndOfList => break,
+            smoltcp::wire::TcpOption::WindowScale(shift) => window_shift = Some(shift),
+            _ => {}
+        }
+        options = rest;
+    }
     Some(Held {
         guest_mac: eth.src_addr().0,
         guest,
         destination,
         host: host.to_string(),
+        window_shift,
         request: Vec::new(),
     })
 }
@@ -1198,11 +1340,13 @@ mod tests {
             guest: "10.0.2.15:33414".parse().unwrap(),
             destination: "198.19.77.228:80".parse().unwrap(),
             host: "sqs.test".into(),
+            window_shift: Some(7),
             request: b"POST / HTTP/1.1\r\n\r\n\x00\xff".to_vec(),
         };
         assert_eq!(Held::from_line(&held.to_line()), Some(held.clone()));
         let empty = Held {
             request: Vec::new(),
+            window_shift: None,
             ..held
         };
         assert_eq!(Held::from_line(&empty.to_line()), Some(empty));
