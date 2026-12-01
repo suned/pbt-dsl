@@ -105,3 +105,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) | Judge shrinking by an order and a ratchet, and measure it over seeds | Accepted |
 | [0067](0067-develop-and-test-on-linux-in-a-lima-vm-on-macos.md) | Develop and test on Linux in a Lima VM on macOS | Accepted |
 | [0068](0068-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md) | Run Firecracker unprivileged in namespaces of the VM driver | Accepted |
+| [0069](0069-run-ci-on-github-s-x86-64-linux-runners-a-job-for-each-corpus-entry.md) | Run CI on GitHub's x86_64 Linux runners, a job for each corpus entry | Accepted |

@@ -166,6 +166,7 @@ AGENTS.md            working agreement for coding agents (CLAUDE.md points here)
 devbox.json          development dependencies and project scripts (devbox.lock pins them)
 rust-toolchain.toml  the pinned Rust toolchain and its targets (ADR 0009)
 Cargo.toml           Rust workspace
+.github/workflows/   CI: the guest, the probe tests, and a job for each corpus entry, with and without VMs (ADR 0069)
 crates/
   pbt-runtime/       generation, stateful action sequences, choice-sequence shrinking (ADR 0008)
   pbt/               the `pbt` command and the library behind `pbt run` (ADR 0014)
@@ -186,7 +187,7 @@ crates/
   pbt-net/           the VM's network: connection log, name resolution, endpoints and other services (smoltcp)
   pbt-agent-proto/   messages between the framework and the guest agent
   pbt-corpus/        the corpus acceptance tests
-guest/               the guest image: its own Cargo workspace, built for aarch64 Linux (musl)
+guest/               the guest image: its own Cargo workspace, built for Linux (musl) on the host's architecture
   agent/             the guest agent, /init of every VM
   build.sh           builds the kernel, the initrd and the empty disk for a service's files into guest/out/
 corpus/              reference services with planted bugs, the framework's acceptance suite
@@ -217,6 +218,7 @@ scripts/
   new-adr.sh         creates the next numbered ADR from the template
   build-vmm.sh       builds the VM driver, and signs it on macOS
   linux.sh           runs a devbox command in the Linux VM, on a copy of the working tree (ADR 0067)
+  test-entry.sh      checks one corpus entry, with plain processes or in microVMs, as CI does (ADR 0069)
   linux-vm.yaml      the Lima VM for developing and testing on Linux from macOS
 ```
 
@@ -247,6 +249,8 @@ devbox shell              # a shell with every project tool on PATH
 devbox run test-pbt       # the PBT framework: Rust tests, corpus acceptance with plain processes, test-corpus
 devbox run test-vm        # the corpus acceptance tests with every test case in a microVM (macOS only)
 devbox run test-corpus    # check that every corpus entry behaves as its expected.json says
+devbox run test-entry kv-store     # one corpus entry with plain processes, as CI checks it
+devbox run test-entry kv-store vm  # the same entry with every test case in a microVM
 devbox run measure-shrinking  # how each corpus bug shrinks over 10 seeds (PBT_MEASURE_SEEDS), with plain processes
 devbox run lint           # rustfmt and clippy, including the guest crate, and the layout of every .pbt file
 devbox run build-guest    # build the guest kernel, initrd and disk into guest/out/

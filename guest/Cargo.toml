@@ -1,4 +1,5 @@
-# The guest's own workspace: everything here is built for aarch64-unknown-linux-musl.
+# The guest's own workspace: everything here is built for Linux with musl, for the host's architecture
+# (guest/build.sh passes the target). Plain `cargo` commands here default to aarch64.
 [workspace]
 resolver = "3"
 members = ["agent"]

@@ -512,7 +512,14 @@ fn linux_build(dir: &Path, name: &str) -> PathBuf {
         .args(["build", "-o", "bin/", "./..."])
         .current_dir(&copy)
         .env("GOOS", "linux")
-        .env("GOARCH", "arm64")
+        .env(
+            "GOARCH",
+            if cfg!(target_arch = "x86_64") {
+                "amd64"
+            } else {
+                "arm64"
+            },
+        )
         .env("CGO_ENABLED", "0")
         .status()
         .unwrap_or_else(|e| panic!("go build for Linux: {e}"));

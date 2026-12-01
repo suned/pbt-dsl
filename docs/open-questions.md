@@ -714,9 +714,6 @@ starting points, not recommendations.
   half-close on, so a service whose client half-closes would fail on Linux only. Options include framing the
   forwarded streams so that the agent learns of the close in-band, a second channel for the close, or
   declaring half-close unsupported.
-- **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only. Depends on the
-  host platform question above. Contributors on macOS run the Linux side in a Lima VM
-  ([ADR 0067](adr/0067-develop-and-test-on-linux-in-a-lima-vm-on-macos.md)).
 
 ## Reporting
 

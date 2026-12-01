@@ -1070,8 +1070,13 @@ pub(crate) fn vm_image(
         })
         .collect();
     eprintln!("{name}: preparing {pinned}");
-    let image = pbt_image::prepare(&pinned, "linux/arm64", &layers, &place.cache.join("images"))
-        .map_err(|e| format!("image {pinned}: {e}"))?;
+    let image = pbt_image::prepare(
+        &pinned,
+        IMAGE_PLATFORM,
+        &layers,
+        &place.cache.join("images"),
+    )
+    .map_err(|e| format!("image {pinned}: {e}"))?;
     let id = format!(
         "{}-{}",
         std::process::id(),
@@ -1142,6 +1147,13 @@ fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
     let limit_mib = memory_limit.map_or(0, |b| b.div_ceil(1 << 20));
     256.max(limit_mib + 128)
 }
+
+/// The platform of the images VMs run: the host's architecture, which the guest is built for.
+const IMAGE_PLATFORM: &str = if cfg!(target_arch = "x86_64") {
+    "linux/amd64"
+} else {
+    "linux/arm64"
+};
 
 /// A saved VM's files, removed when the run that made them is over.
 pub(crate) struct Saved {

@@ -82,6 +82,9 @@
       ],
       "linux": [
         "scripts/linux.sh \"$@\""
+      ],
+      "test-entry": [
+        "scripts/test-entry.sh \"$@\""
       ]
     }
   }
