@@ -926,6 +926,7 @@ name = "pbt-dsl"
 version = "0.1.0"
 dependencies = [
  "apollo-compiler",
+ "libc",
  "pbt-api-gateway",
  "pbt-cognito",
  "pbt-eventbridge",

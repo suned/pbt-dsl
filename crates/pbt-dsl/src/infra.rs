@@ -202,6 +202,8 @@ pub struct Infra {
     consumers: Mutex<Vec<(usize, Consumer)>>,
     dependencies: Vec<DependencyDef>,
     routing: Mutex<Routing>,
+    /// How long the service must have sent nothing new for a step to be over (`QUIET`).
+    quiet: Duration,
 }
 
 /// Whether one of the framework's own consumers is waiting for messages, with nothing in progress.
@@ -398,7 +400,15 @@ impl Infra {
             consumers: Mutex::new(Vec::new()),
             dependencies: dependencies.to_vec(),
             routing: Mutex::new(routing),
+            quiet: QUIET,
         })
+    }
+
+    /// Sets how long the service must have sent nothing new for a step to be over, in place of `QUIET`: for
+    /// in-memory fakes, which answer at once, so that measuring the shrinker over many seeds does not wait
+    /// on a margin meant for real services.
+    pub fn set_quiet(&mut self, quiet: Duration) {
+        self.quiet = quiet;
     }
 
     /// Adds one of the framework's own consumers of dependency `i`, such as a Lambda event source's poller
@@ -656,7 +666,7 @@ impl Infra {
                     wait = Some(Duration::from_millis(2));
                     break;
                 }
-                let quiet = inner.last_activity + QUIET;
+                let quiet = inner.last_activity + self.quiet;
                 if quiet > now {
                     wait = Some(wait.map_or(quiet - now, |w: Duration| w.max(quiet - now)));
                 }

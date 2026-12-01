@@ -715,6 +715,13 @@ starting points, not recommendations.
   seed when the service's behaviour does not depend on the random values it chooses. One whose behaviour
   does (a bug that shows only for some tokens) still varies from run to run, unless the guest's random
   number generator is made repeatable.
+- **A search of the model that stops at a time limit.**
+  [ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)'s search runs up to 20,000 sequences
+  or 10 seconds. `loyalty`'s reaches the time limit even alone, so the paths it finds, and the test cases
+  they steer, depend on how fast and how loaded the machine is: the same seed found `expiry-from-now` at
+  different test cases, or not at all, from one run to the next. Undecided: bounding the search by its
+  number of sequences only (reproducible, but slower or weaker on a slow machine), a smaller number for
+  large specifications, or keeping the time limit and giving up reproducibility for such specifications.
 - **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
   contributors on macOS run the corpus locally. Depends on the host platform question above.
 
