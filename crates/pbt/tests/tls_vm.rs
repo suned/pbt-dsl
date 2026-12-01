@@ -3,8 +3,8 @@
 //! the image's system bundle; a service that does not trust it is reported; and without VMs the
 //! specification is refused.
 //!
-//! The VM tests are macOS only, and ignored by default because they need the signed VM driver and the guest
-//! image. Run them with `devbox run test-vm`.
+//! The VM tests are ignored by default, because they need the VM driver and the guest image. Run them
+//! with `devbox run test-vm`.
 
 use std::path::{Path, PathBuf};
 
@@ -39,7 +39,7 @@ fn run(spec: &Spec) -> RunResult {
     stateful::check(spec, factory, &config, 4).result
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 #[ignore]
 fn services_trust_an_imitation_at_aws_s_address() {
@@ -51,7 +51,7 @@ fn services_trust_an_imitation_at_aws_s_address() {
 
 // A service that names a bundle of its own does not trust the run's authority, and its refused handshake is
 // reported rather than taken for a missing answer.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 #[ignore]
 fn a_handshake_the_service_refuses_is_reported() {

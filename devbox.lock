@@ -357,6 +357,34 @@
         }
       }
     },
+    "firecracker@1.18.0": {
+      "last_modified": "2026-11-29T13:33:18Z",
+      "resolved": "github:NixOS/nixpkgs/d9479961b0aad699cf4ab2f6b5b4d8751dabeaea#firecracker",
+      "source": "devbox-search",
+      "version": "1.18.0",
+      "systems": {
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/axqnp5maxlz7nlz4a1d4dql3ldjs9l0i-firecracker-1.18.0",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/axqnp5maxlz7nlz4a1d4dql3ldjs9l0i-firecracker-1.18.0"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/dzzgh28abq1cqbrbhi39mjcni5wrr1fq-firecracker-1.18.0",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/dzzgh28abq1cqbrbhi39mjcni5wrr1fq-firecracker-1.18.0"
+        }
+      }
+    },
     "github:NixOS/nixpkgs/nixpkgs-unstable": {
       "last_modified": "2026-10-24T11:44:37Z",
       "resolved": "github:NixOS/nixpkgs/d3b13ad75cc492690728f9307e443dec9ef9a20e?lastModified=1792842277&narHash=sha256-pGPnZGi8y9d76xNeracniXO3dsYVROEmMkMc8jD0Ihc%3D"
@@ -396,6 +424,44 @@
             }
           ],
           "store_path": "/nix/store/pn86sk63a2lpmwx16vj4s5871slkyzfw-go-1.27.1"
+        }
+      }
+    },
+    "lima@latest": {
+      "last_modified": "2026-11-29T13:33:18Z",
+      "resolved": "github:NixOS/nixpkgs/d9479961b0aad699cf4ab2f6b5b4d8751dabeaea#lima",
+      "source": "devbox-search",
+      "version": "2.3.0",
+      "systems": {
+        "aarch64-darwin": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/hj57ri8bp875s6pn2jwzlmpmrivx81r6-lima-2.3.0",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/hj57ri8bp875s6pn2jwzlmpmrivx81r6-lima-2.3.0"
+        },
+        "aarch64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/xavirmsg7j0qp2xd6i2hsxix2vl51f5x-lima-2.3.0",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/xavirmsg7j0qp2xd6i2hsxix2vl51f5x-lima-2.3.0"
+        },
+        "x86_64-linux": {
+          "outputs": [
+            {
+              "name": "out",
+              "path": "/nix/store/nflrvxwimkkw4idzmgy8yavrm1q6inlq-lima-2.3.0",
+              "default": true
+            }
+          ],
+          "store_path": "/nix/store/nflrvxwimkkw4idzmgy8yavrm1q6inlq-lima-2.3.0"
         }
       }
     },

@@ -146,7 +146,9 @@ fn a_rule_no_sequence_reaches_is_reported() {
     );
     let reached = spec.reached();
     assert!(
-        reached.contains("(a search of the model found a path to 7 of the specification's 8 rules in "),
+        reached.contains(
+            "(a search of the model found a path to 7 of the specification's 8 rules in "
+        ),
         "{reached}"
     );
     let never = reached

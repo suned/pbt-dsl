@@ -1,0 +1,45 @@
+# The Linux VM for developing and testing on Linux from macOS (ADR 0067), run by Lima with
+# Virtualization.framework. Nested virtualization gives it /dev/kvm, so Firecracker runs inside it.
+# Start and use it through `devbox run linux …` (scripts/linux.sh), not directly.
+base: template:ubuntu-24.04
+vmType: vz
+arch: aarch64
+nestedVirtualization: true
+cpus: 6
+memory: 8GiB
+disk: 60GiB
+# The home directory, read-only: scripts/linux.sh copies the working tree out of it into the VM, so that
+# builds for Linux never write into the macOS checkout.
+mounts:
+  - location: "~"
+    writable: false
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux
+      # The VM driver runs Firecracker in user, network and mount namespaces of its own (ADR 0068).
+      # Ubuntu denies capabilities in unprivileged user namespaces unless this is off.
+      echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/90-pbt-userns.conf
+      sysctl --system
+      # Open /dev/kvm to every user, as many distributions do. Joining the kvm group would only take effect
+      # in sessions started after provisioning, and Lima keeps one SSH connection open from before.
+      echo 'KERNEL=="kvm", MODE="0666"' > /etc/udev/rules.d/90-pbt-kvm.rules
+      chmod 666 /dev/kvm
+      command -v rsync || (apt-get update && apt-get install -y rsync)
+      if [ ! -e /nix ]; then
+        curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon --yes
+      fi
+      # guest/build.sh uses flakes.
+      if ! grep -q flakes /etc/nix/nix.conf; then
+        echo "experimental-features = nix-command flakes" >> /etc/nix/nix.conf
+        systemctl restart nix-daemon
+      fi
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux
+      if ! command -v devbox; then
+        curl -fsSL https://get.jetify.com/devbox -o /tmp/devbox-install.sh
+        FORCE=1 bash /tmp/devbox-install.sh
+      fi

@@ -707,8 +707,16 @@ starting points, not recommendations.
   seed when the service's behaviour does not depend on the random values it chooses. One whose behaviour
   does (a bug that shows only for some tokens) still varies from run to run, unless the guest's random
   number generator is made repeatable.
-- **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
-  contributors on macOS run the corpus locally. Depends on the host platform question above.
+- **Half-closed connections on Firecracker.** Firecracker closes a vsock connection in both directions when
+  the host closes its writing half, so a client that half-closes and then waits for the reply gets nothing
+  ([ADR 0007](adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md)'s Firecracker spike).
+  The framework's own HTTP clients do not half-close. Connections relayed between services (ADR 0041) pass a
+  half-close on, so a service whose client half-closes would fail on Linux only. Options include framing the
+  forwarded streams so that the agent learns of the close in-band, a second channel for the close, or
+  declaring half-close unsupported.
+- **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only. Depends on the
+  host platform question above. Contributors on macOS run the Linux side in a Lima VM
+  ([ADR 0067](adr/0067-develop-and-test-on-linux-in-a-lima-vm-on-macos.md)).
 
 ## Reporting
 

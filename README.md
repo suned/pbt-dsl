@@ -10,7 +10,7 @@ observed effect against the specification, and shrinks any failure to a minimal 
 
 > **Status:** early implementation. A first vertical slice (PBT runtime, HTTP client and plain-process
 > runner) catches every planted bug in the first reference service, and does the same with every test case
-> in a microVM on macOS ([ADR 0007](docs/adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
+> in a microVM on macOS, and with Firecracker on Linux ([ADR 0007](docs/adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
 > [ADR 0010](docs/adr/0010-package-suts-as-oci-images.md)). Specifications can make time pass, and the
 > framework sets the service's clock to match ([ADR 0020](docs/adr/0020-time-in-the-dsl.md)). They can
 > also state the files a request changes and the requests it sends, which the framework observes in the
@@ -182,7 +182,7 @@ crates/
   pbt-lambda-runtime/ the Lambda Runtime API, served on the host and by the guest agent in a VM (ADR 0044)
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
-  pbt-vmm/           the macOS VM driver (Virtualization.framework); must be signed
+  pbt-vmm/           the VM driver: Virtualization.framework on macOS (must be signed), Firecracker on Linux (ADR 0068)
   pbt-net/           the VM's network: connection log, name resolution, endpoints and other services (smoltcp)
   pbt-agent-proto/   messages between the framework and the guest agent
   pbt-corpus/        the corpus acceptance tests
@@ -215,6 +215,9 @@ docs/
   open-questions.md  undecided questions that need an ADR
 scripts/
   new-adr.sh         creates the next numbered ADR from the template
+  build-vmm.sh       builds the VM driver, and signs it on macOS
+  linux.sh           runs a devbox command in the Linux VM, on a copy of the working tree (ADR 0067)
+  linux-vm.yaml      the Lima VM for developing and testing on Linux from macOS
 ```
 
 The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
@@ -247,9 +250,18 @@ devbox run test-corpus    # check that every corpus entry behaves as its expecte
 devbox run measure-shrinking  # how each corpus bug shrinks over 10 seeds (PBT_MEASURE_SEEDS), with plain processes
 devbox run lint           # rustfmt and clippy, including the guest crate, and the layout of every .pbt file
 devbox run build-guest    # build the guest kernel, initrd and disk into guest/out/
-devbox run build-vmm      # build and sign the macOS VM driver
-devbox run test-virt     # the virtualization layer's probe tests in real VMs: clock, files, network, timings (macOS)
+devbox run build-vmm      # build the VM driver, and sign it on macOS
+devbox run test-virt      # the virtualization layer's probe tests in real VMs: clock, files, network, timings
+devbox run linux test-virt  # any of these on Linux, in a Lima VM (macOS; see below)
 ```
+
+On macOS, `devbox run linux <script>` and `devbox run linux -- <command>` run on Linux, in a Lima VM with
+nested virtualization, which the Firecracker VM driver needs
+([ADR 0067](docs/adr/0067-develop-and-test-on-linux-in-a-lima-vm-on-macos.md)). It needs an M3 or later
+chip and macOS 15 or later. The first run creates the VM (`pbt-linux`, 8 GiB of memory). Every run copies
+the working tree into it first, so edit on the Mac. Stop the VM with `devbox run -- limactl stop pbt-linux`.
+On a Linux host, the Firecracker driver needs `/dev/kvm` and unprivileged user namespaces
+([ADR 0068](docs/adr/0068-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md)).
 
 The `pbt` command ([ADR 0014](docs/adr/0014-command-line-interface.md)) checks, formats and runs
 specifications. `pbt run` in a VM needs the guest and the signed VM driver (`devbox run build-guest` and

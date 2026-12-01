@@ -1,9 +1,9 @@
 //! Acceptance test for `corpus/attachments` with every test case in a microVM (ADR 0007, 0010), where the
 //! framework observes the files the service changes and the connections it makes (ADR 0021).
 //!
-//! macOS only, and ignored by default because it needs the signed VM driver and the guest image. Run it
+//! Ignored by default, because it needs the VM driver and the guest image. Run it
 //! with `devbox run test-vm`. Budgets can be raised with `PBT_CASES` and `PBT_SEEDS`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod common;
 

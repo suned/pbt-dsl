@@ -4,9 +4,9 @@
 //! effect, and each check left out is found, with a token the pool issued to another client or one `forge`
 //! made, its defect shrunk to the first the service accepts.
 //!
-//! macOS only, and ignored by default because it needs the signed VM driver and the guest image. Run it
+//! Ignored by default, because it needs the VM driver and the guest image. Run it
 //! with `devbox run test-vm`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 

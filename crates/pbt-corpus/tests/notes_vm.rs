@@ -3,9 +3,9 @@
 //! setup creates the table, the service starts, and all are saved together; every test case restores them.
 //! A dependency run from an image needs a VM, so there is no test with plain processes.
 //!
-//! macOS only, and ignored by default because it needs the signed VM driver and the guest image. Run it
+//! Ignored by default, because it needs the VM driver and the guest image. Run it
 //! with `devbox run test-vm`. Budgets can be raised with `PBT_CASES` and `PBT_SEEDS`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod common;
 

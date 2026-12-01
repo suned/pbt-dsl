@@ -103,3 +103,5 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0064](0064-name-a-dependency-s-specification-instead-of-saying-it-is-imitated.md) | Name a dependency's specification instead of saying it is imitated | Accepted |
 | [0065](0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md) | Delete runs of commands and shifted picks while shrinking | Proposed |
 | [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) | Judge shrinking by an order and a ratchet, and measure it over seeds | Accepted |
+| [0067](0067-develop-and-test-on-linux-in-a-lima-vm-on-macos.md) | Develop and test on Linux in a Lima VM on macOS | Accepted |
+| [0068](0068-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md) | Run Firecracker unprivileged in namespaces of the VM driver | Accepted |

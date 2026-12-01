@@ -1028,6 +1028,7 @@ dependencies = [
 name = "pbt-vm"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pbt-agent-proto",
  "pbt-lambda",
  "pbt-net",
@@ -1045,6 +1046,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-virtualization",
+ "serde_json",
 ]
 
 [[package]]

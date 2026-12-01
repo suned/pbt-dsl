@@ -1,6 +1,6 @@
 [package]
 name = "pbt-vmm"
-description = "VM driver for macOS: runs one Linux microVM with Virtualization.framework (ADR 0007)"
+description = "VM driver: runs one Linux microVM with Virtualization.framework on macOS or Firecracker on Linux (ADR 0007, 0068)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -26,3 +26,7 @@ objc2-virtualization = { version = "0.3", default-features = false, features = [
     "VZStorageDeviceConfiguration", "VZVirtioBlockDeviceConfiguration", "VZStorageDeviceAttachment",
     "VZDiskImageStorageDeviceAttachment",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+serde_json = "1"
