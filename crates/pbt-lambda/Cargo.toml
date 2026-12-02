@@ -9,4 +9,5 @@ publish.workspace = true
 pbt-http.workspace = true
 pbt-lambda-runtime.workspace = true
 pbt-runner.workspace = true
+pbt-runtime.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }

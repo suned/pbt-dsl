@@ -19,7 +19,13 @@ starting points, not recommendations.
   VM-level clock.
 - **State reset between test cases.** Restart the process, snapshot and restore (filesystem, VM or process
   checkpoint with CRIU), or a reset hook the SUT provides. This affects cost per test case and so shrinking
-  speed.
+  speed. A saved state also captures what the service's clients were waiting for: a request refused while
+  the service started left its SDK backing off in every restore, for over a second per test case in the
+  loyalty entry, until
+  [ADR 0067](adr/0067-answer-a-request-open-at-the-save-once-the-vm-is-restored.md) answered such a
+  request instead. It covers only imitated dependencies: no corpus service was waiting on another service
+  or a run dependency when it was saved (measured on 2026-12-01), so the connections closed before a save
+  were idle ones, which clients open again without backing off.
 - **Host platforms.** Linux-only isolation with a VM on macOS, or native support on several platforms. ADR 0007
   proposes native support: Firecracker on Linux, Virtualization.framework on macOS.
 - **Local images.** How to test an image that is not in a registry (an OCI layout directory, or a local
@@ -51,7 +57,9 @@ starting points, not recommendations.
   limited, not measured, so it has no such question. Noise also costs shrinking: `canvases`'
   `backtracking-name` takes 700 to 950 of its 1,000 shrink attempts when its VM runs alone, and once, with
   three VMs at a time (`devbox run test-vm`), ran out of them at two steps instead of one; it did again
-  while the host showed its screensaver, and reached its minimal case when rerun alone. A locked screen has
+  while the host showed its screensaver, and reached its minimal case when rerun alone. Of eight runs
+  alone on 2026-12-01, on master and on a branch, seven spent all 1,000 attempts and two stopped at two
+  steps, so its test holds it to a ratchet of two steps (ADR 0066). A locked screen has
   disturbed VM tests before. Suspected, not measured: macOS throttling background processes while the
   display sleeps (App Nap, timer coalescing), which the VM driver could opt out of by declaring a
   latency-critical activity, or the scripts by running under `caffeinate`. Other ways out, in order of
@@ -707,6 +715,13 @@ starting points, not recommendations.
   seed when the service's behaviour does not depend on the random values it chooses. One whose behaviour
   does (a bug that shows only for some tokens) still varies from run to run, unless the guest's random
   number generator is made repeatable.
+- **A search of the model that stops at a time limit.**
+  [ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)'s search runs up to 20,000 sequences
+  or 10 seconds. `loyalty`'s reaches the time limit even alone, so the paths it finds, and the test cases
+  they steer, depend on how fast and how loaded the machine is: the same seed found `expiry-from-now` at
+  different test cases, or not at all, from one run to the next. Undecided: bounding the search by its
+  number of sequences only (reproducible, but slower or weaker on a slow machine), a smaller number for
+  large specifications, or keeping the time limit and giving up reproducibility for such specifications.
 - **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
   contributors on macOS run the corpus locally. Depends on the host platform question above.
 

@@ -61,6 +61,10 @@ pub(crate) struct Planning {
     active: Option<(Plan, usize)>,
     /// The plan of the test case running, for checking whether it applied its rule.
     current: Option<Plan>,
+    /// Whether the search runs all its sequences however long they take, rather than stopping at
+    /// `TIME_LIMIT`: for measuring the shrinker over many seeds in parallel, which needs every run to search
+    /// the same, however loaded the machine (see the open question on a search that stops at a time limit).
+    untimed: bool,
 }
 
 /// The model's state during the search.
@@ -77,10 +81,24 @@ fn fresh(step: usize, k: usize) -> Value {
 }
 
 impl Spec {
+    /// Makes the search of the model run all its sequences, however long that takes, so that a run is the
+    /// same from its seed however fast or loaded the machine is. Every copy of the specification shares it.
+    pub fn search_untimed(&self) {
+        self.planning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .untimed = true;
+    }
+
     /// Searches the model for a path to each rule, with the run's seed, and queues the paths for replay,
     /// the deepest first.
     pub(super) fn plan(&self, seed: u64) {
         let start = Instant::now();
+        let untimed = self
+            .planning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .untimed;
         let model = self.init_model();
         let initial = Abstract {
             state: model.state.clone(),
@@ -93,7 +111,7 @@ impl Spec {
         let mut ids = 0;
         let mut rng = Rng::new(seed ^ 0x006d_6f64_656c);
         for _ in 0..SEQUENCES {
-            if start.elapsed() > TIME_LIMIT {
+            if !untimed && start.elapsed() > TIME_LIMIT {
                 break;
             }
             let mut at = initial.clone();

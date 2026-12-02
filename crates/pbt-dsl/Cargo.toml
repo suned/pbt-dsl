@@ -25,3 +25,6 @@ ring = "0.17"
 
 [dev-dependencies]
 proptest = "1"
+# Closes the in-memory fakes' connections with a reset, so that many seeds in parallel do not run out of
+# ports to connections waiting out TIME_WAIT (tests/detection/loyalty.rs).
+libc = "0.2"

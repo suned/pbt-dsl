@@ -87,6 +87,7 @@ impl Observer {
 
     /// Waits until no request is being carried, or until `deadline`.
     pub fn settle(&self, deadline: Instant) {
+        let _timer = pbt_runtime::timing::start("wait.observer");
         while self.busy.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -107,6 +108,7 @@ fn carry(
     log: &Mutex<Vec<Exchange>>,
     busy: &AtomicUsize,
 ) {
+    let _timer = pbt_runtime::timing::start("observer.exchange");
     let _ = client.set_nonblocking(false);
     let _ = client.set_read_timeout(Some(IO_TIMEOUT * 6));
     let mut raw = Vec::new();
@@ -130,7 +132,9 @@ fn carry(
     };
     let request: Vec<u8> = raw[..end].to_vec();
     busy.fetch_add(1, Ordering::SeqCst);
-    let answer = forward(&request, target).unwrap_or_default();
+    let answer = pbt_runtime::timing::time("observer.exchange: forward", || {
+        forward(&request, target).unwrap_or_default()
+    });
     // Each answer closes its connection, as the framework's own requests do.
     let shown = match pbt_http::parse_response(&answer) {
         Ok(r) if !answer.is_empty() => {

@@ -603,6 +603,7 @@ fn killed(suts: &mut BTreeMap<String, Box<dyn Sut>>) -> Option<String> {
 
 /// Waits, until `deadline` at the latest, for the services to be done with each other (ADR 0041).
 fn wait_until_quiet(suts: &mut BTreeMap<String, Box<dyn Sut>>, deadline: Instant) {
+    let _timer = pbt_runtime::timing::start("wait.services");
     while suts.values_mut().any(|s| s.busy()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -1224,6 +1225,7 @@ fn await_step(
     };
     let effects = (|| {
         if let Some(end) = end {
+            let _timer = pbt_runtime::timing::start("wait.effect bounds");
             loop {
                 let checked = Instant::now();
                 events.extend(sessions.take());
@@ -3152,6 +3154,7 @@ impl StateMachine for Spec {
     }
 
     fn run(&self, ports: &mut Ports, model: &Model, call: &Call, c: &mut Choices) -> Response {
+        let _timer = pbt_runtime::timing::start_named(|| format!("step: {}", call.action));
         self.step_runs(c);
         // The dependencies imitated from a specification draw from the test case's choices while the step
         // runs (ADR 0031).
@@ -3390,6 +3393,7 @@ fn exchange(
     deadline: Instant,
 ) -> Result<Vec<(String, Value)>, String> {
     use std::io::{Read, Write};
+    let _timer = pbt_runtime::timing::start("request");
     let mut chain: Vec<&dyn Adapter> = Vec::new();
     let mut adapter = protocol::adapter(protocol).expect("a known protocol");
     let mut args = args.to_vec();

@@ -122,6 +122,9 @@ fn run_code(paths: &[std::path::PathBuf], options: &RunOptions) -> u8 {
         stateful::check(&spec, factory, &config, options.max_steps)
     }));
     panic::set_hook(hook);
+    if let Some(timings) = pbt_runtime::timing::report() {
+        eprint!("{timings}");
+    }
 
     match result {
         Ok(report) => {
