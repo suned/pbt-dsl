@@ -643,6 +643,10 @@ fn file_changes(before: &[FileEffect], after: &[FileEffect]) -> Vec<(String, Fil
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        // TEMPORARY: with PBT_PROFILE set, the driver stops the VM itself, and reports what it used.
+        if std::env::var_os("PBT_PROFILE").is_some() {
+            let _ = self.control("stop");
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);

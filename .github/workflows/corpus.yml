@@ -5,6 +5,7 @@ name: corpus
 
 on:
   push:
+    branches-ignore: [measure-ci-time]
   workflow_dispatch:
 
 jobs:

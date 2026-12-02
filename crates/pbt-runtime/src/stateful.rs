@@ -86,6 +86,7 @@ pub fn check<M: StateMachine>(
         )
     };
     let result = search::run_building(config, &mut test, || machine.reached_new());
+    profile::report();
     let steps = match &result {
         RunResult::Passed { .. } => Vec::new(),
         RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => {
@@ -104,7 +105,7 @@ fn run_case<M: StateMachine>(
     steps: &mut Vec<M::Command>,
 ) -> Outcome {
     let mut model = machine.init_model();
-    let mut sut = new_sut();
+    let mut sut = profile::time(0, new_sut);
     machine.begin(c);
     let mut counted = 0;
     while counted < max_steps {
@@ -122,18 +123,67 @@ fn run_case<M: StateMachine>(
                 return None;
             }
             let command = machine.gen_command(&model, c)?;
-            let response = machine.run(&mut sut, &model, &command, c);
+            let response = profile::time(1, || machine.run(&mut sut, &model, &command, c));
             Some((command, response))
         }) else {
             break;
         };
         steps.push(command.clone());
-        if let Err(v) = machine.check(&mut model, &command, &response) {
+        if let Err(v) = profile::time(2, || machine.check(&mut model, &command, &response)) {
+            profile::time(4, || drop(sut));
             return Outcome::Fail(v);
         }
     }
-    match machine.finish(&mut sut, &mut model) {
+    let outcome = match profile::time(3, || machine.finish(&mut sut, &mut model)) {
         Ok(()) => Outcome::Pass,
         Err(v) => Outcome::Fail(v),
+    };
+    profile::time(4, || drop(sut));
+    outcome
+}
+
+/// TEMPORARY: where a test case's time goes, with `PBT_PROFILE` set: totals for each phase, printed when a
+/// check ends.
+mod profile {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const PHASES: [&str; 5] = ["new_sut", "run", "check", "finish", "drop"];
+    static TOTALS: Mutex<[(Duration, u64); 5]> = Mutex::new([(Duration::ZERO, 0); 5]);
+
+    fn on() -> bool {
+        std::env::var_os("PBT_PROFILE").is_some()
+    }
+
+    pub fn time<T>(phase: usize, f: impl FnOnce() -> T) -> T {
+        if !on() {
+            return f();
+        }
+        let t = Instant::now();
+        let out = f();
+        let mut totals = TOTALS.lock().expect("profile");
+        totals[phase].0 += t.elapsed();
+        totals[phase].1 += 1;
+        out
+    }
+
+    pub fn report() {
+        if !on() {
+            return;
+        }
+        let mut totals = TOTALS.lock().expect("profile");
+        let all: Duration = totals.iter().map(|t| t.0).sum();
+        let cases = totals[0].1.max(1);
+        let mut line = format!("[profile] {cases} cases, {:?} per case:", all / cases as u32);
+        for (name, (d, n)) in PHASES.iter().zip(totals.iter()) {
+            let per = if *n == 0 { Duration::ZERO } else { *d / *n as u32 };
+            line.push_str(&format!(
+                " {name} {:?}/case ({n} x {per:?}, {:.0}%);",
+                *d / cases as u32,
+                100.0 * d.as_secs_f64() / all.as_secs_f64().max(1e-9)
+            ));
+        }
+        eprintln!("{line}");
+        *totals = [(Duration::ZERO, 0); 5];
     }
 }

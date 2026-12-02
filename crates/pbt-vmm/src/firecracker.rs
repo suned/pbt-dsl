@@ -120,6 +120,7 @@ fn disk_names(args: &Args) -> Vec<(String, &Path)> {
 struct Firecracker {
     child: Option<Child>,
     dir: PathBuf,
+    started: Instant,
 }
 
 impl Firecracker {
@@ -146,6 +147,7 @@ impl Firecracker {
         let mut vm = Firecracker {
             child: Some(child),
             dir,
+            started: Instant::now(),
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         while UnixStream::connect(vm.dir.join("api.sock")).is_err() {
@@ -292,6 +294,25 @@ impl Firecracker {
     }
 
     fn kill(&mut self) {
+        // TEMPORARY: with PBT_PROFILE set, what the Firecracker process used over its life.
+        if std::env::var_os("PBT_PROFILE").is_some()
+            && let Some(child) = &self.child
+            && let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", child.id()))
+            && let Some((_, rest)) = stat.rsplit_once(") ")
+        {
+            let f: Vec<&str> = rest.split(' ').collect();
+            let ticks = 100.0;
+            let n = |i: usize| f.get(i - 3).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            eprintln!(
+                "[fc] lived {:.3}s user {:.2}s sys {:.2}s guest {:.2}s minflt {} majflt {}",
+                self.started.elapsed().as_secs_f64(),
+                n(14) / ticks,
+                n(15) / ticks,
+                n(43) / ticks,
+                n(10),
+                n(12)
+            );
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();

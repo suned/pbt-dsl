@@ -1,0 +1,76 @@
+# TEMPORARY: where a test case's time goes on CI's runners (PBT_PROFILE).
+name: profile
+
+on:
+  push:
+    branches: [measure-ci-time]
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jetify-com/devbox-install-action@v0.16.0
+        with:
+          enable-cache: true
+      - uses: actions/cache@v6.1.0
+        with:
+          path: guest/.cache
+          key: guest-cache-${{ hashFiles('guest/build.sh') }}
+      - run: devbox run build-guest
+      - run: tar -cSf guest.tar --exclude out/staging -C guest out
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: guest
+          path: guest.tar
+          retention-days: 1
+
+  profile:
+    needs: guest
+    name: ${{ matrix.entry }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        entry: [kv-store, loyalty, notices]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Let the VM driver use KVM and user namespaces (ADR 0068)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: nproc; lscpu | grep -E "Model name|Hypervisor|Virtualization|^CPU\(s\)"; free -m
+      - uses: jetify-com/devbox-install-action@v0.16.0
+        with:
+          enable-cache: true
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: workspace
+          save-if: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: guest
+      - run: tar -xSf guest.tar -C guest
+      - run: |
+          entry=${{ matrix.entry }}
+          [ -f corpus/$entry/package.json ] && npm ci --prefix corpus/$entry --no-audit --no-fund
+          devbox run build-vmm
+          devbox run -- cargo test -p pbt-corpus --no-run --test "${entry//-/_}_vm"
+      - name: Profile the correct test
+        run: |
+          entry=${{ matrix.entry }}
+          vmstat -t 5 > vmstat.log &
+          test="${entry//-/_}_vm"
+          PBT_PROFILE=1 devbox run -- cargo test -p pbt-corpus --test "$test" -- --ignored --nocapture --test-threads=1 correct 2>&1 | tee test.log | grep -E "^\[profile\]|per test case|test result" || true
+          kill %1
+      - name: Summary
+        if: always()
+        run: |
+          echo "== firecracker processes (per VM)"
+          grep -h '^\[fc\]' test.log | awk '{n++; l+=$3; u+=$5; s+=$7; g+=$9; mi+=$11; ma+=$13} END {if (n) printf "%d VMs; avg lived %.3fs user %.3fs sys %.3fs guest %.3fs minflt %.0f majflt %.1f\n", n, l/n, u/n, s/n, g/n, mi/n, ma/n}'
+          echo "== vmstat (us sy id wa st), averages"
+          awk 'NR>2 {us+=$13; sy+=$14; id+=$15; wa+=$16; st+=$17; n++} END {if (n) printf "us %.0f sy %.0f id %.0f wa %.0f st %.0f (n=%d)\n", us/n, sy/n, id/n, wa/n, st/n, n}' vmstat.log
+          grep -E "^\[profile\]" test.log
