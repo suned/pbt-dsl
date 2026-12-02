@@ -108,3 +108,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0069](0069-spend-fewer-runs-guessing-a-shift-after-a-deletion.md) | Spend fewer runs guessing a shift after a deletion | Proposed |
 | [0070](0070-draw-a-step-s-boundary-choices-whatever-the-state.md) | Draw a step's boundary choices whatever the state | Proposed |
 | [0071](0071-give-a-pass-that-keeps-failing-way-to-the-next.md) | Give a pass that keeps failing way to the next | Proposed |
+| [0072](0072-develop-and-test-on-linux-in-a-lima-vm-on-macos.md) | Develop and test on Linux in a Lima VM on macOS | Accepted |
+| [0073](0073-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md) | Run Firecracker unprivileged in namespaces of the VM driver | Accepted |
+| [0074](0074-run-ci-on-github-s-x86-64-linux-runners-a-job-for-each-corpus-entry.md) | Run CI on GitHub's x86_64 Linux runners, a job for each corpus entry | Accepted |
+| [0075](0075-load-a-restored-firecracker-vms-memory-before-it-runs.md) | Load a restored Firecracker VM's memory before it runs | Accepted |

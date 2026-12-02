@@ -33,8 +33,17 @@ fn without_analytics(src: &str) -> String {
 }
 
 fn run(variant: &str, cases: usize) -> stateful::Report<pbt_dsl::Call> {
+    run_edited(variant, cases, |src| src.to_string())
+}
+
+/// As `run`, with the specification changed by `edit` first.
+fn run_edited(
+    variant: &str,
+    cases: usize,
+    edit: impl Fn(&str) -> String,
+) -> stateful::Report<pbt_dsl::Call> {
     let src = std::fs::read_to_string(corpus().join("deposits.pbt")).expect("deposits.pbt");
-    let spec = Spec::parse_in("deposits.pbt", &without_analytics(&src), &corpus())
+    let spec = Spec::parse_in("deposits.pbt", &edit(&without_analytics(&src)), &corpus())
         .unwrap_or_else(|e| panic!("{e}"));
     let options = RunOptions {
         no_isolation: true,
@@ -112,4 +121,24 @@ fn ordered_event_ids() {
     let (f, steps) = caught("ordered-event-ids", Kind::Response);
     assert_eq!(steps.len(), 4, "{f:#?}\n{steps:?}");
     assert!(["get", "balance"].contains(&steps[3].as_str()), "{steps:?}");
+}
+
+/// A call to the provider that the specification expects and the service never makes is reported with the
+/// line as written, although the line binds `id` and uses it again: with no call to bind it, `id` has no
+/// value to show.
+#[test]
+fn a_missing_call_shows_the_names_it_would_bind() {
+    let report = run_edited("correct", 20, |src| {
+        src.replace(r#""currency": "dkk""#, r#""currency": "eur""#)
+    });
+    let RunResult::Failed(f) = &report.result else {
+        panic!("not caught: {:?}", report.result);
+    };
+    assert_eq!(f.violation.kind, Kind::Effect, "{f:#?}");
+    assert!(
+        f.violation
+            .expected
+            .contains(r#""metadata": {"deposit": id}"#),
+        "{f:#?}"
+    );
 }

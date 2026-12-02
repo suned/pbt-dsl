@@ -1,5 +1,9 @@
+# The default for `cargo` commands here; guest/build.sh passes the host's architecture.
 [build]
 target = "aarch64-unknown-linux-musl"
 
 [target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.x86_64-unknown-linux-musl]
 linker = "rust-lld"

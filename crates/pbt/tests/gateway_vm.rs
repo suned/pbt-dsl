@@ -3,9 +3,9 @@
 //! Management API there. The fixtures are those the tests without isolation use; the WebSocket API is also
 //! served at AWS's own `https://` address, over TLS (ADR 0049).
 //!
-//! macOS only, and ignored by default because it needs the signed VM driver and the guest image. Run it
+//! Ignored by default, because it needs the VM driver and the guest image. Run it
 //! with `devbox run test-vm`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 

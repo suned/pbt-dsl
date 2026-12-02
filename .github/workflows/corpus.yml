@@ -1,0 +1,108 @@
+# Checks the virtualization layer and every corpus entry, each entry in a job of its own: first with plain
+# processes, then with every test case in a Firecracker microVM (ADR 0074). The runners are x86_64,
+# because GitHub's arm64 runners have no /dev/kvm.
+name: corpus
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jetify-com/devbox-install-action@v0.16.0
+        with:
+          enable-cache: true
+      - uses: actions/cache@v6.1.0
+        with:
+          path: guest/.cache
+          key: guest-cache-${{ hashFiles('guest/build.sh') }}
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: guest
+      - run: devbox run build-guest
+      # tar keeps the empty disk sparse; an artifact alone would expand it to its full gigabyte.
+      - run: tar -cSf guest.tar --exclude out/staging -C guest out
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: guest
+          path: guest.tar
+          retention-days: 3
+
+  virt:
+    needs: guest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0073, 0075)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/userfaultfd
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: jetify-com/devbox-install-action@v0.16.0
+        with:
+          enable-cache: true
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: workspace
+          save-if: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: guest
+      - run: tar -xSf guest.tar -C guest
+      - run: devbox run -- bash -c 'scripts/build-vmm.sh && cargo test -p pbt-vm --test virt -- --ignored --nocapture --test-threads=1'
+
+  entry:
+    needs: guest
+    name: ${{ matrix.entry }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        entry:
+          - accounts
+          - attachments
+          - canvases
+          - deposits
+          - fulfilment
+          - kv-store
+          - loyalty
+          - notes
+          - notices
+          - orders
+          - projects
+          - referrals
+          - rooms
+          - sessions
+          - shop
+    steps:
+      - uses: actions/checkout@v7
+      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0073, 0075)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/userfaultfd
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: jetify-com/devbox-install-action@v0.16.0
+        with:
+          enable-cache: true
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: workspace
+          # Every entry builds the same crates, so one job saves the cache for all.
+          save-if: ${{ matrix.entry == 'kv-store' }}
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: guest
+      - run: tar -xSf guest.tar -C guest
+      - name: Plain processes
+        run: devbox run test-entry ${{ matrix.entry }}
+      - name: Microvms
+        run: devbox run test-entry ${{ matrix.entry }} vm

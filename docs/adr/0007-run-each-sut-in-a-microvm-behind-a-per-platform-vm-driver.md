@@ -126,6 +126,32 @@ Findings that the design has to take into account:
   cases per run, would spend about three minutes in resets, against about 20 seconds with plain processes.
   The plain-process runner stays useful for corpus entries that need no isolation.
 
+## Spike results: Firecracker, nested (2026-12-01)
+
+Run with `devbox run linux test-virt` (ADR 0072): Firecracker 1.18.0 in an Ubuntu 24.04 arm64 VM with
+nested virtualization, on the same Mac as above, with the same guest image. The driver is described in
+ADR 0073.
+
+| # | Criterion | Result |
+|---|---|---|
+| 1 | Boot and restore times | **Not yet measured where it counts.** Nested: cold boot median 1.19 s, restore median 307 ms (p95 330 ms, n=20), save 635 ms writing 512 MiB. These include the cost of nested virtualization, so the limit must be checked on bare-metal Linux. |
+| 2 | Outbound connections and mocks | **Met.** The same connections were logged in the same order, the mocks answered, and the unmocked connection was refused. |
+| 3 | Clock control | **Met.** All three probes read the target within 205 ms of setting it, and within 14 ms of the jump. |
+| 4 | File effects | **Met.** Exactly one created, one modified and one deleted effect. |
+
+Findings:
+
+- **Firecracker cannot pass a half-close from the host to the guest.** When the host side of a vsock
+  connection closes its writing half, Firecracker shuts the guest's connection down in both directions,
+  so a reply sent after that is lost. Virtualization.framework keeps the other direction open. The probe
+  test now reads its echo without closing first. See the open question "Half-closed connections on
+  Firecracker".
+- **The guest clock moves across a restore**, by about half a second in the first restore. On macOS it
+  does not. Tests that need a particular time set it through the agent either way.
+- **A corpus entry runs about five times slower nested.** `kv_store_vm`'s `correct` took 188 s against
+  34 s on macOS, and with five tests in parallel Python did not open its port within the 10 s ready
+  timeout.
+
 ## Consequences
 
 - If accepted, this settles the isolation mechanism and host platform questions. It also answers most of
