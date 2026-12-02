@@ -647,9 +647,11 @@ fn vms<'a>(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let mut spare: std::collections::VecDeque<
+    type Spare = (
         std::thread::JoinHandle<Vec<std::io::Result<pbt_vm::Vm>>>,
-    > = std::collections::VecDeque::new();
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+    let mut spare: std::collections::VecDeque<Spare> = std::collections::VecDeque::new();
     let factory = move || {
         let fail = |name: &str, e: std::io::Error| -> ! {
             let e = format!("restore: {e}");
@@ -774,8 +776,12 @@ fn vms<'a>(
         }
         type Restored = Vec<std::io::Result<pbt_vm::Vm>>;
         let paused: Restored = match spare.pop_front() {
-            Some(restoring) => restoring.join().expect("the restore thread"),
-            None => restore_paused(&to_restore),
+            Some((restoring, needed)) => {
+                // A restore still waiting for others to finish goes ahead now.
+                needed.store(true, std::sync::atomic::Ordering::SeqCst);
+                restoring.join().expect("the restore thread")
+            }
+            None => restore_paused(&to_restore, None),
         };
         let mut resumed: Restored = std::thread::scope(|scope| {
             let handles: Vec<_> = paused
@@ -797,7 +803,12 @@ fn vms<'a>(
         });
         while spare.len() < ahead {
             let to_restore = std::sync::Arc::clone(&to_restore);
-            spare.push_back(std::thread::spawn(move || restore_paused(&to_restore)));
+            let needed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waits = std::sync::Arc::clone(&needed);
+            spare.push_back((
+                std::thread::spawn(move || restore_paused(&to_restore, Some(&waits))),
+                needed,
+            ));
         }
         let restored_runs: Restored = resumed.split_off(saved.len());
         let restored: Restored = resumed;
@@ -1171,10 +1182,45 @@ fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
     256.max(limit_mib + 128)
 }
 
-/// Restores a VM paused from each saved state, in parallel (`pbt_vm::Vm::restore_paused`).
+/// The VMs being restored in this process, by every test running in it, and a signal when that falls.
+static RESTORING: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// How many VMs may be restored at once in this process before a restore ahead of its test case waits:
+/// restores slow each other once they outnumber the free cores. `PBT_RESTORE_LIMIT`, or a quarter of the
+/// cores.
+fn restore_limit() -> usize {
+    std::env::var("PBT_RESTORE_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).max(1)))
+}
+
+/// Restores a VM paused from each saved state, in parallel (`pbt_vm::Vm::restore_paused`). A restore ahead
+/// of its test case, with `ahead`, first waits until fewer VMs than the limit are being restored, or until
+/// its test case needs it (`ahead` is set); one for a test case that is starting does not wait.
 fn restore_paused(
     to_restore: &[(pbt_vm::VmConfig, PathBuf, u16)],
+    ahead: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<std::io::Result<pbt_vm::Vm>> {
+    let n = to_restore.len();
+    {
+        let (restoring, fell) = &RESTORING;
+        let mut now = restoring.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(needed) = ahead {
+            let _timer = pbt_runtime::timing::start("vm.restore ahead: waiting");
+            let limit = restore_limit();
+            while *now > 0 && *now + n > limit && !needed.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                now = fell
+                    .wait_timeout(now, std::time::Duration::from_millis(5))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        *now += n;
+    }
+    let _done = Restoring(n);
     let _timer = pbt_runtime::timing::start("vm.restore paused");
     std::thread::scope(|scope| {
         let handles: Vec<_> = to_restore
@@ -1188,6 +1234,17 @@ fn restore_paused(
             .map(|h| h.join().expect("the restore thread"))
             .collect()
     })
+}
+
+/// Counts `n` VMs out of `RESTORING` when their restore is over, however it ends.
+struct Restoring(usize);
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        let (restoring, fell) = &RESTORING;
+        *restoring.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        fell.notify_all();
+    }
 }
 
 /// A saved VM's files, removed when the run that made them is over.

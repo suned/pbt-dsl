@@ -113,6 +113,23 @@ number of VMs a test case has does not decide whether restoring ahead pays, sinc
 four and `loyalty` loses with three; how many restores run at once across the tests running together, and
 on how many free cores, does.
 
+A limit on the VMs restored at once across the process, `PBT_RESTORE_LIMIT`, by default a quarter of the
+cores, three on the machine measured: a restore ahead of its test case waits while that many are being
+restored, and goes ahead at once when its test case starts. Three test cases ahead under the limit, each
+pair run back to back:
+
+| | None ahead | Three ahead, limited |
+|---|---|---|
+| Five entries above: wall time | 547 s | 376 s |
+| `loyalty`: wall time | 667 s | 673 s |
+| `canvases`: wall time | 276 s | 173 s |
+| `canvases`: mean step | 58 ms | 80 ms |
+| Tests passing | 20 of 20 | 18 of 20 |
+
+The limit makes `loyalty` neither faster nor slower, where unlimited it was 25% slower. In `canvases`,
+`backtracking-name` is found but does not reproduce and `slow-fill` shrinks to three steps rather than
+two, both from responses over their 50 ms bound while restores run beside the steps.
+
 ## Consequences
 
 - A test case no longer waits for its VMs to be restored unless the restores ahead of it have not
@@ -120,8 +137,6 @@ on how many free cores, does.
 - Restores ahead compete with the running test case for cores and memory, so its steps run slower; a rule
   that bounds a response tightly sees that.
 - When a run ends, the VMs restored ahead are restored for nothing.
-- Still to decide: a limit on the restores in flight across every test running in the process, rather
-  than a number of test cases ahead for each, since contention and not a test case's own VMs decides
-  whether restoring ahead pays; and whether an entry whose rules bound responses tightly restores ahead at
-  all. The measurements were taken while other work loaded the
+- Still to decide: whether a specification whose rules bound responses tightly restores ahead at all, or
+  restores ahead only while no step runs, and so whether restoring ahead becomes the default. The measurements were taken while other work loaded the
   machine and are to be repeated on an idle one before a default is chosen.
