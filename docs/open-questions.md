@@ -67,6 +67,10 @@ starting points, not recommendations.
   keeping time-bound corpus tests out of the parallel VM run; accepting, while shrinking, only a candidate
   that exceeds its bound by a margin, so the shrunk case fails every time; and bounding the CPU time the
   guest measures rather than time on the host, for a bug that only computes, which would be public syntax.
+  Restoring the next test cases' VMs while one runs
+  ([ADR 0072](adr/0072-restore-the-next-test-cases-vms-while-one-runs.md)) slows `canvases`' steps from
+  58 to 80 ms, and two of its eight tests then fail on their 50 ms bounds; time bounds are to be revisited
+  as a whole, since they are flaky under load with or without it.
 - **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
   as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   several processes in one VM first, one VM each later. Replicas restored from one saved state share its

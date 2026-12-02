@@ -108,4 +108,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0069](0069-spend-fewer-runs-guessing-a-shift-after-a-deletion.md) | Spend fewer runs guessing a shift after a deletion | Proposed |
 | [0070](0070-draw-a-step-s-boundary-choices-whatever-the-state.md) | Draw a step's boundary choices whatever the state | Proposed |
 | [0071](0071-give-a-pass-that-keeps-failing-way-to-the-next.md) | Give a pass that keeps failing way to the next | Proposed |
-| [0072](0072-restore-the-next-test-cases-vms-while-one-runs.md) | Restore the next test cases' VMs while one runs | Proposed |
+| [0072](0072-restore-the-next-test-cases-vms-while-one-runs.md) | Restore the next test cases' VMs while one runs | Accepted |

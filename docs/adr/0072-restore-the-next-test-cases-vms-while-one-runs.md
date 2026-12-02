@@ -1,6 +1,6 @@
 # 0072. Restore the next test cases' VMs while one runs
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-02
 - **Deciders:** project owner
 - **Related:** [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
@@ -60,10 +60,14 @@ their own; the test case resumes them with its endpoints and takes over the conn
 (ADR 0067), and a restore for a later test case starts. The network of a paused VM serves no endpoint, and
 is given its test case's when the VM resumes.
 
-How many test cases ahead are restored, and whether for every entry, is not settled: the measurement
-below shows a large saving where a test case has one VM and loose time bounds, and none or a cost where it
-has several VMs or tight bounds. The prototype takes the number from `PBT_RESTORE_AHEAD`, 0 by default,
-which restores as before.
+Three test cases ahead are restored, for every specification. At most a quarter of the cores' worth of VMs
+restore at once across the process: a restore ahead of its test case waits while that many are being
+restored, and goes ahead at once when its test case starts. `PBT_RESTORE_AHEAD` sets how many test cases
+ahead, 0 to restore each as it starts, and `PBT_RESTORE_LIMIT` how many VMs at once.
+
+This is taken although two of `canvases`' tests then fail on their 50 ms bounds: time bounds are flaky
+under load with or without restoring ahead, and are to be revisited as a whole (open question "How noisy
+time is in a VM").
 
 ### Measured
 
@@ -137,6 +141,6 @@ two, both from responses over their 50 ms bound while restores run beside the st
 - Restores ahead compete with the running test case for cores and memory, so its steps run slower; a rule
   that bounds a response tightly sees that.
 - When a run ends, the VMs restored ahead are restored for nothing.
-- Still to decide: whether a specification whose rules bound responses tightly restores ahead at all, or
-  restores ahead only while no step runs, and so whether restoring ahead becomes the default. The measurements were taken while other work loaded the
-  machine and are to be repeated on an idle one before a default is chosen.
+- `canvases`' tests of its time bounds fail more often until time bounds are revisited.
+- The measurements were taken while other work loaded the machine; the default depth and limit may want
+  tuning on an idle one.

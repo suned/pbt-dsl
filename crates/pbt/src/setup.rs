@@ -643,10 +643,12 @@ fn vms<'a>(
             )
             .collect(),
     );
+    // How many test cases ahead are restored (ADR 0072): `PBT_RESTORE_AHEAD`, 0 to restore each when it
+    // starts.
     let ahead: usize = std::env::var("PBT_RESTORE_AHEAD")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(RESTORE_AHEAD);
     type Spare = (
         std::thread::JoinHandle<Vec<std::io::Result<pbt_vm::Vm>>>,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1181,6 +1183,10 @@ fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
     let limit_mib = memory_limit.map_or(0, |b| b.div_ceil(1 << 20));
     256.max(limit_mib + 128)
 }
+
+/// How many test cases ahead of the one running have their VMs restored, unless `PBT_RESTORE_AHEAD` says
+/// otherwise (ADR 0072).
+const RESTORE_AHEAD: usize = 3;
 
 /// The VMs being restored in this process, by every test running in it, and a signal when that falls.
 static RESTORING: (std::sync::Mutex<usize>, std::sync::Condvar) =

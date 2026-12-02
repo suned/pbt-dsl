@@ -278,6 +278,11 @@ To see where a run's time goes, set `PBT_TIMINGS=1`: `pbt run`, and each corpus 
 spent in each phase of a test case (setting up, each action, waiting for the services and imitations,
 tearing down), in each step of restoring a VM, and in each shrinking pass, with its runs and successes.
 
+While a test case runs, the VMs of the next three are restored and left paused, so that a test case
+rarely waits for its own; at most a quarter of the cores' worth of VMs restore at once
+([ADR 0072](docs/adr/0072-restore-the-next-test-cases-vms-while-one-runs.md)). `PBT_RESTORE_AHEAD` sets
+how many test cases ahead, 0 to restore each as it starts, and `PBT_RESTORE_LIMIT` how many VMs at once.
+
 After a run that passes, it shows how many of the test cases applied each rule of each action, of the
 specification and of each dependency described by a specification, so that a rule no test case reached
 shows 0 ([ADR 0056](docs/adr/0056-report-which-rules-a-run-reached.md)).
