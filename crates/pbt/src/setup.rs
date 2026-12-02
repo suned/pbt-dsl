@@ -630,6 +630,26 @@ fn vms<'a>(
         })
         .collect();
     let services_of = services.clone();
+    // Every test case restores the same saved states, so the next one's VMs can be restored while this one
+    // runs, and left paused until it starts: a restore takes 110 ms or more, mostly in the framework.
+    let to_restore: std::sync::Arc<Vec<(pbt_vm::VmConfig, PathBuf, u16)>> = std::sync::Arc::new(
+        saved
+            .iter()
+            .map(|vm| (vm.config.clone(), vm.state.clone(), vm.entry))
+            .chain(
+                saved_runs
+                    .iter()
+                    .map(|r| (r.image.config.clone(), r.image.state.clone(), r.run.port)),
+            )
+            .collect(),
+    );
+    let ahead: usize = std::env::var("PBT_RESTORE_AHEAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut spare: std::collections::VecDeque<
+        std::thread::JoinHandle<Vec<std::io::Result<pbt_vm::Vm>>>,
+    > = std::collections::VecDeque::new();
     let factory = move || {
         let fail = |name: &str, e: std::io::Error| -> ! {
             let e = format!("restore: {e}");
@@ -753,39 +773,34 @@ fn vms<'a>(
             }
         }
         type Restored = Vec<std::io::Result<pbt_vm::Vm>>;
-        let (restored, restored_runs): (Restored, Restored) = std::thread::scope(|scope| {
-            let handles: Vec<_> = saved
-                .iter()
-                .map(|vm| {
+        let paused: Restored = match spare.pop_front() {
+            Some(restoring) => restoring.join().expect("the restore thread"),
+            None => restore_paused(&to_restore),
+        };
+        let mut resumed: Restored = std::thread::scope(|scope| {
+            let handles: Vec<_> = paused
+                .into_iter()
+                .zip(to_restore.iter())
+                .map(|(vm, (_, state, _))| {
                     let endpoints = endpoints.clone();
                     scope.spawn(move || {
-                        pbt_vm::Vm::restore(&vm.config, &vm.state, Vec::new(), endpoints, vm.entry)
+                        let mut vm = vm?;
+                        vm.resume_with(state, endpoints)?;
+                        Ok(vm)
                     })
                 })
                 .collect();
-            let run_handles: Vec<_> = saved_runs
-                .iter()
-                .map(|r| {
-                    let endpoints = endpoints.clone();
-                    scope.spawn(move || {
-                        pbt_vm::Vm::restore(
-                            &r.image.config,
-                            &r.image.state,
-                            Vec::new(),
-                            endpoints,
-                            r.run.port,
-                        )
-                    })
-                })
-                .collect();
-            let join = |h: std::thread::ScopedJoinHandle<'_, std::io::Result<pbt_vm::Vm>>| {
-                h.join().expect("the restore thread")
-            };
-            (
-                handles.into_iter().map(join).collect(),
-                run_handles.into_iter().map(join).collect(),
-            )
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("the resume thread"))
+                .collect()
         });
+        while spare.len() < ahead {
+            let to_restore = std::sync::Arc::clone(&to_restore);
+            spare.push_back(std::thread::spawn(move || restore_paused(&to_restore)));
+        }
+        let restored_runs: Restored = resumed.split_off(saved.len());
+        let restored: Restored = resumed;
         let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
         for ((r, restored), relay) in saved_runs.iter().zip(restored_runs).zip(run_relays) {
             let vm = restored.unwrap_or_else(|e| fail(&r.run.config.name, e));
@@ -1154,6 +1169,25 @@ impl pbt_runner::Sut for RunVm {
 fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
     let limit_mib = memory_limit.map_or(0, |b| b.div_ceil(1 << 20));
     256.max(limit_mib + 128)
+}
+
+/// Restores a VM paused from each saved state, in parallel (`pbt_vm::Vm::restore_paused`).
+fn restore_paused(
+    to_restore: &[(pbt_vm::VmConfig, PathBuf, u16)],
+) -> Vec<std::io::Result<pbt_vm::Vm>> {
+    let _timer = pbt_runtime::timing::start("vm.restore paused");
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = to_restore
+            .iter()
+            .map(|(config, state, entry)| {
+                scope.spawn(move || pbt_vm::Vm::restore_paused(config, state, Vec::new(), *entry))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("the restore thread"))
+            .collect()
+    })
 }
 
 /// A saved VM's files, removed when the run that made them is over.
