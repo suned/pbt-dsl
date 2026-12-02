@@ -16,8 +16,9 @@ case "$(limactl list --format '{{.Status}}' "$vm" 2>/dev/null || true)" in
   *) limactl start --tty=false --name="$vm" "$repo/scripts/linux-vm.yaml" ;;
 esac
 
-# systemd sometimes resets /dev/kvm to its own permissions, so open it again on every run.
-limactl shell --workdir / "$vm" sudo chmod 666 /dev/kvm
+# systemd sometimes resets /dev/kvm to its own permissions, so open it again on every run, with
+# /dev/userfaultfd (ADR 0071) for VMs that were provisioned before it was needed.
+limactl shell --workdir / "$vm" sudo chmod 666 /dev/kvm /dev/userfaultfd
 
 limactl shell --workdir / "$vm" bash -lc '
   set -euo pipefail

@@ -32,6 +32,8 @@
 mod args;
 #[cfg(target_os = "linux")]
 mod firecracker;
+#[cfg(target_os = "linux")]
+mod uffd;
 #[cfg(target_os = "macos")]
 mod vz;
 

@@ -107,3 +107,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0068](0068-develop-and-test-on-linux-in-a-lima-vm-on-macos.md) | Develop and test on Linux in a Lima VM on macOS | Accepted |
 | [0069](0069-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md) | Run Firecracker unprivileged in namespaces of the VM driver | Accepted |
 | [0070](0070-run-ci-on-github-s-x86-64-linux-runners-a-job-for-each-corpus-entry.md) | Run CI on GitHub's x86_64 Linux runners, a job for each corpus entry | Accepted |
+| [0071](0071-load-a-restored-firecracker-vms-memory-before-it-runs.md) | Load a restored Firecracker VM's memory before it runs | Accepted |

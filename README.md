@@ -264,8 +264,10 @@ nested virtualization, which the Firecracker VM driver needs
 ([ADR 0068](docs/adr/0068-develop-and-test-on-linux-in-a-lima-vm-on-macos.md)). It needs an M3 or later
 chip and macOS 15 or later. The first run creates the VM (`pbt-linux`, 8 GiB of memory). Every run copies
 the working tree into it first, so edit on the Mac. Stop the VM with `devbox run -- limactl stop pbt-linux`.
-On a Linux host, the Firecracker driver needs `/dev/kvm` and unprivileged user namespaces
-([ADR 0069](docs/adr/0069-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md)).
+On a Linux host, the Firecracker driver needs read and write access to `/dev/kvm` and `/dev/userfaultfd`,
+and unprivileged user namespaces
+([ADR 0069](docs/adr/0069-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md),
+[ADR 0071](docs/adr/0071-load-a-restored-firecracker-vms-memory-before-it-runs.md)).
 
 The `pbt` command ([ADR 0014](docs/adr/0014-command-line-interface.md)) checks, formats and runs
 specifications. `pbt run` in a VM needs the guest and the signed VM driver (`devbox run build-guest` and

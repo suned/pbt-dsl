@@ -1,5 +1,5 @@
 //! The Firecracker driver, for Linux (ADR 0069). It runs `firecracker`, found on `PATH`, and drives it
-//! through its API socket. It needs `/dev/kvm`, and unprivileged user namespaces.
+//! through its API socket. It needs `/dev/kvm`, `/dev/userfaultfd` and unprivileged user namespaces.
 //!
 //! Firecracker attaches a VM's network device only to a tap device, and making one needs `CAP_NET_ADMIN`.
 //! So the driver first enters a user namespace and a network namespace of its own, where it has that right.
@@ -11,7 +11,8 @@
 //! A saved state names the files the VM had open. So Firecracker runs in a directory of its own,
 //! `<vsock>.fc/`, and is given relative names there: its vsock socket, and links to the disks. They are the
 //! same in every VM, so a state saved by one VM restores in another. `save <path>` writes the machine state
-//! to `<path>` and the guest's memory to `<path>.mem`.
+//! to `<path>` and the guest's memory to `<path>.mem`. `restore` copies all of `<path>.mem` into the guest
+//! before it answers ([`uffd`]).
 //!
 //! `--machine-id` is ignored: Firecracker restores a state into any VM.
 
@@ -29,12 +30,15 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::args::Args;
+use crate::uffd;
 
 /// The guest's MAC address: the same as on macOS.
 const GUEST_MAC: &str = "02:00:00:00:00:0f";
 /// The tap device, in the driver's own network namespace.
 const TAP: &str = "tap0";
 const GUEST_CID: u32 = 3;
+/// The socket Firecracker sends a restored VM's userfaultfd to, in its directory.
+const UFFD_SOCKET: &str = "uffd.sock";
 /// Added to the kernel command line: the console is Firecracker's serial port, and the guest's network
 /// device does not offload checksums or segmentation. With offloads, the guest would send frames with
 /// checksums left to the host and segments larger than the MTU, and `pbt-net` expects neither.
@@ -222,17 +226,38 @@ impl Firecracker {
         )
     }
 
+    /// Restores the state at `path`, and copies the guest's memory into it through userfaultfd before
+    /// answering (ADR 0071).
     fn restore(&self, path: &Path) -> Result<(), String> {
         let (state, memory) = state_files(path)?;
-        self.api(
+        let memory = File::open(&memory).map_err(|e| format!("{memory}: {e}"))?;
+        let socket = self.dir.join(UFFD_SOCKET);
+        let _ = fs::remove_file(&socket);
+        let listener =
+            UnixListener::bind(&socket).map_err(|e| format!("bind {}: {e}", socket.display()))?;
+        let pid = self.child.as_ref().ok_or("firecracker has stopped")?.id();
+        let loaded = uffd::load(listener, memory, pid);
+        let result = self.api(
             "PUT",
             "/snapshot/load",
             json!({
                 "snapshot_path": state,
-                "mem_backend": {"backend_type": "File", "backend_path": memory},
+                "mem_backend": {"backend_type": "Uffd", "backend_path": UFFD_SOCKET},
                 "resume_vm": false,
             }),
-        )
+        );
+        if result.is_err() {
+            // Firecracker may never have connected: let the loader stop waiting.
+            let _ = UnixStream::connect(&socket);
+        }
+        let _ = fs::remove_file(&socket);
+        let loaded = loaded
+            .recv()
+            .unwrap_or_else(|_| Err("the memory loader stopped".to_string()));
+        match (result, loaded) {
+            (Err(e), Err(loader)) => Err(format!("{e}; {loader}")),
+            (result, loaded) => result.and(loaded),
+        }
     }
 
     /// Sends one request to Firecracker's API and waits for its answer.

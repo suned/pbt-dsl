@@ -37,11 +37,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Let the VM driver use KVM and user namespaces (ADR 0069)
+      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0069, 0071)
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/userfaultfd
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: jetify-com/devbox-install-action@v0.16.0
         with:
@@ -82,11 +83,12 @@ jobs:
           - shop
     steps:
       - uses: actions/checkout@v7
-      - name: Let the VM driver use KVM and user namespaces (ADR 0069)
+      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0069, 0071)
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/userfaultfd
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: jetify-com/devbox-install-action@v0.16.0
         with:

@@ -26,6 +26,9 @@ provision:
       # in sessions started after provisioning, and Lima keeps one SSH connection open from before.
       echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' > /etc/udev/rules.d/90-pbt-kvm.rules
       chmod 666 /dev/kvm
+      # Firecracker loads a restored VM's memory through /dev/userfaultfd (ADR 0071).
+      echo 'KERNEL=="userfaultfd", MODE="0666"' > /etc/udev/rules.d/90-pbt-userfaultfd.rules
+      chmod 666 /dev/userfaultfd
       command -v rsync || (apt-get update && apt-get install -y rsync)
       if [ ! -e /nix ]; then
         curl -fsSL https://nixos.org/nix/install | sh -s -- --daemon --yes
