@@ -1,10 +1,10 @@
-# 0069. Run Firecracker unprivileged in namespaces of the VM driver
+# 0073. Run Firecracker unprivileged in namespaces of the VM driver
 
 - **Status:** Accepted
 - **Date:** 2026-12-01
 - **Deciders:** project owner
 - **Related:** [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
-  [0068](0068-develop-and-test-on-linux-in-a-lima-vm-on-macos.md)
+  [0072](0072-develop-and-test-on-linux-in-a-lima-vm-on-macos.md)
 
 ## Context
 
@@ -68,7 +68,7 @@ We will use namespaces for the network and relative paths for saved states.
 
 - No part of the framework needs root. The host needs `/dev/kvm` to be accessible, and unprivileged user
   namespaces. On Ubuntu 23.10 and later that means turning off
-  `kernel.apparmor_restrict_unprivileged_userns`. The Lima VM does both (ADR 0068), and a CI runner must
+  `kernel.apparmor_restrict_unprivileged_userns`. The Lima VM does both (ADR 0072), and a CI runner must
   too.
 - Any number of VMs can run at once. Each has its own namespace, and its tap device disappears with it.
 - A full snapshot holds all of the guest's memory, 512 MiB for the test VMs, against 16.5 MiB on macOS.

@@ -104,7 +104,7 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0065](0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md) | Delete runs of commands and shifted picks while shrinking | Proposed |
 | [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) | Judge shrinking by an order and a ratchet, and measure it over seeds | Accepted |
 | [0067](0067-answer-a-request-open-at-the-save-once-the-vm-is-restored.md) | Answer a request open at the save once the VM is restored | Accepted |
-| [0068](0068-develop-and-test-on-linux-in-a-lima-vm-on-macos.md) | Develop and test on Linux in a Lima VM on macOS | Accepted |
-| [0069](0069-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md) | Run Firecracker unprivileged in namespaces of the VM driver | Accepted |
-| [0070](0070-run-ci-on-github-s-x86-64-linux-runners-a-job-for-each-corpus-entry.md) | Run CI on GitHub's x86_64 Linux runners, a job for each corpus entry | Accepted |
-| [0071](0071-load-a-restored-firecracker-vms-memory-before-it-runs.md) | Load a restored Firecracker VM's memory before it runs | Accepted |
+| [0072](0072-develop-and-test-on-linux-in-a-lima-vm-on-macos.md) | Develop and test on Linux in a Lima VM on macOS | Accepted |
+| [0073](0073-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md) | Run Firecracker unprivileged in namespaces of the VM driver | Accepted |
+| [0074](0074-run-ci-on-github-s-x86-64-linux-runners-a-job-for-each-corpus-entry.md) | Run CI on GitHub's x86_64 Linux runners, a job for each corpus entry | Accepted |
+| [0075](0075-load-a-restored-firecracker-vms-memory-before-it-runs.md) | Load a restored Firecracker VM's memory before it runs | Accepted |

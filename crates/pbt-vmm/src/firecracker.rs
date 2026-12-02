@@ -1,4 +1,4 @@
-//! The Firecracker driver, for Linux (ADR 0069). It runs `firecracker`, found on `PATH`, and drives it
+//! The Firecracker driver, for Linux (ADR 0073). It runs `firecracker`, found on `PATH`, and drives it
 //! through its API socket. It needs `/dev/kvm`, `/dev/userfaultfd` and unprivileged user namespaces.
 //!
 //! Firecracker attaches a VM's network device only to a tap device, and making one needs `CAP_NET_ADMIN`.
@@ -227,7 +227,7 @@ impl Firecracker {
     }
 
     /// Restores the state at `path`, and copies the guest's memory into it through userfaultfd before
-    /// answering (ADR 0071).
+    /// answering (ADR 0075).
     fn restore(&self, path: &Path) -> Result<(), String> {
         let (state, memory) = state_files(path)?;
         let memory = File::open(&memory).map_err(|e| format!("{memory}: {e}"))?;

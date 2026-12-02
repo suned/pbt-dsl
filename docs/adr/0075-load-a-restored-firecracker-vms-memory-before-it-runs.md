@@ -1,11 +1,11 @@
-# 0071. Load a restored Firecracker VM's memory before it runs
+# 0075. Load a restored Firecracker VM's memory before it runs
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
 - **Deciders:** project owner
 - **Related:** [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
-  [0030](0030-resources-in-the-dsl.md), [0069](0069-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md),
-  [0070](0070-run-ci-on-github-s-x86-64-linux-runners-a-job-for-each-corpus-entry.md),
+  [0030](0030-resources-in-the-dsl.md), [0073](0073-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md),
+  [0074](0074-run-ci-on-github-s-x86-64-linux-runners-a-job-for-each-corpus-entry.md),
   open question "How noisy time is in a VM"
 
 ## Context
@@ -14,7 +14,7 @@ Restored with its `File` memory backend, Firecracker maps the snapshot's memory 
 the kernel load it a page at a time as the guest touches it. The guest's first write to each page then
 copies it. A service handling its first requests after a restore touches thousands of pages, so those
 requests are slower than any later one, inside the time a specification bounds (ADR 0030). On CI
-(ADR 0070), `canvases`, `rooms` and `notices` failed their correct services on first requests over a
+(ADR 0074), `canvases`, `rooms` and `notices` failed their correct services on first requests over a
 50 or 100 ms bound. Virtualization.framework loads all of a VM's memory while it restores, so macOS does
 not show this.
 
@@ -43,7 +43,7 @@ page forever, and `restore` fails.
 
 - A restored guest's memory is its own and writable, so its first requests are as fast as later ones, as
   on macOS. The cost moves into `restore`, outside any bounded time: 100 to 200 ms for 512 MiB in the
-  Lima VM (ADR 0068). Restore to the first answer took about as long as before there.
+  Lima VM (ADR 0072). Restore to the first answer took about as long as before there.
 - The host needs read and write access to `/dev/userfaultfd`, which Ubuntu gives only to root. CI and the
   Lima VM open it to every user, as they do `/dev/kvm`.
 - Each VM holds all of its memory. With the `File` backend, VMs restored from one snapshot shared the

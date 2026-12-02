@@ -166,7 +166,7 @@ AGENTS.md            working agreement for coding agents (CLAUDE.md points here)
 devbox.json          development dependencies and project scripts (devbox.lock pins them)
 rust-toolchain.toml  the pinned Rust toolchain and its targets (ADR 0009)
 Cargo.toml           Rust workspace
-.github/workflows/   CI: the guest, the probe tests, and a job for each corpus entry, with and without VMs (ADR 0070)
+.github/workflows/   CI: the guest, the probe tests, and a job for each corpus entry, with and without VMs (ADR 0074)
 crates/
   pbt-runtime/       generation, stateful action sequences, choice-sequence shrinking (ADR 0008)
   pbt/               the `pbt` command and the library behind `pbt run` (ADR 0014)
@@ -183,7 +183,7 @@ crates/
   pbt-lambda-runtime/ the Lambda Runtime API, served on the host and by the guest agent in a VM (ADR 0044)
   pbt-vm/            runs the SUT in a microVM: VM driver, guest agent and network (ADR 0007)
   pbt-image/         turns a SUT's OCI image into read-only EROFS layers for the VM (ADR 0010)
-  pbt-vmm/           the VM driver: Virtualization.framework on macOS (must be signed), Firecracker on Linux (ADR 0069)
+  pbt-vmm/           the VM driver: Virtualization.framework on macOS (must be signed), Firecracker on Linux (ADR 0073)
   pbt-net/           the VM's network: connection log, name resolution, endpoints and other services (smoltcp)
   pbt-agent-proto/   messages between the framework and the guest agent
   pbt-corpus/        the corpus acceptance tests
@@ -217,8 +217,8 @@ docs/
 scripts/
   new-adr.sh         creates the next numbered ADR from the template
   build-vmm.sh       builds the VM driver, and signs it on macOS
-  linux.sh           runs a devbox command in the Linux VM, on a copy of the working tree (ADR 0068)
-  test-entry.sh      checks one corpus entry, with plain processes or in microVMs, as CI does (ADR 0070)
+  linux.sh           runs a devbox command in the Linux VM, on a copy of the working tree (ADR 0072)
+  test-entry.sh      checks one corpus entry, with plain processes or in microVMs, as CI does (ADR 0074)
   linux-vm.yaml      the Lima VM for developing and testing on Linux from macOS
 ```
 
@@ -261,13 +261,13 @@ devbox run linux test-virt  # any of these on Linux, in a Lima VM (macOS; see be
 
 On macOS, `devbox run linux <script>` and `devbox run linux -- <command>` run on Linux, in a Lima VM with
 nested virtualization, which the Firecracker VM driver needs
-([ADR 0068](docs/adr/0068-develop-and-test-on-linux-in-a-lima-vm-on-macos.md)). It needs an M3 or later
+([ADR 0072](docs/adr/0072-develop-and-test-on-linux-in-a-lima-vm-on-macos.md)). It needs an M3 or later
 chip and macOS 15 or later. The first run creates the VM (`pbt-linux`, 8 GiB of memory). Every run copies
 the working tree into it first, so edit on the Mac. Stop the VM with `devbox run -- limactl stop pbt-linux`.
 On a Linux host, the Firecracker driver needs read and write access to `/dev/kvm` and `/dev/userfaultfd`,
 and unprivileged user namespaces
-([ADR 0069](docs/adr/0069-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md),
-[ADR 0071](docs/adr/0071-load-a-restored-firecracker-vms-memory-before-it-runs.md)).
+([ADR 0073](docs/adr/0073-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md),
+[ADR 0075](docs/adr/0075-load-a-restored-firecracker-vms-memory-before-it-runs.md)).
 
 The `pbt` command ([ADR 0014](docs/adr/0014-command-line-interface.md)) checks, formats and runs
 specifications. `pbt run` in a VM needs the guest and the signed VM driver (`devbox run build-guest` and

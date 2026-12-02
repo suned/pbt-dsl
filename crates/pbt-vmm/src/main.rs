@@ -1,5 +1,5 @@
 //! `pbt-vmm`: the VM driver (ADR 0007). It runs one Linux VM: with Virtualization.framework on macOS
-//! (`vz.rs`), and with Firecracker on Linux (`firecracker.rs`, ADR 0069).
+//! (`vz.rs`), and with Firecracker on Linux (`firecracker.rs`, ADR 0073).
 //!
 //! On macOS it must be signed with the `com.apple.security.virtualization` entitlement
 //! (`devbox run build-vmm`).

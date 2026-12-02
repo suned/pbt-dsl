@@ -1,4 +1,4 @@
-//! Loads a restored VM's memory through userfaultfd (ADR 0071).
+//! Loads a restored VM's memory through userfaultfd (ADR 0075).
 //!
 //! Restored with its `Uffd` memory backend, Firecracker gives the guest empty anonymous memory, registered
 //! with a userfaultfd, connects to a socket the driver listens on, and sends the userfaultfd and where each

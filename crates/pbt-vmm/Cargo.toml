@@ -1,6 +1,6 @@
 [package]
 name = "pbt-vmm"
-description = "VM driver: runs one Linux microVM with Virtualization.framework on macOS or Firecracker on Linux (ADR 0007, 0069)"
+description = "VM driver: runs one Linux microVM with Virtualization.framework on macOS or Firecracker on Linux (ADR 0007, 0073)"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

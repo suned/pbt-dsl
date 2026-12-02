@@ -1,5 +1,5 @@
 # Checks the virtualization layer and every corpus entry, each entry in a job of its own: first with plain
-# processes, then with every test case in a Firecracker microVM (ADR 0070). The runners are x86_64,
+# processes, then with every test case in a Firecracker microVM (ADR 0074). The runners are x86_64,
 # because GitHub's arm64 runners have no /dev/kvm.
 name: corpus
 
@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0069, 0071)
+      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0073, 0075)
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules
@@ -83,7 +83,7 @@ jobs:
           - shop
     steps:
       - uses: actions/checkout@v7
-      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0069, 0071)
+      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0073, 0075)
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
           sudo udevadm control --reload-rules

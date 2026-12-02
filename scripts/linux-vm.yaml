@@ -1,4 +1,4 @@
-# The Linux VM for developing and testing on Linux from macOS (ADR 0068), run by Lima with
+# The Linux VM for developing and testing on Linux from macOS (ADR 0072), run by Lima with
 # Virtualization.framework. Nested virtualization gives it /dev/kvm, so Firecracker runs inside it.
 # Start and use it through `devbox run linux …` (scripts/linux.sh), not directly.
 base: template:ubuntu-24.04
@@ -18,7 +18,7 @@ provision:
     script: |
       #!/bin/bash
       set -eux
-      # The VM driver runs Firecracker in user and network namespaces of its own (ADR 0069).
+      # The VM driver runs Firecracker in user and network namespaces of its own (ADR 0073).
       # Ubuntu denies capabilities in unprivileged user namespaces unless this is off.
       echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/90-pbt-userns.conf
       sysctl --system
@@ -26,7 +26,7 @@ provision:
       # in sessions started after provisioning, and Lima keeps one SSH connection open from before.
       echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' > /etc/udev/rules.d/90-pbt-kvm.rules
       chmod 666 /dev/kvm
-      # Firecracker loads a restored VM's memory through /dev/userfaultfd (ADR 0071).
+      # Firecracker loads a restored VM's memory through /dev/userfaultfd (ADR 0075).
       echo 'KERNEL=="userfaultfd", MODE="0666"' > /etc/udev/rules.d/90-pbt-userfaultfd.rules
       chmod 666 /dev/userfaultfd
       command -v rsync || (apt-get update && apt-get install -y rsync)
