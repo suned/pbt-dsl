@@ -123,6 +123,9 @@ pub fn run(config: &Config, test: impl FnMut(&mut Choices) -> Outcome) -> RunRes
 /// when the test cannot. What it drew is a candidate like any other.
 pub type Rebuild<'a> = dyn FnMut(&Record, &[usize]) -> Option<(Outcome, Record)> + 'a;
 
+/// How many runs in a row a pass fails in a round before it gives way to the next pass (ADR 0071).
+const GIVE_UP: usize = 20;
+
 /// [`run`], building on test cases that reached something new (ADR 0057): after a test case that passes,
 /// `reached_new` says whether it reached something no earlier one did, and if so its choices are kept.
 /// Half of the test cases after the first one kept start by replaying one of them, picked uniformly, and
@@ -297,8 +300,15 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
     // shrinking ends once a whole round of them finds nothing: a value that has been simplified is not
     // tried again before every other value has had its turn.
     let mut from = 0;
+    // A pass that fails `GIVE_UP` runs in a row in a round gives way to the next pass, as Hypothesis's
+    // shrinker does, which favours the passes that are working on this case. A round that then finds
+    // nothing is run again without giving up, so that shrinking ends at the same local minimum as it would
+    // have without (ADR 0071).
+    let mut give_up = true;
     'improve: loop {
         let (best, violation) = accepted.last().expect("the failing case").clone();
+        let mut failures: std::collections::HashMap<&'static str, usize> =
+            std::collections::HashMap::new();
         // The case is rebuilt without runs of commands right after runs are deleted by their choices, and
         // without each command right after spans are (ADR 0068); the other edits of the choices follow.
         // Rebuilt before the deletions by choices, a deletion that happens to merge two deliveries into
@@ -324,9 +334,13 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
         for k in 0..n {
             let at = (from + k) % n;
             let (pass, candidate) = &all[at];
+            if give_up && failures.get(pass).is_some_and(|&f| f >= GIVE_UP) {
+                continue;
+            }
             if exec.runs >= budget {
                 break 'improve;
             }
+            let runs_before = exec.runs;
             let accepts = |outcome: &Outcome, record: &Record| {
                 matches!(outcome, Outcome::Fail(v) if v.same_failure(&violation))
                     && shortlex_lt(&record.drawn, &best.drawn)
@@ -355,7 +369,11 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
                     bisect(exec, &mut accepted, i, budget, &mut trace);
                 }
                 from = at;
+                give_up = true;
                 continue 'improve;
+            }
+            if exec.runs > runs_before {
+                *failures.entry(pass).or_default() += 1;
             }
             // A lowered or zeroed value that now draws a different number of choices shifts every choice after
             // it. Keep the rest of the test case as it was instead.
@@ -374,9 +392,14 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
                 {
                     accepted.push((record, v));
                     from = at;
+                    give_up = true;
                     continue 'improve;
                 }
             }
+        }
+        if give_up && failures.values().any(|&f| f >= GIVE_UP) {
+            give_up = false;
+            continue 'improve;
         }
         break;
     }
