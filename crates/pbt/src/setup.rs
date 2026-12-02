@@ -632,15 +632,25 @@ fn vms<'a>(
     let services_of = services.clone();
     // Every test case restores the same saved states, so the next one's VMs can be restored while this one
     // runs, and left paused until it starts: a restore takes 110 ms or more, mostly in the framework.
-    let to_restore: std::sync::Arc<Vec<(pbt_vm::VmConfig, PathBuf, u16)>> = std::sync::Arc::new(
+    let to_restore: std::sync::Arc<Vec<ToRestore>> = std::sync::Arc::new(
         saved
             .iter()
-            .map(|vm| (vm.config.clone(), vm.state.clone(), vm.entry))
-            .chain(
-                saved_runs
-                    .iter()
-                    .map(|r| (r.image.config.clone(), r.image.state.clone(), r.run.port)),
-            )
+            .map(|vm| {
+                (
+                    vm.config.clone(),
+                    vm.state.clone(),
+                    vm.entry,
+                    vm._files.clone(),
+                )
+            })
+            .chain(saved_runs.iter().map(|r| {
+                (
+                    r.image.config.clone(),
+                    r.image.state.clone(),
+                    r.run.port,
+                    r.image.files.clone(),
+                )
+            }))
             .collect(),
     );
     // How many test cases ahead are restored (ADR 0072): `PBT_RESTORE_AHEAD`, 0 to restore each when it
@@ -654,6 +664,10 @@ fn vms<'a>(
         std::sync::Arc<std::sync::atomic::AtomicBool>,
     );
     let mut spare: std::collections::VecDeque<Spare> = std::collections::VecDeque::new();
+    // Set once the test is over, so that a restore ahead that has not started does not.
+    let over = Over(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
     let factory = move || {
         let fail = |name: &str, e: std::io::Error| -> ! {
             let e = format!("restore: {e}");
@@ -789,7 +803,7 @@ fn vms<'a>(
             let handles: Vec<_> = paused
                 .into_iter()
                 .zip(to_restore.iter())
-                .map(|(vm, (_, state, _))| {
+                .map(|(vm, (_, state, _, _))| {
                     let endpoints = endpoints.clone();
                     scope.spawn(move || {
                         let mut vm = vm?;
@@ -807,8 +821,9 @@ fn vms<'a>(
             let to_restore = std::sync::Arc::clone(&to_restore);
             let needed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let waits = std::sync::Arc::clone(&needed);
+            let over = std::sync::Arc::clone(&over.0);
             spare.push_back((
-                std::thread::spawn(move || restore_paused(&to_restore, Some(&waits))),
+                std::thread::spawn(move || restore_paused(&to_restore, Some((&waits, &over)))),
                 needed,
             ));
         }
@@ -1139,7 +1154,11 @@ pub(crate) fn vm_image(
         pinned,
         image,
         files: Saved {
-            files: vec![state.clone(), config.machine_id.clone(), disk],
+            _files: std::sync::Arc::new(SavedFiles(vec![
+                state.clone(),
+                config.machine_id.clone(),
+                disk,
+            ])),
         },
         config,
         state,
@@ -1188,6 +1207,10 @@ fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
 /// otherwise (ADR 0072).
 const RESTORE_AHEAD: usize = 3;
 
+/// What a test case's VMs are restored from: each one's configuration, saved state, entry port, and the
+/// saved files, held while it is restored.
+type ToRestore = (pbt_vm::VmConfig, PathBuf, u16, Saved);
+
 /// The VMs being restored in this process, by every test running in it, and a signal when that falls.
 static RESTORING: (std::sync::Mutex<usize>, std::sync::Condvar) =
     (std::sync::Mutex::new(0), std::sync::Condvar::new());
@@ -1206,22 +1229,31 @@ fn restore_limit() -> usize {
 /// of its test case, with `ahead`, first waits until fewer VMs than the limit are being restored, or until
 /// its test case needs it (`ahead` is set); one for a test case that is starting does not wait.
 fn restore_paused(
-    to_restore: &[(pbt_vm::VmConfig, PathBuf, u16)],
-    ahead: Option<&std::sync::atomic::AtomicBool>,
+    to_restore: &[ToRestore],
+    ahead: Option<(
+        &std::sync::atomic::AtomicBool,
+        &std::sync::atomic::AtomicBool,
+    )>,
 ) -> Vec<std::io::Result<pbt_vm::Vm>> {
+    use std::sync::atomic::Ordering::SeqCst;
     let n = to_restore.len();
     {
         let (restoring, fell) = &RESTORING;
         let mut now = restoring.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(needed) = ahead {
+        if let Some((needed, over)) = ahead {
             let _timer = pbt_runtime::timing::start("vm.restore ahead: waiting");
             let limit = restore_limit();
-            while *now > 0 && *now + n > limit && !needed.load(std::sync::atomic::Ordering::SeqCst)
-            {
+            while *now > 0 && *now + n > limit && !needed.load(SeqCst) && !over.load(SeqCst) {
                 now = fell
                     .wait_timeout(now, std::time::Duration::from_millis(5))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
+            }
+            if over.load(SeqCst) && !needed.load(SeqCst) {
+                return to_restore
+                    .iter()
+                    .map(|_| Err(std::io::Error::other("the test is over")))
+                    .collect();
             }
         }
         *now += n;
@@ -1231,7 +1263,7 @@ fn restore_paused(
     std::thread::scope(|scope| {
         let handles: Vec<_> = to_restore
             .iter()
-            .map(|(config, state, entry)| {
+            .map(|(config, state, entry, _)| {
                 scope.spawn(move || pbt_vm::Vm::restore_paused(config, state, Vec::new(), *entry))
             })
             .collect();
@@ -1240,6 +1272,15 @@ fn restore_paused(
             .map(|h| h.join().expect("the restore thread"))
             .collect()
     })
+}
+
+/// Marks a test over when its factory is dropped, for the restores ahead it started.
+struct Over(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Counts `n` VMs out of `RESTORING` when their restore is over, however it ends.
@@ -1254,13 +1295,18 @@ impl Drop for Restoring {
 }
 
 /// A saved VM's files, removed when the run that made them is over.
+#[derive(Clone)]
 pub(crate) struct Saved {
-    files: Vec<PathBuf>,
+    _files: std::sync::Arc<SavedFiles>,
 }
 
-impl Drop for Saved {
+/// The files of a saved VM, removed when the last `Saved` that holds them is dropped: a restore ahead of
+/// its test case may still be reading them when the run that made them is over (ADR 0072).
+struct SavedFiles(Vec<PathBuf>);
+
+impl Drop for SavedFiles {
     fn drop(&mut self) {
-        for f in &self.files {
+        for f in &self.0 {
             let _ = std::fs::remove_file(f);
         }
     }
