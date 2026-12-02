@@ -1,8 +1,9 @@
 //! Stateful testing: generate commands from a model, run them against the SUT, and check each response.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
-use crate::choices::Choices;
+use crate::choices::{Choices, Record, Span};
 use crate::generate::more;
 use crate::search::{self, Config, Outcome, RunResult, Violation};
 use crate::timing;
@@ -54,6 +55,22 @@ pub trait StateMachine {
     fn reached_new(&self) -> bool {
         false
     }
+
+    /// Makes the next test case that starts afresh run `steps` as the same commands, drawing whatever
+    /// choices make them now, and skipping one that cannot be made: the shrinker's rebuilding of a case
+    /// without some of its commands. Returns whether the machine can.
+    fn rebuild(&self, _steps: Vec<Rebuilt<Self::Command>>) -> bool {
+        false
+    }
+}
+
+/// A command of a test case being rebuilt: the command, the choices its span drew, and the spans inside
+/// it, relative to its start.
+#[derive(Debug, Clone)]
+pub struct Rebuilt<C> {
+    pub command: C,
+    pub drawn: Vec<u64>,
+    pub spans: Vec<Span>,
 }
 
 /// The result of a stateful run, with the commands of the shrunk case when it failed.
@@ -75,18 +92,60 @@ pub fn check<M: StateMachine>(
     machine.prepare(config.seed);
     let new_sut = RefCell::new(new_sut);
     let last_steps = RefCell::new(Vec::new());
-    let mut test = |c: &mut Choices| {
+    // The commands of every test case run, by its choices, for rebuilding one without some of them.
+    let commands_of: RefCell<HashMap<Vec<u64>, Vec<M::Command>>> = RefCell::new(HashMap::new());
+    let run_one = |c: &mut Choices| {
         let mut steps = last_steps.borrow_mut();
         steps.clear();
-        run_case(
+        let outcome = run_case(
             machine,
             &mut *new_sut.borrow_mut(),
             max_steps,
             c,
             &mut steps,
-        )
+        );
+        commands_of
+            .borrow_mut()
+            .insert(c.drawn().to_vec(), steps.clone());
+        outcome
     };
-    let result = search::run_building(config, &mut test, || machine.reached_new());
+    let mut test = |c: &mut Choices| run_one(c);
+    let mut rebuild = |record: &Record, delete: &[usize]| {
+        let outer = record.outermost();
+        let steps: Vec<Rebuilt<M::Command>> = {
+            let commands = commands_of.borrow();
+            let commands = commands.get(&record.drawn)?;
+            if outer.len() < commands.len() {
+                return None;
+            }
+            commands
+                .iter()
+                .zip(&outer)
+                .enumerate()
+                .filter(|(i, _)| !delete.contains(i))
+                .map(|(_, (command, s))| Rebuilt {
+                    command: command.clone(),
+                    drawn: record.drawn[s.start..s.end].to_vec(),
+                    spans: record
+                        .spans
+                        .iter()
+                        .filter(|t| s.start <= t.start && t.end <= s.end && t.len() < s.len())
+                        .map(|t| Span {
+                            start: t.start - s.start,
+                            end: t.end - s.start,
+                        })
+                        .collect(),
+                })
+                .collect()
+        };
+        if !machine.rebuild(steps) {
+            return None;
+        }
+        let mut c = Choices::random(0);
+        let outcome = run_one(&mut c);
+        Some((outcome, c.into_record()))
+    };
+    let result = search::run_building(config, &mut test, || machine.reached_new(), &mut rebuild);
     let steps = match &result {
         RunResult::Passed { .. } => Vec::new(),
         RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => {
