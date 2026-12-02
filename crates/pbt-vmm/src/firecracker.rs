@@ -234,7 +234,18 @@ impl Firecracker {
                 "mem_backend": {"backend_type": "File", "backend_path": memory},
                 "resume_vm": false,
             }),
-        )
+        )?;
+        // TEMPORARY: PBT_PREFAULT=none turns prefaulting off, for measuring it.
+        if std::env::var("PBT_PREFAULT").is_ok_and(|v| v == "none") {
+            return Ok(());
+        }
+        let pid = self.child.as_ref().map(Child::id).ok_or("firecracker has stopped")?;
+        let t = Instant::now();
+        let bytes = prefault(pid, Path::new(&memory)).map_err(|e| format!("prefault: {e}"))?;
+        if std::env::var_os("PBT_PROFILE").is_some() {
+            eprintln!("[prefault] {} MiB in {:?}", bytes >> 20, t.elapsed());
+        }
+        Ok(())
     }
 
     /// Sends one request to Firecracker's API and waits for its answer.
@@ -318,6 +329,55 @@ impl Firecracker {
             let _ = child.wait();
         }
     }
+}
+
+/// Maps every page of the restored guest's memory into Firecracker before the guest runs, by reading
+/// Firecracker's mapping of the memory file. Firecracker maps the file lazily, so otherwise the guest
+/// faults its memory in while it serves the first requests after a restore, which then take far longer
+/// than they do on macOS, where Virtualization.framework restores memory whole.
+fn prefault(pid: u32, memory: &Path) -> io::Result<usize> {
+    let memory = fs::canonicalize(memory)?;
+    let memory = memory.to_string_lossy();
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps"))?;
+    let mut buffer = vec![0u8; 8 << 20];
+    let mut total = 0;
+    for line in maps.lines().filter(|l| l.ends_with(&*memory)) {
+        let range = line.split(' ').next().unwrap_or_default();
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let parse = |h: &str| usize::from_str_radix(h, 16).map_err(io::Error::other);
+        let (mut at, end) = (parse(start)?, parse(end)?);
+        while at < end {
+            let n = buffer.len().min(end - at);
+            let local = libc::iovec {
+                iov_base: buffer.as_mut_ptr().cast(),
+                iov_len: n,
+            };
+            let remote = libc::iovec {
+                iov_base: at as *mut libc::c_void,
+                iov_len: n,
+            };
+            // SAFETY: reads into our own buffer, of the length given.
+            let read = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
+            if read <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if std::env::var_os("PBT_PREFAULT_WRITE").is_some() {
+                let local = libc::iovec {
+                    iov_base: buffer.as_mut_ptr().cast(),
+                    iov_len: read as usize,
+                };
+                // SAFETY: writes back what was just read.
+                if unsafe { libc::process_vm_writev(pid as libc::pid_t, &local, 1, &remote, 1, 0) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            at += read as usize;
+            total += read as usize;
+        }
+    }
+    Ok(total)
 }
 
 /// The machine state's file and the guest memory's file, as absolute paths, since Firecracker runs in

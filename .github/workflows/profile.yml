@@ -27,13 +27,14 @@ jobs:
 
   profile:
     needs: guest
-    name: ${{ matrix.entry }}
+    name: ${{ matrix.entry }} prefault=${{ matrix.prefault }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        entry: [kv-store, loyalty, notices]
+        entry: [canvases, rooms]
+        prefault: [none, read, write]
     steps:
       - uses: actions/checkout@v7
       - name: Let the VM driver use KVM and user namespaces (ADR 0068)
@@ -64,6 +65,8 @@ jobs:
           entry=${{ matrix.entry }}
           vmstat -t 5 > vmstat.log &
           test="${entry//-/_}_vm"
+          export PBT_PREFAULT=${{ matrix.prefault }}
+          if [ "$PBT_PREFAULT" = write ]; then export PBT_PREFAULT_WRITE=1; fi
           PBT_PROFILE=1 devbox run -- cargo test -p pbt-corpus --test "$test" -- --ignored --nocapture --test-threads=1 correct 2>&1 | tee test.log | grep -E "^\[profile\]|per test case|test result" || true
           kill %1
       - name: Summary
@@ -74,3 +77,7 @@ jobs:
           echo "== vmstat (us sy id wa st), averages"
           awk 'NR>2 {us+=$13; sy+=$14; id+=$15; wa+=$16; st+=$17; n++} END {if (n) printf "us %.0f sy %.0f id %.0f wa %.0f st %.0f (n=%d)\n", us/n, sy/n, id/n, wa/n, st/n, n}' vmstat.log
           grep -E "^\[profile\]" test.log
+          echo "== prefault"
+          grep -h '^\[prefault\]' test.log | head -5
+          echo "== result"
+          grep -E "false alarm|test result" test.log | cut -c1-400
