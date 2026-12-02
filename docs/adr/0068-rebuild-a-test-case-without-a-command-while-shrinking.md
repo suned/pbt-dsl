@@ -1,6 +1,6 @@
 # 0068. Rebuild a test case without a command while shrinking
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-01
 - **Deciders:** project owner
 - **Related:** [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

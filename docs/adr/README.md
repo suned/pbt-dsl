@@ -104,4 +104,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0065](0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md) | Delete runs of commands and shifted picks while shrinking | Proposed |
 | [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) | Judge shrinking by an order and a ratchet, and measure it over seeds | Accepted |
 | [0067](0067-answer-a-request-open-at-the-save-once-the-vm-is-restored.md) | Answer a request open at the save once the VM is restored | Accepted |
-| [0068](0068-rebuild-a-test-case-without-a-command-while-shrinking.md) | Rebuild a test case without a command while shrinking | Proposed |
+| [0068](0068-rebuild-a-test-case-without-a-command-while-shrinking.md) | Rebuild a test case without a command while shrinking | Accepted |
