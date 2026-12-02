@@ -8,6 +8,7 @@
 mod common;
 
 use common::{CANVASES, Mode};
+use pbt_corpus::shape::Size;
 
 #[test]
 #[ignore]
@@ -24,7 +25,19 @@ fn slow_miss() {
 #[test]
 #[ignore]
 fn backtracking_name() {
-    common::assert_caught(&CANVASES, Mode::Vm, "backtracking-name", 300);
+    common::assert_caught_within(
+        &CANVASES,
+        Mode::Vm,
+        "backtracking-name",
+        300,
+        Size {
+            steps: 2,
+            chars: 23,
+            magnitude: 0,
+            elements: 0,
+        },
+        common::NOISY_TIME,
+    );
 }
 
 #[test]

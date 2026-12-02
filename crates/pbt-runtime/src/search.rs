@@ -2,8 +2,11 @@
 
 use std::collections::HashMap;
 
+use std::time::{Duration, Instant};
+
 use crate::choices::{Choices, Record};
 use crate::rng::{Rng, case_seed};
+use crate::timing;
 
 /// Mixed into a test case's seed for the choice of whether, and on which, it builds (ADR 0057).
 const BUILDING: u64 = 0x6275_696c_6469_6e67;
@@ -126,6 +129,7 @@ pub fn run_building(
 ) -> RunResult {
     let mut exec = Executor::new(test);
     let mut kept: Vec<Vec<u64>> = Vec::new();
+    let generating = timing::start("run.generate");
     for case in 0..config.max_cases {
         let seed = case_seed(config.seed, case as u64);
         // A stream of its own, so that a test case that starts afresh draws what it did before this.
@@ -149,12 +153,16 @@ pub fn run_building(
         let Outcome::Fail(violation) = outcome else {
             continue;
         };
+        drop(generating);
+        let shrinking = timing::start("run.shrink");
         let accepted = shrink(
             &mut exec,
             choices.into_record(),
             violation,
             config.max_shrinks,
         );
+        drop(shrinking);
+        let _confirming = timing::start("run.confirm");
         let shrink_attempts = exec.runs;
         let (record, violation) = accepted.last().expect("the failing case").clone();
         let failure = Failure {
@@ -256,21 +264,25 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
     budget: usize,
 ) -> Vec<(Record, Violation)> {
     let mut accepted = vec![(best, violation)];
+    let mut trace = Trace::new();
     // After an improvement, the passes go on from where it was found rather than from the start, and
     // shrinking ends once a whole round of them finds nothing: a value that has been simplified is not
     // tried again before every other value has had its turn.
     let mut from = 0;
     'improve: loop {
         let (best, violation) = accepted.last().expect("the failing case").clone();
-        let all = candidates(&best);
+        let all = candidates_by_pass(&best);
         let n = all.len();
         for k in 0..n {
             let at = (from + k) % n;
-            let candidate = &all[at];
+            let (pass, candidate) = &all[at];
             if exec.runs >= budget {
                 break 'improve;
             }
-            let (outcome, record) = exec.run(candidate);
+            let (outcome, record) = trace.run(exec, pass, candidate, |outcome, record| {
+                matches!(outcome, Outcome::Fail(v) if v.same_failure(&violation))
+                    && shortlex_lt(&record.drawn, &best.drawn)
+            });
             // Only when the run drew the lowered value: a test that behaves differently from run to run may
             // fail the same way before it reaches that choice.
             let lowered = lowered_choice(&best.drawn, candidate)
@@ -281,7 +293,7 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
             {
                 accepted.push((record, v));
                 if let Some(i) = lowered {
-                    bisect(exec, &mut accepted, i, budget);
+                    bisect(exec, &mut accepted, i, budget, &mut trace);
                 }
                 from = at;
                 continue 'improve;
@@ -291,7 +303,11 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
             if let Some(realigned) = realigned(&best, &record, candidate)
                 && exec.runs < budget
             {
-                let (outcome, record) = exec.run(&realigned);
+                let (outcome, record) =
+                    trace.run(exec, "realign", &realigned, |outcome, record| {
+                        matches!(outcome, Outcome::Fail(v) if v.same_failure(&violation))
+                            && shortlex_lt(&record.drawn, &best.drawn)
+                    });
                 if let Outcome::Fail(v) = outcome
                     && v.same_failure(&violation)
                     && shortlex_lt(&record.drawn, &best.drawn)
@@ -304,7 +320,50 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
         }
         break;
     }
+    timing::shrink(trace.accepted);
     accepted
+}
+
+/// What shrinking ran, by pass, when timings are measured (`timing`).
+struct Trace {
+    started: Instant,
+    accepted: Vec<timing::Accepted>,
+}
+
+impl Trace {
+    fn new() -> Self {
+        Trace {
+            started: Instant::now(),
+            accepted: Vec::new(),
+        }
+    }
+
+    /// Runs `candidate` for pass `pass`, and counts it, with whether `accepts` accepts what it gave.
+    fn run<F: FnMut(&mut Choices) -> Outcome>(
+        &mut self,
+        exec: &mut Executor<F>,
+        pass: &'static str,
+        candidate: &[u64],
+        accepts: impl FnOnce(&Outcome, &Record) -> bool,
+    ) -> (Outcome, Record) {
+        if !timing::enabled() {
+            return exec.run(candidate);
+        }
+        let (runs, started) = (exec.runs, Instant::now());
+        let (outcome, record) = exec.run(candidate);
+        let took: Duration = started.elapsed();
+        let accepted = accepts(&outcome, &record);
+        timing::pass(pass, exec.runs > runs, accepted, took);
+        if accepted {
+            self.accepted.push(timing::Accepted {
+                runs: exec.runs,
+                after: self.started.elapsed(),
+                pass,
+                choices: record.drawn.len(),
+            });
+        }
+        (outcome, record)
+    }
 }
 
 /// When `candidate` changed choices of `best` only inside one span, and running it gave `after`, in which
@@ -355,6 +414,7 @@ fn bisect<F: FnMut(&mut Choices) -> Outcome>(
     accepted: &mut Vec<(Record, Violation)>,
     i: usize,
     budget: usize,
+    trace: &mut Trace,
 ) {
     // `lowered` tries 0 first, so 0 is known not to fail the same way, unless it is the value that failed.
     let (mut lo, mut hi) = (0, accepted.last().expect("the lowered case").0.drawn[i]);
@@ -363,7 +423,10 @@ fn bisect<F: FnMut(&mut Choices) -> Outcome>(
         let mid = lo + (hi - lo) / 2;
         let mut c = best.drawn.clone();
         c[i] = mid;
-        let (outcome, record) = exec.run(&c);
+        let (outcome, record) = trace.run(exec, "bisect", &c, |outcome, record| {
+            matches!(outcome, Outcome::Fail(v) if v.same_failure(violation))
+                && shortlex_lt(&record.drawn, &best.drawn)
+        });
         match outcome {
             Outcome::Fail(v)
                 if v.same_failure(violation) && shortlex_lt(&record.drawn, &best.drawn) =>
@@ -385,6 +448,14 @@ fn bisect<F: FnMut(&mut Choices) -> Outcome>(
 /// Every edit the shrinker tries on `record`, in the order it tries them. A record for which none of these
 /// gives a smaller sequence that fails the same way is locally minimal.
 pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
+    candidates_by_pass(record)
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect()
+}
+
+/// [`candidates`], each with the name of the pass that makes it.
+fn candidates_by_pass(record: &Record) -> Vec<(&'static str, Vec<u64>)> {
     let drawn = &record.drawn;
     let mut out = Vec::new();
 
@@ -407,7 +478,7 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
     while k >= 2 {
         for i in (0..=outer.len() - k).step_by(k) {
             let (start, end) = (outer[i].start, outer[i + k - 1].end);
-            out.push([&drawn[..start], &drawn[end..]].concat());
+            out.push(("delete runs", [&drawn[..start], &drawn[end..]].concat()));
         }
         k /= 2;
     }
@@ -416,7 +487,7 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
     let mut spans = record.spans.clone();
     spans.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for s in spans {
-        out.push([&drawn[..s.start], &drawn[s.end..]].concat());
+        out.push(("delete span", [&drawn[..s.start], &drawn[s.end..]].concat()));
     }
 
     // 1a. Zero each span, largest first: every choice in it becomes 0, so a structured value (an object, a
@@ -427,7 +498,7 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
         if drawn[s.start..s.end].iter().any(|&v| v != 0) {
             let mut c = drawn.clone();
             c[s.start..s.end].iter_mut().for_each(|v| *v = 0);
-            out.push(c);
+            out.push(("zero span", c));
         }
     }
 
@@ -450,11 +521,11 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
         for at in next.into_iter().take(4) {
             let mut inserted = deleted.clone();
             inserted.insert(at, 0);
-            out.push(inserted);
+            out.push(("delete span, realign", inserted));
             if at < deleted.len() {
                 let mut removed = deleted.clone();
                 removed.remove(at);
-                out.push(removed);
+                out.push(("delete span, realign", removed));
             }
         }
     }
@@ -481,7 +552,10 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
                 if drawn[u.start..u.end] == drawn[t.start..t.end] {
                     continue;
                 }
-                out.push([&deleted[..start], &drawn[u.start..u.end], &deleted[end..]].concat());
+                out.push((
+                    "delete span, move choices",
+                    [&deleted[..start], &drawn[u.start..u.end], &deleted[end..]].concat(),
+                ));
             }
         }
     }
@@ -495,7 +569,7 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
             if deleted[at] > 0 {
                 let mut lowered = deleted.clone();
                 lowered[at] -= 1;
-                out.push(lowered);
+                out.push(("delete span, lower next", lowered));
             }
         }
     }
@@ -503,7 +577,7 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
     // 2. Delete blocks of 8, 4, 2 and 1 choices.
     for k in [8, 4, 2, 1] {
         for i in (0..drawn.len().saturating_sub(k - 1)).rev() {
-            out.push([&drawn[..i], &drawn[i + k..]].concat());
+            out.push(("delete block", [&drawn[..i], &drawn[i + k..]].concat()));
         }
     }
 
@@ -512,7 +586,7 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
         for lower in lowered(v) {
             let mut c = drawn.clone();
             c[i] = lower;
-            out.push(c);
+            out.push(("lower one", c));
         }
     }
 
@@ -524,7 +598,7 @@ pub fn candidates(record: &Record) -> Vec<Vec<u64>> {
                     let mut c = drawn.clone();
                     c[i] = lower;
                     c[j] = lower;
-                    out.push(c);
+                    out.push(("lower two equal", c));
                 }
             }
         }

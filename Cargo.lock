@@ -926,6 +926,7 @@ name = "pbt-dsl"
 version = "0.1.0"
 dependencies = [
  "apollo-compiler",
+ "libc",
  "pbt-api-gateway",
  "pbt-cognito",
  "pbt-eventbridge",
@@ -978,6 +979,7 @@ dependencies = [
  "pbt-http",
  "pbt-lambda-runtime",
  "pbt-runner",
+ "pbt-runtime",
  "serde_json",
 ]
 
@@ -992,7 +994,9 @@ dependencies = [
 name = "pbt-net"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pbt-runner",
+ "pbt-runtime",
  "smoltcp",
 ]
 
@@ -1033,6 +1037,7 @@ dependencies = [
  "pbt-lambda",
  "pbt-net",
  "pbt-runner",
+ "pbt-runtime",
  "serde_json",
 ]
 

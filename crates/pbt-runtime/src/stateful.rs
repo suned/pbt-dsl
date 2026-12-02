@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use crate::choices::Choices;
 use crate::generate::more;
 use crate::search::{self, Config, Outcome, RunResult, Violation};
+use crate::timing;
 
 pub trait StateMachine {
     type Model;
@@ -103,8 +104,12 @@ fn run_case<M: StateMachine>(
     c: &mut Choices,
     steps: &mut Vec<M::Command>,
 ) -> Outcome {
+    let _case = timing::start("case");
     let mut model = machine.init_model();
-    let mut sut = new_sut();
+    let sut = timing::time("case.set-up", &mut *new_sut);
+    // Dropped last, so that tearing the SUT down is measured on its own.
+    let mut sut = TornDown(Some(sut));
+    let sut = sut.0.as_mut().expect("the SUT");
     machine.begin(c);
     let mut counted = 0;
     while counted < max_steps {
@@ -121,19 +126,31 @@ fn run_case<M: StateMachine>(
                 c.stopped = true;
                 return None;
             }
-            let command = machine.gen_command(&model, c)?;
-            let response = machine.run(&mut sut, &model, &command, c);
+            let command = timing::time("case.generate", || machine.gen_command(&model, c))?;
+            let response = timing::time("case.step", || machine.run(sut, &model, &command, c));
             Some((command, response))
         }) else {
             break;
         };
         steps.push(command.clone());
-        if let Err(v) = machine.check(&mut model, &command, &response) {
+        if let Err(v) = timing::time("case.check", || {
+            machine.check(&mut model, &command, &response)
+        }) {
             return Outcome::Fail(v);
         }
     }
-    match machine.finish(&mut sut, &mut model) {
+    match timing::time("case.finish", || machine.finish(sut, &mut model)) {
         Ok(()) => Outcome::Pass,
         Err(v) => Outcome::Fail(v),
+    }
+}
+
+/// Drops the SUT it holds as phase `case.tear-down` (`timing`).
+struct TornDown<S>(Option<S>);
+
+impl<S> Drop for TornDown<S> {
+    fn drop(&mut self) {
+        let sut = self.0.take();
+        timing::time("case.tear-down", || drop(sut));
     }
 }

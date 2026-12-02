@@ -202,6 +202,8 @@ pub struct Infra {
     consumers: Mutex<Vec<(usize, Consumer)>>,
     dependencies: Vec<DependencyDef>,
     routing: Mutex<Routing>,
+    /// How long the service must have sent nothing new for a step to be over (`QUIET`).
+    quiet: Duration,
 }
 
 /// Whether one of the framework's own consumers is waiting for messages, with nothing in progress.
@@ -398,7 +400,15 @@ impl Infra {
             consumers: Mutex::new(Vec::new()),
             dependencies: dependencies.to_vec(),
             routing: Mutex::new(routing),
+            quiet: QUIET,
         })
+    }
+
+    /// Sets how long the service must have sent nothing new for a step to be over, in place of `QUIET`: for
+    /// in-memory fakes, which answer at once, so that measuring the shrinker over many seeds does not wait
+    /// on a margin meant for real services.
+    pub fn set_quiet(&mut self, quiet: Duration) {
+        self.quiet = quiet;
     }
 
     /// Adds one of the framework's own consumers of dependency `i`, such as a Lambda event source's poller
@@ -638,17 +648,25 @@ impl Infra {
     /// request is being handled, and the service has sent nothing new for a moment (ADR 0037). Whether it
     /// was done.
     pub fn settle(&self, deadline: Instant) -> bool {
+        let _timer = pbt_runtime::timing::start("wait.imitations");
         loop {
             let now = Instant::now();
             let mut wait = None;
+            // Why it waits, for `PBT_TIMINGS`.
+            let mut why = "wait.imitations: quiet";
             for (i, h) in self.hosts.iter().enumerate() {
                 let inner = h.shared.inner.lock().expect("imitation");
                 if inner.busy > 0 || !(inner.instance.idle() || self.consumed(i, inner.held.len()))
                 {
+                    why = if inner.busy > 0 {
+                        "wait.imitations: busy"
+                    } else {
+                        "wait.imitations: not idle"
+                    };
                     wait = Some(Duration::from_millis(2));
                     break;
                 }
-                let quiet = inner.last_activity + QUIET;
+                let quiet = inner.last_activity + self.quiet;
                 if quiet > now {
                     wait = Some(wait.map_or(quiet - now, |w: Duration| w.max(quiet - now)));
                 }
@@ -659,7 +677,9 @@ impl Infra {
             if now >= deadline {
                 return false;
             }
-            thread::sleep(wait.min(deadline - now).max(Duration::from_millis(1)));
+            pbt_runtime::timing::time(why, || {
+                thread::sleep(wait.min(deadline - now).max(Duration::from_millis(1)))
+            });
         }
     }
 
@@ -979,6 +999,14 @@ fn serve(mut stream: impl Connection, secure: bool, reached: &Reached) -> io::Re
             inner.busy -= 1;
             shared.changed.notify_all();
             let (mut inner, handled) = invocations(reached, inner, id, handled);
+            // Once the test case is over, nothing will answer a held request or send on a session: its
+            // imitation has let go of those it held. Under the lock, so that one held just before is among
+            // them (`Drop for Infra`).
+            if matches!(handled, Handled::Held | Handled::Upgrade { .. })
+                && reached.stop.load(Ordering::SeqCst)
+            {
+                return Ok(());
+            }
             match handled {
                 Handled::Answer { answer, poll } => {
                     if !poll {

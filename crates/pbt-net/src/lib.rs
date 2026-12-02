@@ -39,6 +39,9 @@ use smoltcp::wire::{
 /// The host's address on the guest network, the guest's default gateway and its name server.
 pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 
+/// The gateway's MAC address.
+const GATEWAY_MAC: [u8; 6] = [0x02, 0, 0, 0, 0, 0x02];
+
 /// The port the gateway answers name lookups on.
 const DNS_PORT: u16 = 53;
 
@@ -109,12 +112,84 @@ pub struct Connection {
     pub complete: Option<StdInstant>,
 }
 
+/// A connection the gateway accepted and holds open without answering (ADR 0067): what a restored guest
+/// still waits on, and what the network that takes it over needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub guest_mac: [u8; 6],
+    pub guest: SocketAddrV4,
+    pub destination: SocketAddrV4,
+    /// The host the guest looked up for the destination.
+    pub host: String,
+    /// The window scale the guest offered in its SYN, which applies to the windows it advertises: the
+    /// gateway accepts every one offered.
+    pub window_shift: Option<u8>,
+    /// What the guest sent on it.
+    pub request: Vec<u8>,
+}
+
+impl Held {
+    /// One line: the guest's MAC address, its address, the destination, the host, the window scale (`-` for
+    /// none), and the request in hex.
+    pub fn to_line(&self) -> String {
+        let hex = |bytes: &[u8], sep: &str| {
+            bytes
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(sep)
+        };
+        format!(
+            "{} {} {} {} {} {}",
+            hex(&self.guest_mac, ":"),
+            self.guest,
+            self.destination,
+            self.host,
+            self.window_shift.map_or("-".to_string(), |s| s.to_string()),
+            hex(&self.request, "")
+        )
+    }
+
+    pub fn from_line(line: &str) -> Option<Held> {
+        let mut parts = line.split(' ');
+        let mac: Vec<u8> = parts
+            .next()?
+            .split(':')
+            .map(|b| u8::from_str_radix(b, 16).ok())
+            .collect::<Option<_>>()?;
+        let guest = parts.next()?.parse().ok()?;
+        let destination = parts.next()?.parse().ok()?;
+        let host = parts.next()?.to_string();
+        let window_shift = match parts.next()? {
+            "-" => None,
+            shift => Some(shift.parse().ok()?),
+        };
+        let hex = parts.next().unwrap_or("");
+        let request = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect::<Option<_>>()?;
+        Some(Held {
+            guest_mac: mac.try_into().ok()?,
+            guest,
+            destination,
+            host,
+            window_shift,
+            request,
+        })
+    }
+}
+
 /// The network of one VM. Dropping it stops the network thread.
 pub struct Network {
     log: Arc<Mutex<Log>>,
+    /// Connections of an earlier network to take over (`Network::adopt`).
+    adopt: Arc<Mutex<Vec<Held>>>,
     stop: Arc<AtomicBool>,
     /// Set to close every forwarded connection, and every one forwarded after.
     close: Arc<AtomicBool>,
+    /// Wakes the network thread, which otherwise waits for frames and host connections.
+    waker: UnixDatagram,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -128,6 +203,9 @@ struct Log {
     service_traffic: Option<StdInstant>,
     /// How many forwarded connections are open.
     forwarded: usize,
+    /// The connections accepted and not answered that are open, and when bytes were last read on any.
+    held: Vec<Held>,
+    held_read: Option<StdInstant>,
 }
 
 impl Network {
@@ -136,21 +214,38 @@ impl Network {
     pub fn start(path: &Path, mocks: Vec<Mock>, endpoints: Vec<Endpoint>) -> io::Result<Network> {
         let _ = std::fs::remove_file(path);
         let socket = UnixDatagram::bind(path)?;
-        socket.set_read_timeout(Some(Duration::from_millis(2)))?;
+        socket.set_nonblocking(true)?;
+        let (waker, woken) = UnixDatagram::pair()?;
+        woken.set_nonblocking(true)?;
+        waker.set_nonblocking(true)?;
         let peer = PathBuf::from(format!("{}.vmm", path.display()));
         let log = Arc::new(Mutex::new(Log::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let close = Arc::new(AtomicBool::new(false));
+        let adopt = Arc::new(Mutex::new(Vec::new()));
         let thread = {
-            let (log, stop, close) = (log.clone(), stop.clone(), close.clone());
-            thread::spawn(move || run(socket, peer, mocks, endpoints, log, stop, close))
+            let shared = Shared {
+                log: log.clone(),
+                stop: stop.clone(),
+                close: close.clone(),
+                adopt: adopt.clone(),
+                woken,
+            };
+            thread::spawn(move || run(socket, peer, mocks, endpoints, shared))
         };
         Ok(Network {
             log,
+            adopt,
             stop,
             close,
+            waker,
             thread: Some(thread),
         })
+    }
+
+    /// Wakes the network thread, to act on what was just asked of it.
+    fn wake(&self) {
+        let _ = self.waker.send(&[0]);
     }
 
     /// Closes every forwarded connection from the host's side, as a server or a load balancer closes an
@@ -159,6 +254,7 @@ impl Network {
     /// in the saved state whose other end belongs to this run (ADR 0045).
     pub fn close_forwarded(&self, timeout: Duration) -> bool {
         self.close.store(true, Ordering::SeqCst);
+        self.wake();
         let start = StdInstant::now();
         loop {
             if self.log.lock().expect("network log").forwarded == 0 {
@@ -169,6 +265,37 @@ impl Network {
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The connections the gateway accepted and holds open without answering: those to an endpoint with
+    /// neither a server nor a forward.
+    pub fn held(&self) -> Vec<Held> {
+        self.log.lock().expect("network log").held.clone()
+    }
+
+    /// Waits until nothing has been read on a held connection for `quiet`, so that a request the guest
+    /// was writing is complete, or until `timeout` has passed. Whether it was quiet.
+    pub fn wait_held_quiet(&self, quiet: Duration, timeout: Duration) -> bool {
+        let start = StdInstant::now();
+        loop {
+            let read = self.log.lock().expect("network log").held_read;
+            if read.is_none_or(|t| t.elapsed() >= quiet) {
+                return true;
+            }
+            if start.elapsed() > timeout {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Takes over connections a guest opened on another network, such as the one of the VM it was restored
+    /// from, and answers what it sent on them (ADR 0067): each is forwarded to this network's endpoint for
+    /// its host, with what the guest sent before, as if it had been opened here. A SYN on an established
+    /// connection makes the guest acknowledge it (RFC 5961), which gives the sequence numbers to go on with.
+    pub fn adopt(&self, held: Vec<Held>) {
+        self.adopt.lock().expect("adopt").extend(held);
+        self.wake();
     }
 
     /// The outbound connection attempts so far, in order, each recorded once.
@@ -192,6 +319,7 @@ impl Network {
 impl Drop for Network {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -271,6 +399,9 @@ struct Forwarded {
     awaiting: bool,
     /// Whether bytes were read from either side in the last `pump`.
     moved: bool,
+    /// When it was opened, and when the guest's first bytes were passed to the host, for `PBT_TIMINGS`.
+    opened: StdInstant,
+    sent: Option<StdInstant>,
 }
 
 impl Forwarded {
@@ -291,6 +422,7 @@ impl Forwarded {
             match self.stream.write(&self.to_host) {
                 Ok(n) => {
                     self.to_host.drain(..n);
+                    self.sent.get_or_insert_with(StdInstant::now);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => self.host_closed = true,
@@ -302,10 +434,13 @@ impl Forwarded {
             let _ = self.stream.shutdown(std::net::Shutdown::Write);
         }
         let mut buf = [0; 16384];
-        while !self.host_closed && self.to_guest.len() < 65536 {
+        while !self.host_closed && self.to_guest.len() < FORWARD_BUFFER {
             match self.stream.read(&mut buf) {
                 Ok(0) => self.host_closed = true,
                 Ok(n) => {
+                    if let Some(sent) = self.sent.take() {
+                        pbt_runtime::timing::record("net.forwarded: host answers", sent.elapsed());
+                    }
                     self.to_guest.extend_from_slice(&buf[..n]);
                     self.awaiting = false;
                     self.moved = true;
@@ -330,10 +465,14 @@ impl Forwarded {
 /// A connection the gateway accepted, from listen to close.
 struct Accepted {
     serve: Serve,
+    /// The guest's side of it.
+    guest: Option<Held>,
     destination: SocketAddrV4,
     /// The connection's entry in the log.
     entry: usize,
     read: Vec<u8>,
+    /// When bytes were last read on it.
+    last_read: Option<StdInstant>,
     done: bool,
 }
 
@@ -381,15 +520,30 @@ impl Names {
     }
 }
 
+/// What the network thread shares with its `Network`.
+struct Shared {
+    log: Arc<Mutex<Log>>,
+    stop: Arc<AtomicBool>,
+    close: Arc<AtomicBool>,
+    adopt: Arc<Mutex<Vec<Held>>>,
+    /// Readable when the thread is woken (`Network::wake`).
+    woken: UnixDatagram,
+}
+
 fn run(
     socket: UnixDatagram,
     peer: PathBuf,
     mocks: Vec<Mock>,
     endpoints: Vec<Endpoint>,
-    log: Arc<Mutex<Log>>,
-    stop: Arc<AtomicBool>,
-    close: Arc<AtomicBool>,
+    shared: Shared,
 ) {
+    let Shared {
+        log,
+        stop,
+        close,
+        adopt,
+        woken,
+    } = shared;
     let mut device = Frames {
         socket,
         peer,
@@ -398,9 +552,7 @@ fn run(
     let start = StdInstant::now();
     let now = || Instant::from_micros(start.elapsed().as_micros() as i64);
 
-    let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
-        0x02, 0, 0, 0, 0, 0x02,
-    ])));
+    let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(GATEWAY_MAC)));
     config.random_seed = 0x5eed;
     let mut iface = Interface::new(config, &mut device, now());
     iface.update_ip_addrs(|addrs| {
@@ -433,10 +585,34 @@ fn run(
     let mut accepted: HashMap<SocketHandle, Accepted> = HashMap::new();
     let mut seen: HashSet<(u16, Outbound)> = HashSet::new();
     let mut buf = vec![0; 65536];
+    // Connections of an earlier network taken over (ADR 0067).
+    let mut adopted: Vec<Adopted> = Vec::new();
 
     while !stop.load(Ordering::SeqCst) {
+        wait_ready(
+            &device,
+            &woken,
+            &accepted,
+            &adopted,
+            &mut iface,
+            &sockets,
+            now(),
+        );
+        adopted.extend(
+            std::mem::take(&mut *adopt.lock().expect("adopt"))
+                .into_iter()
+                .map(Adopted::new),
+        );
+        for a in &mut adopted {
+            a.probe(&device);
+        }
         while let Ok(n) = device.socket.recv(&mut buf) {
             let frame = buf[..n].to_vec();
+            // A segment of a connection taken over is not the stack's, which would reset it.
+            if let Some(a) = adopted.iter_mut().find(|a| a.owns(&frame)) {
+                a.receive(&frame, &device, &endpoints);
+                continue;
+            }
             if let Some((source_port, outbound)) = outbound_of(&frame)
                 && outbound.destination != SocketAddrV4::new(GATEWAY, DNS_PORT)
                 && seen.insert((source_port, outbound))
@@ -495,9 +671,11 @@ fn run(
                             handle,
                             Accepted {
                                 serve,
+                                guest: guest_of(&frame, dest, &host),
                                 destination: dest,
                                 entry,
                                 read: Vec::new(),
+                                last_read: None,
                                 done: false,
                             },
                         );
@@ -533,6 +711,7 @@ fn run(
                     f.host_closed = true;
                 }
                 if socket.state() != tcp::State::Listen && f.pump(socket) {
+                    pbt_runtime::timing::record("net.forwarded: connection", f.opened.elapsed());
                     finished.push(handle);
                 } else if f.service && f.awaiting && !f.host_closed {
                     awaiting += 1;
@@ -543,6 +722,9 @@ fn run(
             while socket.can_recv() {
                 let _ = socket.recv(|data| {
                     conn.read.extend_from_slice(data);
+                    if !data.is_empty() {
+                        conn.last_read = Some(StdInstant::now());
+                    }
                     (data.len(), ())
                 });
             }
@@ -589,12 +771,465 @@ fn run(
                 .values()
                 .filter(|c| matches!(c.serve, Serve::Forward(_)))
                 .count();
+            let held: Vec<&Accepted> = accepted
+                .iter()
+                .filter(|&(&handle, c)| {
+                    matches!(c.serve, Serve::Bytes)
+                        && !c.done
+                        && sockets.get::<tcp::Socket>(handle).state() == tcp::State::Established
+                })
+                .map(|(_, c)| c)
+                .collect();
+            log.held_read = held.iter().filter_map(|c| c.last_read).max();
+            log.held = held
+                .iter()
+                .filter_map(|c| {
+                    let mut held = c.guest.clone()?;
+                    held.request = c.read.clone();
+                    Some(held)
+                })
+                .collect();
             if service_moved {
                 log.service_traffic = Some(StdInstant::now());
             }
         }
+        for a in &mut adopted {
+            a.pump(&device);
+        }
+        adopted.retain(|a| !a.done);
         iface.poll(now(), &mut device, &mut sockets);
     }
+}
+
+/// Waits until there is something to do: a frame from the guest, bytes from the host on a connection the
+/// gateway passes on (or room to write what waits for it), a wake-up, or the stack's next timer. Nothing is
+/// polled, so that what arrives is passed on at once.
+fn wait_ready(
+    device: &Frames,
+    woken: &UnixDatagram,
+    accepted: &HashMap<SocketHandle, Accepted>,
+    adopted: &[Adopted],
+    iface: &mut Interface,
+    sockets: &SocketSet,
+    now: Instant,
+) {
+    use std::os::fd::AsRawFd;
+    let ready = |fd: i32, events: i16| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    let mut fds = vec![
+        ready(device.socket.as_raw_fd(), libc::POLLIN),
+        ready(woken.as_raw_fd(), libc::POLLIN),
+    ];
+    let mut host = |stream: &TcpStream, reading: bool, writing: bool| {
+        let events =
+            if reading { libc::POLLIN } else { 0 } | if writing { libc::POLLOUT } else { 0 };
+        if events != 0 {
+            fds.push(ready(stream.as_raw_fd(), events));
+        }
+    };
+    for conn in accepted.values() {
+        if let Serve::Forward(f) = &conn.serve {
+            host(
+                &f.stream,
+                !f.host_closed && f.to_guest.len() < FORWARD_BUFFER,
+                !f.to_host.is_empty(),
+            );
+        }
+    }
+    for a in adopted {
+        if let Some(stream) = &a.stream {
+            host(stream, !a.host_closed, !a.to_host.is_empty());
+        }
+    }
+    // At most this long, so that a missed wake-up costs no more.
+    let mut timeout = Duration::from_millis(100);
+    if let Some(d) = iface.poll_delay(now, sockets) {
+        timeout = timeout.min(Duration::from_micros(d.total_micros()));
+    }
+    if adopted.iter().any(|a| a.stream.is_none() && !a.done) {
+        timeout = timeout.min(Duration::from_millis(10));
+    }
+    for a in adopted.iter().filter(|a| a.waits_for_guest()) {
+        timeout = timeout.min(RESEND_AFTER.saturating_sub(a.progress.elapsed()));
+    }
+    // `poll` counts in milliseconds; rounding up keeps a timer just short of one from spinning.
+    let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    // SAFETY: `fds` is a valid array of `pollfd` of the length given, alive for the call.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    let mut drained = [0; 64];
+    while woken.recv(&mut drained).is_ok() {}
+}
+
+/// How much a forwarded connection reads from the host ahead of what the guest has taken.
+const FORWARD_BUFFER: usize = 65536;
+
+/// A connection of an earlier network taken over (ADR 0067), whose TCP this network speaks itself:
+/// smoltcp cannot adopt an established connection. It sends no more than the guest's window allows, and
+/// sends again from the last byte acknowledged when nothing has been acknowledged for a while.
+struct Adopted {
+    held: Held,
+    /// When the guest was last sent a SYN to acknowledge, until it has.
+    probed: Option<StdInstant>,
+    /// The connection to the endpoint, once the guest has acknowledged.
+    stream: Option<TcpStream>,
+    /// The next sequence number to send, and the next expected from the guest.
+    ours: u32,
+    theirs: u32,
+    /// The first sequence number the guest has not acknowledged, and how much it will take from there.
+    acked: u32,
+    window: u32,
+    /// The bytes sent from `acked` on, until they are acknowledged.
+    unacked: Vec<u8>,
+    /// When the guest last acknowledged something new, or what was unacknowledged was last sent again.
+    progress: StdInstant,
+    to_host: Vec<u8>,
+    to_guest: Vec<u8>,
+    host_closed: bool,
+    guest_closed: bool,
+    fin_sent: bool,
+    done: bool,
+}
+
+/// How long the guest may leave sent bytes unacknowledged before they are sent again.
+const RESEND_AFTER: Duration = Duration::from_millis(200);
+
+/// The most a segment to the guest carries.
+const SEGMENT: usize = 1400;
+
+impl Adopted {
+    fn new(held: Held) -> Adopted {
+        Adopted {
+            to_host: held.request.clone(),
+            held,
+            probed: None,
+            stream: None,
+            ours: 0,
+            theirs: 0,
+            acked: 0,
+            window: 0,
+            unacked: Vec::new(),
+            progress: StdInstant::now(),
+            to_guest: Vec::new(),
+            host_closed: false,
+            guest_closed: false,
+            fin_sent: false,
+            done: false,
+        }
+    }
+
+    /// Asks the guest to acknowledge the connection, every 10 ms until it has.
+    fn probe(&mut self, device: &Frames) {
+        if self.stream.is_some() || self.done {
+            return;
+        }
+        if self
+            .probed
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(10))
+        {
+            return;
+        }
+        self.probed = Some(StdInstant::now());
+        self.send(device, Flags::Syn, self.ours, &[]);
+    }
+
+    /// Whether `frame` is the guest's, on this connection.
+    fn owns(&self, frame: &[u8]) -> bool {
+        !self.done
+            && tcp_of(frame).is_some_and(|(guest, destination, _)| {
+                guest == self.held.guest && destination == self.held.destination
+            })
+    }
+
+    /// Whether something sent waits for the guest's acknowledgement, so that it may need sending again.
+    fn waits_for_guest(&self) -> bool {
+        self.stream.is_some() && self.acked != self.ours
+    }
+
+    fn receive(&mut self, frame: &[u8], device: &Frames, endpoints: &[Endpoint]) {
+        let Some((_, _, tcp)) = tcp_of(frame) else {
+            return;
+        };
+        if tcp.rst {
+            self.close();
+            return;
+        }
+        if self.stream.is_none() {
+            // The acknowledgement of the SYN: where each side is.
+            if !tcp.ack || tcp.syn {
+                return;
+            }
+            self.ours = tcp.ack_number;
+            self.acked = tcp.ack_number;
+            self.theirs = tcp.seq;
+            self.window = self.advertised(&tcp);
+            // A connection on which the guest sent nothing is reset, as an idle one is (ADR 0045).
+            if self.held.request.is_empty() {
+                self.send(device, Flags::Rst, self.ours, &[]);
+                self.close();
+                return;
+            }
+            let to = endpoints
+                .iter()
+                .find(|e| e.host == self.held.host && e.port == self.held.destination.port())
+                .and_then(|e| e.forward);
+            match to.and_then(|to| forward(to, false)) {
+                Some(f) => self.stream = Some(f.stream),
+                None => {
+                    self.send(device, Flags::Rst, self.ours, &[]);
+                    self.close();
+                }
+            }
+            return;
+        }
+        if tcp.ack {
+            // How far past `acked` this acknowledges, if it lies within what was sent.
+            let newly = tcp.ack_number.wrapping_sub(self.acked);
+            if newly > 0 && newly <= self.ours.wrapping_sub(self.acked) {
+                let data = (newly as usize).min(self.unacked.len());
+                self.unacked.drain(..data);
+                self.acked = tcp.ack_number;
+                self.progress = StdInstant::now();
+            }
+            self.window = self.advertised(&tcp);
+        }
+        let mut acknowledge = false;
+        if tcp.seq == self.theirs && !tcp.payload.is_empty() {
+            self.to_host.extend_from_slice(&tcp.payload);
+            self.theirs = self.theirs.wrapping_add(tcp.payload.len() as u32);
+            acknowledge = true;
+        } else if !tcp.payload.is_empty() {
+            // A segment again, or out of order: say again where the guest is.
+            acknowledge = true;
+        }
+        if tcp.fin
+            && !self.guest_closed
+            && tcp.seq.wrapping_add(tcp.payload.len() as u32) == self.theirs
+        {
+            self.theirs = self.theirs.wrapping_add(1);
+            self.guest_closed = true;
+            acknowledge = true;
+        }
+        if acknowledge {
+            self.send(device, Flags::Ack, self.ours, &[]);
+        }
+    }
+
+    /// The window `tcp` advertises, in bytes.
+    fn advertised(&self, tcp: &Segment) -> u32 {
+        u32::from(tcp.window) << self.held.window_shift.unwrap_or(0).min(14)
+    }
+
+    /// Passes on what each side has sent, sends again what the guest has not acknowledged in time, and
+    /// closes once both sides have closed and the guest has acknowledged everything.
+    fn pump(&mut self, device: &Frames) {
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        if !self.to_host.is_empty() {
+            match stream.write(&self.to_host) {
+                Ok(n) => {
+                    self.to_host.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => self.host_closed = true,
+            }
+        }
+        if self.guest_closed && self.to_host.is_empty() {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        let mut buf = [0; 16384];
+        while !self.host_closed && self.to_guest.len() < FORWARD_BUFFER {
+            match stream.read(&mut buf) {
+                Ok(0) => self.host_closed = true,
+                Ok(n) => self.to_guest.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => self.host_closed = true,
+            }
+        }
+        if self.waits_for_guest() && self.progress.elapsed() >= RESEND_AFTER {
+            self.resend(device);
+        }
+        // New bytes, as far as the window allows.
+        while !self.to_guest.is_empty() && !self.fin_sent {
+            let in_flight = self.ours.wrapping_sub(self.acked) as usize;
+            let room = (self.window as usize).saturating_sub(in_flight);
+            let n = self.to_guest.len().min(SEGMENT).min(room);
+            if n == 0 {
+                break;
+            }
+            let chunk: Vec<u8> = self.to_guest.drain(..n).collect();
+            if self.unacked.is_empty() {
+                self.progress = StdInstant::now();
+            }
+            self.send(device, Flags::Psh, self.ours, &chunk);
+            self.unacked.extend_from_slice(&chunk);
+            self.ours = self.ours.wrapping_add(n as u32);
+        }
+        if self.host_closed && self.to_guest.is_empty() && !self.fin_sent {
+            if self.unacked.is_empty() {
+                self.progress = StdInstant::now();
+            }
+            self.send(device, Flags::Fin, self.ours, &[]);
+            self.ours = self.ours.wrapping_add(1);
+            self.fin_sent = true;
+        }
+        if self.fin_sent && self.guest_closed && self.acked == self.ours {
+            self.close();
+        }
+    }
+
+    /// Sends again, from the first byte the guest has not acknowledged, what the window allows, and the FIN
+    /// if it was sent and everything before it fits.
+    fn resend(&mut self, device: &Frames) {
+        let window = (self.window as usize).max(1);
+        let mut seq = self.acked;
+        let mut at = 0;
+        while at < self.unacked.len() && at < window {
+            let n = (self.unacked.len() - at).min(SEGMENT).min(window - at);
+            let chunk = self.unacked[at..at + n].to_vec();
+            self.send(device, Flags::Psh, seq, &chunk);
+            seq = seq.wrapping_add(n as u32);
+            at += n;
+        }
+        if self.fin_sent && at == self.unacked.len() {
+            self.send(device, Flags::Fin, seq, &[]);
+        }
+        self.progress = StdInstant::now();
+    }
+
+    fn close(&mut self) {
+        self.stream = None;
+        self.done = true;
+    }
+
+    fn send(&self, device: &Frames, flags: Flags, seq: u32, payload: &[u8]) {
+        let frame = segment(&self.held, flags, seq, self.theirs, payload);
+        let _ = device.socket.send_to(&frame, &device.peer);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flags {
+    /// A SYN, for the guest to acknowledge.
+    Syn,
+    Ack,
+    /// Data, acknowledging the guest's.
+    Psh,
+    Fin,
+    Rst,
+}
+
+/// A TCP segment, as far as an adopted connection reads it.
+struct Segment {
+    seq: u32,
+    ack_number: u32,
+    syn: bool,
+    ack: bool,
+    fin: bool,
+    rst: bool,
+    /// The window it advertises, before scaling.
+    window: u16,
+    payload: Vec<u8>,
+}
+
+/// The source, destination and segment of a TCP frame.
+fn tcp_of(frame: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, Segment)> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    if eth.ethertype() != EthernetProtocol::Ipv4 {
+        return None;
+    }
+    let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    if ip.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    Some((
+        SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
+        SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
+        Segment {
+            seq: tcp.seq_number().0 as u32,
+            ack_number: tcp.ack_number().0 as u32,
+            syn: tcp.syn(),
+            ack: tcp.ack(),
+            fin: tcp.fin(),
+            rst: tcp.rst(),
+            window: tcp.window_len(),
+            payload: tcp.payload().to_vec(),
+        },
+    ))
+}
+
+/// The guest's side of the connection `frame`, a SYN to `destination`, opens.
+fn guest_of(frame: &[u8], destination: SocketAddrV4, host: &str) -> Option<Held> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    let (guest, _, _) = tcp_of(frame)?;
+    let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    let mut options = tcp.options();
+    let mut window_shift = None;
+    while !options.is_empty() {
+        let Ok((rest, option)) = smoltcp::wire::TcpOption::parse(options) else {
+            break;
+        };
+        match option {
+            smoltcp::wire::TcpOption::EndOfList => break,
+            smoltcp::wire::TcpOption::WindowScale(shift) => window_shift = Some(shift),
+            _ => {}
+        }
+        options = rest;
+    }
+    Some(Held {
+        guest_mac: eth.src_addr().0,
+        guest,
+        destination,
+        host: host.to_string(),
+        window_shift,
+        request: Vec::new(),
+    })
+}
+
+/// A segment from `held`'s destination to the guest.
+fn segment(held: &Held, flags: Flags, seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
+    const ETH: usize = 14;
+    const IP: usize = 20;
+    const TCP: usize = 20;
+    let mut frame = vec![0; ETH + IP + TCP + payload.len()];
+    let mut eth = EthernetFrame::new_unchecked(&mut frame[..]);
+    eth.set_dst_addr(EthernetAddress(held.guest_mac));
+    eth.set_src_addr(EthernetAddress(GATEWAY_MAC));
+    eth.set_ethertype(EthernetProtocol::Ipv4);
+    let (src, dst) = (*held.destination.ip(), *held.guest.ip());
+    let mut ip = Ipv4Packet::new_unchecked(&mut frame[ETH..]);
+    ip.set_version(4);
+    ip.set_header_len(IP as u8);
+    ip.set_total_len((IP + TCP + payload.len()) as u16);
+    ip.set_hop_limit(64);
+    ip.set_next_header(IpProtocol::Tcp);
+    ip.set_src_addr(src);
+    ip.set_dst_addr(dst);
+    ip.fill_checksum();
+    let mut tcp = TcpPacket::new_unchecked(&mut frame[ETH + IP..]);
+    tcp.set_src_port(held.destination.port());
+    tcp.set_dst_port(held.guest.port());
+    tcp.set_header_len(TCP as u8);
+    tcp.set_window_len(65535);
+    tcp.set_seq_number(smoltcp::wire::TcpSeqNumber(seq as i32));
+    match flags {
+        Flags::Syn => tcp.set_syn(true),
+        Flags::Rst => tcp.set_rst(true),
+        Flags::Ack | Flags::Psh | Flags::Fin => {
+            tcp.set_ack(true);
+            tcp.set_ack_number(smoltcp::wire::TcpSeqNumber(ack as i32));
+            tcp.set_psh(flags == Flags::Psh);
+            tcp.set_fin(flags == Flags::Fin);
+        }
+    }
+    tcp.payload_mut().copy_from_slice(payload);
+    tcp.fill_checksum(&src.into(), &dst.into());
+    frame
 }
 
 /// A connection to `to` on the host, to forward a guest's connection to; `None` when nothing listens there,
@@ -612,6 +1247,8 @@ fn forward(to: SocketAddr, service: bool) -> Option<Forwarded> {
         service,
         awaiting: false,
         moved: false,
+        opened: StdInstant::now(),
+        sent: None,
     })
 }
 
@@ -695,6 +1332,25 @@ fn outbound_of(frame: &[u8]) -> Option<(u16, Outbound)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_connection_is_read_back_as_written() {
+        let held = Held {
+            guest_mac: [2, 0, 0, 0, 0, 15],
+            guest: "10.0.2.15:33414".parse().unwrap(),
+            destination: "198.19.77.228:80".parse().unwrap(),
+            host: "sqs.test".into(),
+            window_shift: Some(7),
+            request: b"POST / HTTP/1.1\r\n\r\n\x00\xff".to_vec(),
+        };
+        assert_eq!(Held::from_line(&held.to_line()), Some(held.clone()));
+        let empty = Held {
+            request: Vec::new(),
+            window_shift: None,
+            ..held
+        };
+        assert_eq!(Held::from_line(&empty.to_line()), Some(empty));
+    }
 
     #[test]
     fn answers_a_lookup_with_an_address_per_name() {

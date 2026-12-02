@@ -5,8 +5,14 @@
 //! ```sh
 //! devbox run -- cargo test --release -p pbt-dsl --test detection -- --ignored --nocapture
 //! ```
+//!
+//! `loyalty` measures the loyalty entry's bugs, several services against the framework's imitations, over
+//! `PBT_SEEDS` seeds (default 20), with the budgets of their corpus tests. `PBT_BUG` selects one bug by the
+//! end of its name, and `PBT_EACH_SEED` prints how each seed went, to compare two versions seed by seed.
 
 mod common;
+#[path = "detection/loyalty.rs"]
+mod loyalty;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -18,6 +24,7 @@ use pbt_runtime::{Config, RunResult};
 use serde_json::{Value as Json, json};
 
 const KV_STORE: &str = include_str!("../../../corpus/kv-store/kv-store.pbt");
+const LOYALTY: &str = include_str!("../../../corpus/loyalty/loyalty.pbt");
 const ACCOUNTS: &str = include_str!("../../../corpus/accounts/accounts.pbt");
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -241,12 +248,37 @@ fn measure<H: Handler + Sync>(
     minimal_steps: usize,
     make: impl Fn() -> H + Sync,
 ) -> Row {
+    measure_runs(name, minimal_steps, SEEDS, |seed| {
+        check(src, seed, BUDGET, &make)
+    })
+}
+
+/// How `run`, given a seed, finds and shrinks a bug over `seeds` seeds, in parallel.
+fn measure_runs(
+    name: &'static str,
+    minimal_steps: usize,
+    seeds: u64,
+    run: impl Fn(u64) -> stateful::Report<Call> + Sync,
+) -> Row {
     let results: Vec<Option<(usize, usize, usize)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..SEEDS)
+        let handles: Vec<_> = (0..seeds)
             .map(|seed| {
-                let make = &make;
+                let run = &run;
                 s.spawn(move || {
-                    let report = check(src, seed, BUDGET, make);
+                    let report = run(seed);
+                    if std::env::var_os("PBT_EACH_SEED").is_some() {
+                        let found = match &report.result {
+                            RunResult::Failed(f)
+                            | RunResult::Nondeterministic { failure: f, .. } => {
+                                format!(
+                                    "found at {}, {} shrinks",
+                                    f.cases_to_detect, f.shrink_attempts
+                                )
+                            }
+                            RunResult::Passed { .. } => "passed".into(),
+                        };
+                        println!("seed {seed}: {found}, {} steps", report.steps.len());
+                    }
                     match report.result {
                         RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => {
                             Some((f.cases_to_detect, f.shrink_attempts, report.steps.len()))
@@ -347,4 +379,132 @@ fn detection() {
         kv.found.len(),
         acc.found.len()
     );
+}
+
+#[test]
+#[ignore]
+fn loyalty() {
+    let seeds =
+        std::env::var("PBT_SEEDS").map_or(20, |s| s.parse().expect("PBT_SEEDS is a number"));
+    // Each bug with the known minimal case's steps and its corpus test's budget of test cases.
+    let bugs = [
+        (
+            "loyalty parcels-over-ten",
+            loyalty::Bug::ParcelsOverTen,
+            1,
+            500,
+        ),
+        ("loyalty count-not-set", loyalty::Bug::CountNotSet, 4, 1000),
+        (
+            "loyalty award-per-delivery",
+            loyalty::Bug::AwardPerDelivery,
+            7,
+            4000,
+        ),
+        (
+            "loyalty refund-before-award",
+            loyalty::Bug::RefundBeforeAward,
+            8,
+            2000,
+        ),
+        (
+            "loyalty error-swallowed",
+            loyalty::Bug::ErrorSwallowed,
+            4,
+            1000,
+        ),
+        (
+            "loyalty expiry-from-now",
+            loyalty::Bug::ExpiryFromNow,
+            7,
+            2000,
+        ),
+    ];
+    let only = std::env::var("PBT_BUG").ok();
+    // At most this many runs at once, each with its imitations' and its consumer's threads and sockets.
+    let permits = (std::sync::Mutex::new(48usize), std::sync::Condvar::new());
+    let run = |bug, cases, seed| {
+        let (count, freed) = &permits;
+        let mut left = freed
+            .wait_while(count.lock().unwrap(), |n| *n == 0)
+            .unwrap();
+        *left -= 1;
+        drop(left);
+        // Handed back however the run ends, so that a panicking run does not hold up the rest.
+        struct Permit<'a>(&'a (std::sync::Mutex<usize>, std::sync::Condvar));
+        impl Drop for Permit<'_> {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                self.0.1.notify_one();
+            }
+        }
+        let _permit = Permit(&permits);
+        let config = Config {
+            seed,
+            max_cases: cases,
+            ..Config::default()
+        };
+        // A specification of its own, whose search and paths no other run shares, searching the same
+        // whatever the load of the runs beside it.
+        let spec = Spec::parse("loyalty.pbt", LOYALTY).unwrap();
+        spec.search_untimed();
+        stateful::check(&spec, || loyalty::ports(&spec, bug), &config, 20)
+    };
+    // Every bug's seeds at once: a test case mostly waits for the imitations to settle.
+    let (rows, false_alarms) = std::thread::scope(|s| {
+        let rows: Vec<_> = bugs
+            .iter()
+            .filter(|(name, ..)| only.as_deref().is_none_or(|o| name.ends_with(o)))
+            .map(|&(name, bug, minimal_steps, cases)| {
+                let run = &run;
+                s.spawn(move || {
+                    measure_runs(name, minimal_steps, seeds, |seed| run(bug, cases, seed))
+                })
+            })
+            .collect();
+        let correct = only.is_none().then(|| {
+            let run = &run;
+            s.spawn(move || {
+                (0..seeds)
+                    .filter(|&seed| {
+                        !matches!(
+                            run(loyalty::Bug::None, 100, seed).result,
+                            RunResult::Passed { .. }
+                        )
+                    })
+                    .count()
+            })
+        });
+        (
+            rows.into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>(),
+            correct.map(|h| h.join().unwrap()),
+        )
+    });
+    println!("{seeds} seeds");
+    println!(
+        "{:<30} {:>6} {:>7} {:>7} {:>8} {:>8} {:>9}",
+        "bug", "found", "median", "p90", "shrinks", "p90", "minimal"
+    );
+    for row in rows {
+        println!(
+            "{:<30} {:>6} {:>7} {:>7} {:>8} {:>8} {:>6}/{}",
+            row.name,
+            row.found.len(),
+            percentile(&row.found, 0.5),
+            percentile(&row.found, 0.9),
+            percentile(&row.shrinks, 0.5),
+            percentile(&row.shrinks, 0.9),
+            row.minimal,
+            row.found.len()
+        );
+    }
+    if let Some(timings) = pbt_runtime::timing::report() {
+        print!("{timings}");
+    }
+    if let Some(n) = false_alarms {
+        println!("false alarms: loyalty {n} / {seeds}, 100 cases each");
+        assert_eq!(n, 0, "the correct loyalty raised a violation");
+    }
 }
