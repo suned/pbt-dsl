@@ -651,7 +651,7 @@ impl Drop for Vm {
 
 /// Copies a disk image cheaply. On APFS, `copy` clones the file, which copies nothing.
 #[cfg(not(target_os = "linux"))]
-fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+pub fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::copy(from, to).map(|_| ())
 }
 
@@ -659,7 +659,7 @@ fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
 /// copying only the parts that hold data, so that the copy stays as sparse as the original. A plain `copy`
 /// writes out the holes, a whole gigabyte for the writable disk.
 #[cfg(target_os = "linux")]
-fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+pub fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
     /// `FICLONE`, from `linux/fs.h`.
