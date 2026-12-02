@@ -98,6 +98,21 @@ same three failed with none ahead in a run of the whole suite at a load of 10, s
 to load whatever the cause; restores ahead are one more cause. In `loyalty`, two test cases ahead are six
 VMs restoring beside the three running, and the run is slower than restoring none ahead.
 
+By entry, the mean test case in the five-entry runs above, and `loyalty` again with one ahead in a run
+that started at a load of 5:
+
+| Entry | VMs a test case | None ahead | One | Two | Three |
+|---|---|---|---|---|---|
+| `kv-store` | 1 | 161 ms | 157 ms | 91 ms | 71 ms |
+| `deposits` | 1 | 193 ms | 165 ms | 98 ms | 76 ms |
+| `referrals` | 4 | 367 ms | 303 ms | 298 ms | 348 ms |
+| `loyalty` | 3 | 420 ms | 549 ms | | |
+
+With one ahead, `loyalty`'s wall time rose from 830 s to 1,049 s and a restore from 270 ms to 439 ms. The
+number of VMs a test case has does not decide whether restoring ahead pays, since `referrals` gains with
+four and `loyalty` loses with three; how many restores run at once across the tests running together, and
+on how many free cores, does.
+
 ## Consequences
 
 - A test case no longer waits for its VMs to be restored unless the restores ahead of it have not
@@ -105,7 +120,8 @@ VMs restoring beside the three running, and the run is slower than restoring non
 - Restores ahead compete with the running test case for cores and memory, so its steps run slower; a rule
   that bounds a response tightly sees that.
 - When a run ends, the VMs restored ahead are restored for nothing.
-- Still to decide: a limit on the VMs restored ahead across a test case rather than a number of test
-  cases, so that an entry with several VMs does not crowd its own; and whether an entry whose rules bound
-  responses tightly restores ahead at all. The measurements were taken while other work loaded the
+- Still to decide: a limit on the restores in flight across every test running in the process, rather
+  than a number of test cases ahead for each, since contention and not a test case's own VMs decides
+  whether restoring ahead pays; and whether an entry whose rules bound responses tightly restores ahead at
+  all. The measurements were taken while other work loaded the
   machine and are to be repeated on an idle one before a default is chosen.
