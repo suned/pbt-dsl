@@ -14,7 +14,9 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use pbt_runtime::Span;
 use pbt_runtime::rng::Rng;
+use pbt_runtime::stateful::Rebuilt;
 
 use super::*;
 
@@ -61,6 +63,10 @@ pub(crate) struct Planning {
     active: Option<(Plan, usize)>,
     /// The plan of the test case running, for checking whether it applied its rule.
     current: Option<Plan>,
+    /// The commands the next test case that starts afresh is to run as the same commands, and those the
+    /// test case running is, with the next of them: the shrinker rebuilding a case without some commands.
+    rebuild: Option<Vec<Rebuilt<Call>>>,
+    rebuilding: Option<(Vec<Rebuilt<Call>>, usize)>,
     /// Whether the search runs all its sequences however long they take, rather than stopping at
     /// `TIME_LIMIT`: for measuring the shrinker over many seeds in parallel, which needs every run to search
     /// the same, however loaded the machine (see the open question on a search that stops at a time limit).
@@ -460,12 +466,27 @@ impl Spec {
         best
     }
 
+    /// Makes the next test case that starts afresh run `steps` as the same commands (the shrinker's
+    /// rebuilding of a case without some of them).
+    pub(super) fn rebuild_from(&self, steps: Vec<Rebuilt<Call>>) {
+        let mut planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
+        planning.rebuild = Some(steps);
+    }
+
     /// Starts replaying the next plan, when the test case starts afresh.
     pub(super) fn begin_plan(&self, c: &mut Choices) {
         let mut planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
         planning.active = None;
         planning.current = None;
+        planning.rebuilding = None;
         if !c.generating() || !c.drawn().is_empty() {
+            planning.rebuild = None;
+            return;
+        }
+        if let Some(steps) = planning.rebuild.take() {
+            planning.rebuilding = Some((steps, 0));
+            c.steer_rest_zero(true);
+            c.steer(&[1]);
             return;
         }
         let Some(plan) = planning.queue.pop_front() else {
@@ -479,10 +500,173 @@ impl Spec {
         c.steer(&[1]);
     }
 
+    /// Steers what the next step of a plan, or of a case being rebuilt, draws, once the choices before its
+    /// action are drawn. Returns whether the test case goes on: a rebuilt case ends with its last command.
+    pub(super) fn steer_step(
+        &self,
+        model: &Model,
+        routed: &[Box<dyn Instance>],
+        routing: &infra::Routing,
+        ready: &dyn Fn(usize) -> bool,
+        c: &mut Choices,
+        now: i64,
+    ) -> bool {
+        let rebuilding = {
+            let planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
+            planning.rebuilding.is_some()
+        };
+        if rebuilding {
+            return self.steer_rebuilt(model, routed, routing, ready, c, now);
+        }
+        self.steer_planned_step(model, routed, routing, ready, c, now);
+        true
+    }
+
+    /// Steers the next command of a case being rebuilt: the next of its commands that can be made now,
+    /// skipping those that cannot, such as a delivery of what a deleted command sent. Ends the case when
+    /// none is left.
+    fn steer_rebuilt(
+        &self,
+        model: &Model,
+        routed: &[Box<dyn Instance>],
+        routing: &infra::Routing,
+        ready: &dyn Fn(usize) -> bool,
+        c: &mut Choices,
+        now: i64,
+    ) -> bool {
+        let mut planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
+        let (steps, next) = planning.rebuilding.as_mut().expect("a case being rebuilt");
+        while *next < steps.len() {
+            let target = &steps[*next];
+            if let Some(values) = self.choices_for(model, routed, routing, ready, target, now) {
+                c.steer(&values);
+                return true;
+            }
+            *next += 1;
+        }
+        planning.rebuilding = None;
+        c.steer_rest_zero(false);
+        false
+    }
+
+    /// The choices that make `target`'s command now, from the action's index on: for a delivery, choices
+    /// that deliver the same thing the same way; for an action, choices that draw each argument's value,
+    /// the ones it drew before where they still do, then what the command drew after its arguments.
+    fn choices_for(
+        &self,
+        model: &Model,
+        routed: &[Box<dyn Instance>],
+        routing: &infra::Routing,
+        ready: &dyn Fn(usize) -> bool,
+        target: &Rebuilt<Call>,
+        now: i64,
+    ) -> Option<Vec<u64>> {
+        let cmd = &target.command;
+        if cmd.owed.is_some() || cmd.imitated.is_some() || !ready(cmd.index) {
+            return None;
+        }
+        let action = &self.program.actions[cmd.index];
+        let mut values = vec![cmd.index as u64];
+        // Whether `now` is the thing `then` was when the command was drawn: a handle of a thing with the
+        // same fields, whatever its number now, or else the same value.
+        let same_thing =
+            |now: &Value, then: &Value| match cmd.contents.iter().find(|(v, _)| v == then) {
+                Some((_, fields)) => self.put_fields(routed, routing, now).as_ref() == Some(fields),
+                None => now == then,
+            };
+        let same_delivered = |now: &Option<Value>, then: &Option<Value>| match (now, then) {
+            (Some(now), Some(then)) => same_thing(now, then),
+            (None, None) => true,
+            _ => false,
+        };
+        if action
+            .operation
+            .as_ref()
+            .is_some_and(|op| op.delivers.is_some())
+        {
+            // What is delivered must still be held somewhere, else no choices deliver it: a delivery of
+            // what a deleted command put is skipped without simulating every candidate.
+            if let Some(then) = &cmd.delivered
+                && let Some((_, fields)) = cmd.contents.iter().find(|(v, _)| v == then)
+                && !(0..routed.len())
+                    .any(|d| (0..).map_while(|n| routed[d].put(n)).any(|f| &f == fields))
+            {
+                return None;
+            }
+            let same = |call: &Call| {
+                call.index == cmd.index
+                    && call.untaken == cmd.untaken
+                    && same_delivered(&call.delivered, &cmd.delivered)
+                    && match (&call.delivery, &cmd.delivery) {
+                        (Some(now), Some(then)) => {
+                            now.departures == then.departures
+                                && now.new_environment.is_some() == then.new_environment.is_some()
+                                && now.more.len() == then.more.len()
+                                && now
+                                    .more
+                                    .iter()
+                                    .zip(&then.more)
+                                    .all(|(a, b)| same_delivered(&a.delivered, &b.delivered))
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
+            };
+            let found = small_choices().into_iter().find_map(|candidate| {
+                let mut sim = Choices::replay(&candidate);
+                let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.delivery(model, routed, routing, cmd.index, &mut sim, now)
+                }));
+                matches!(&call, Ok(call) if same(call)).then(|| sim.into_record().drawn)
+            })?;
+            values.extend(found);
+            return Some(values);
+        }
+        let sources = random::Sources {
+            earlier: &model.drawn,
+            members: &model.members,
+            defs: &self.program.randoms,
+        };
+        // The arguments' spans: those inside the command's that no other contains, in order.
+        let mut args: Vec<Span> = target
+            .spans
+            .iter()
+            .filter(|s| {
+                !target
+                    .spans
+                    .iter()
+                    .any(|t| t.start <= s.start && s.end <= t.end && t.len() > s.len())
+            })
+            .copied()
+            .collect();
+        args.sort_by_key(|s| s.start);
+        args.dedup();
+        for (k, ((_, r), (_, value))) in action.params.iter().zip(&cmd.args).enumerate() {
+            let alts = &self.program.randoms[*r].alts;
+            if !random::ready(alts, &sources) {
+                return None;
+            }
+            let before = args.get(k).map(|s| target.drawn[s.start..s.end].to_vec());
+            let found = before
+                .into_iter()
+                .chain(small_choices())
+                .find_map(|candidate| {
+                    let mut sim = Choices::replay(&candidate);
+                    same_thing(&random::draw(alts, &sources, &mut sim), value)
+                        .then(|| sim.into_record().drawn)
+                })?;
+            values.extend(found);
+        }
+        if let Some(last) = args.last() {
+            values.extend(&target.drawn[last.end..]);
+        }
+        Some(values)
+    }
+
     /// Steers the action and its arguments the plan's next step draws, once the choices before them are
     /// drawn: the action's index, then each argument's choices, or for a delivery, the choices that make the
     /// dependency deliver what the step takes. Stops the plan when the step's action is not ready.
-    pub(super) fn steer_step(
+    fn steer_planned_step(
         &self,
         model: &Model,
         routed: &[Box<dyn Instance>],
@@ -549,7 +733,7 @@ impl Spec {
     /// the choices that pick the step are steered.
     pub(super) fn step_runs(&self, c: &mut Choices) {
         let planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
-        if planning.active.is_some() {
+        if planning.active.is_some() || planning.rebuilding.is_some() {
             c.steer_rest_zero(false);
         }
     }
@@ -558,6 +742,19 @@ impl Spec {
     /// is drawn before its action takes 0, or, after the last step, the test case goes on at random.
     pub(super) fn step_ran(&self, c: &mut Choices) {
         let mut planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((steps, next)) = &mut planning.rebuilding {
+            *next += 1;
+            if *next < steps.len() {
+                c.steer_rest_zero(true);
+                c.steer(&[1]);
+            } else {
+                // The case ends with its last command: the next "one more command?" draws 0.
+                planning.rebuilding = None;
+                c.steer_rest_zero(false);
+                c.steer(&[0]);
+            }
+            return;
+        }
         let Some((plan, next)) = &mut planning.active else {
             return;
         };

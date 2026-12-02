@@ -107,6 +107,10 @@ pub struct Call {
     /// For a step in which a consumer of a dependency imitated from its specification takes what reached
     /// its queue, what the step does (ADR 0061).
     imitated: Option<Imitated>,
+    /// For each handle among the arguments and what is delivered, the fields of the operation that put
+    /// the thing, when the step was drawn: what the handle means, which its number does not keep once an
+    /// earlier step is deleted (ADR 0068).
+    contents: Vec<(Value, Vec<(String, Val)>)>,
 }
 
 /// A delivery to a consumer of a dependency imitated from its specification (ADR 0061): from a resource of
@@ -3079,8 +3083,11 @@ impl StateMachine for Spec {
             .filter(|&i| ready(i))
             .map(|i| i as u64)
             .collect();
-        // A path found in the model chooses the action and its arguments (ADR 0058).
-        self.steer_step(model, &routed, &routing, &ready, c, now);
+        // A path found in the model chooses the action and its arguments (ADR 0058), or a case being
+        // rebuilt its next command, and ends once its last has run.
+        if !self.steer_step(model, &routed, &routing, &ready, c, now) {
+            return None;
+        }
         let first = c.draw_among(actions.len() as u64 - 1, &ready_now) as usize;
         let index = (0..actions.len())
             .map(|i| (first + i) % actions.len())
@@ -3139,6 +3146,7 @@ impl StateMachine for Spec {
             action.request.as_ref().is_some_and(|r| {
                 self.is_function(service_of(&r.port)) || self.is_entry_point(&r.port)
             }) && c.draw(1) == 1;
+        let contents = self.contents_of(&routed, &routing, args.iter().map(|(_, v)| v));
         let routing = routing_choices;
         // A client that goes away may cause no `$disconnect` (ADR 0048).
         let mut departures = chosen.1;
@@ -3166,6 +3174,7 @@ impl StateMachine for Spec {
             delivered: None,
             untaken: false,
             imitated: None,
+            contents,
         })
     }
 
@@ -3227,6 +3236,11 @@ impl StateMachine for Spec {
 
     fn begin(&self, c: &mut Choices) {
         self.begin_plan(c);
+    }
+
+    fn rebuild(&self, steps: Vec<pbt_runtime::stateful::Rebuilt<Call>>) -> bool {
+        self.rebuild_from(steps);
+        true
     }
 
     fn finish(&self, ports: &mut Ports, model: &mut Model) -> Result<(), Violation> {
@@ -4360,6 +4374,7 @@ impl Spec {
             delivered: None,
             untaken: false,
             imitated: None,
+            contents: Vec::new(),
         }
     }
 
@@ -4521,6 +4536,7 @@ impl Spec {
             delivered: None,
             untaken: false,
             imitated: None,
+            contents: Vec::new(),
             ..call.clone()
         };
         let name = self.program.reactions[r].name.clone();
@@ -5000,6 +5016,7 @@ impl Spec {
             owed: None,
             reaction: None,
             untaken: consumer.is_none(),
+            contents: Vec::new(),
             delivered: Some(value),
             imitated: Some(Imitated {
                 dependency: d,
@@ -5280,6 +5297,7 @@ impl Spec {
                     delivered: Some(value),
                     untaken,
                     imitated: None,
+                    contents: Vec::new(),
                 }
             })
             .collect();
@@ -5294,6 +5312,10 @@ impl Spec {
             departures.push(NEW_ENVIRONMENT);
         }
         let mut first = calls.remove(0);
+        first.contents = delivered
+            .iter()
+            .filter_map(|(value, origin)| Some((value.clone(), infra[origin.0].put(origin.1)?)))
+            .collect();
         first.delivery = Some(Delivery {
             choices,
             new_environment,
@@ -5301,6 +5323,35 @@ impl Spec {
             more: calls,
         });
         first
+    }
+
+    /// The fields of the operation that put each handle among `values`, as the dependencies hold them.
+    fn contents_of<'v>(
+        &self,
+        infra: &[Box<dyn Instance>],
+        routing: &infra::Routing,
+        values: impl Iterator<Item = &'v Value>,
+    ) -> Vec<(Value, Vec<(String, Val)>)> {
+        values
+            .filter_map(|v| Some((v.clone(), self.put_fields(infra, routing, v)?)))
+            .collect()
+    }
+
+    /// The fields of the operation that put the thing `value` is a handle of, if it is one a dependency
+    /// holds.
+    fn put_fields(
+        &self,
+        infra: &[Box<dyn Instance>],
+        routing: &infra::Routing,
+        value: &Value,
+    ) -> Option<Vec<(String, Val)>> {
+        let Value::Handle(word, n) = value else {
+            return None;
+        };
+        let n = u64::from(*n);
+        (0..infra.len())
+            .filter(|&d| self.handle_word(d) == word && routing.origin(d, n) == (d, n))
+            .find_map(|d| infra[d].put(n))
     }
 
     /// Runs an action whose stimulus is an operation of a dependency, and waits until the service is done

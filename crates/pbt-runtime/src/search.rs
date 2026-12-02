@@ -115,8 +115,13 @@ pub enum RunResult {
 
 /// Runs random test cases until one fails or the budget is spent, then shrinks and confirms the failure.
 pub fn run(config: &Config, test: impl FnMut(&mut Choices) -> Outcome) -> RunResult {
-    run_building(config, test, || false)
+    run_building(config, test, || false, &mut |_, _| None)
 }
+
+/// Runs the test case of a record again without the outermost spans at the given indexes, each later span
+/// made to mean what it did, such as a stateful test case's commands replayed as the same commands; `None`
+/// when the test cannot. What it drew is a candidate like any other.
+pub type Rebuild<'a> = dyn FnMut(&Record, &[usize]) -> Option<(Outcome, Record)> + 'a;
 
 /// [`run`], building on test cases that reached something new (ADR 0057): after a test case that passes,
 /// `reached_new` says whether it reached something no earlier one did, and if so its choices are kept.
@@ -126,6 +131,7 @@ pub fn run_building(
     config: &Config,
     test: impl FnMut(&mut Choices) -> Outcome,
     mut reached_new: impl FnMut() -> bool,
+    rebuild: &mut Rebuild,
 ) -> RunResult {
     let mut exec = Executor::new(test);
     let mut kept: Vec<Vec<u64>> = Vec::new();
@@ -160,6 +166,7 @@ pub fn run_building(
             choices.into_record(),
             violation,
             config.max_shrinks,
+            rebuild,
         );
         drop(shrinking);
         let _confirming = timing::start("run.confirm");
@@ -248,6 +255,26 @@ impl<F: FnMut(&mut Choices) -> Outcome> Executor<F> {
         self.cache.insert(result.1.drawn.clone(), result.clone());
         result
     }
+
+    /// Runs `best` rebuilt without the outermost spans at `delete`, and counts it.
+    fn rebuilt(
+        &mut self,
+        rebuild: &mut Rebuild,
+        best: &Record,
+        delete: &[usize],
+    ) -> Option<(Outcome, Record)> {
+        let result = rebuild(best, delete)?;
+        self.runs += 1;
+        self.cache.insert(result.1.drawn.clone(), result.clone());
+        Some(result)
+    }
+}
+
+/// An edit the shrinker tries: a choice sequence, or the best case rebuilt without some of its outermost
+/// spans, whose choices are known only once it has run.
+enum Candidate {
+    Choices(Vec<u64>),
+    Rebuilt(Vec<usize>),
 }
 
 /// Shortlex order: shorter sequences are smaller, and equal lengths compare lexicographically.
@@ -262,6 +289,7 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
     best: Record,
     violation: Violation,
     budget: usize,
+    rebuild: &mut Rebuild,
 ) -> Vec<(Record, Violation)> {
     let mut accepted = vec![(best, violation)];
     let mut trace = Trace::new();
@@ -271,7 +299,27 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
     let mut from = 0;
     'improve: loop {
         let (best, violation) = accepted.last().expect("the failing case").clone();
-        let all = candidates_by_pass(&best);
+        // The case is rebuilt without runs of commands right after runs are deleted by their choices, and
+        // without each command right after spans are (ADR 0068); the other edits of the choices follow.
+        // Rebuilt before the deletions by choices, a deletion that happens to merge two deliveries into
+        // one is never tried, and `fulfilment`'s `content-dedup` stops a step short.
+        let mut all: Vec<(&'static str, Candidate)> = candidates_by_pass(&best)
+            .into_iter()
+            .map(|(pass, c)| (pass, Candidate::Choices(c)))
+            .collect();
+        let (runs, commands): (Vec<_>, Vec<_>) = rebuilt_candidates(&best)
+            .into_iter()
+            .map(|(pass, delete)| (pass, Candidate::Rebuilt(delete)))
+            .partition(|(pass, _)| *pass == "rebuild without runs");
+        let after = |all: &[(&str, Candidate)], name: &str| {
+            all.iter()
+                .rposition(|(pass, _)| *pass == name)
+                .map_or(0, |i| i + 1)
+        };
+        let at = after(&all, "delete span");
+        all.splice(at..at, commands);
+        let at = after(&all, "delete runs");
+        all.splice(at..at, runs);
         let n = all.len();
         for k in 0..n {
             let at = (from + k) % n;
@@ -279,14 +327,29 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
             if exec.runs >= budget {
                 break 'improve;
             }
-            let (outcome, record) = trace.run(exec, pass, candidate, |outcome, record| {
+            let accepts = |outcome: &Outcome, record: &Record| {
                 matches!(outcome, Outcome::Fail(v) if v.same_failure(&violation))
                     && shortlex_lt(&record.drawn, &best.drawn)
-            });
+            };
+            let (outcome, record) = match candidate {
+                Candidate::Rebuilt(delete) => {
+                    let Some(result) = trace.rebuilt(exec, rebuild, pass, &best, delete, accepts)
+                    else {
+                        continue;
+                    };
+                    result
+                }
+                Candidate::Choices(candidate) => trace.run(exec, pass, candidate, accepts),
+            };
+            let candidate = match candidate {
+                Candidate::Choices(c) => c.as_slice(),
+                Candidate::Rebuilt(_) => &[],
+            };
             // Only when the run drew the lowered value: a test that behaves differently from run to run may
             // fail the same way before it reaches that choice.
-            let lowered = lowered_choice(&best.drawn, candidate)
-                .filter(|&i| record.drawn.get(i) == Some(&candidate[i]));
+            let lowered = lowered_choice(&best.drawn, candidate).filter(|&i| {
+                record.drawn.get(i).is_some() && record.drawn.get(i) == candidate.get(i)
+            });
             if let Outcome::Fail(v) = outcome
                 && v.same_failure(&violation)
                 && shortlex_lt(&record.drawn, &best.drawn)
@@ -300,7 +363,8 @@ fn shrink<F: FnMut(&mut Choices) -> Outcome>(
             }
             // A lowered or zeroed value that now draws a different number of choices shifts every choice after
             // it. Keep the rest of the test case as it was instead.
-            if let Some(realigned) = realigned(&best, &record, candidate)
+            if !candidate.is_empty()
+                && let Some(realigned) = realigned(&best, &record, candidate)
                 && exec.runs < budget
             {
                 let (outcome, record) =
@@ -364,6 +428,53 @@ impl Trace {
         }
         (outcome, record)
     }
+
+    /// Runs `best` rebuilt without the outermost spans at `delete`, as [`Trace::run`] runs a candidate.
+    fn rebuilt<F: FnMut(&mut Choices) -> Outcome>(
+        &mut self,
+        exec: &mut Executor<F>,
+        rebuild: &mut Rebuild,
+        pass: &'static str,
+        best: &Record,
+        delete: &[usize],
+        accepts: impl FnOnce(&Outcome, &Record) -> bool,
+    ) -> Option<(Outcome, Record)> {
+        if !timing::enabled() {
+            return exec.rebuilt(rebuild, best, delete);
+        }
+        let started = Instant::now();
+        let (outcome, record) = exec.rebuilt(rebuild, best, delete)?;
+        let took: Duration = started.elapsed();
+        let accepted = accepts(&outcome, &record);
+        timing::pass(pass, true, accepted, took);
+        if accepted {
+            self.accepted.push(timing::Accepted {
+                runs: exec.runs,
+                after: self.started.elapsed(),
+                pass,
+                choices: record.drawn.len(),
+            });
+        }
+        Some((outcome, record))
+    }
+}
+
+/// Which outermost spans to delete, rebuilding the rest to mean what it did: runs of half of them, then
+/// quarters, down to pairs, as `delete runs` deletes them, then each one.
+fn rebuilt_candidates(record: &Record) -> Vec<(&'static str, Vec<usize>)> {
+    let n = record.outermost().len();
+    let mut out = Vec::new();
+    let mut k = n / 2;
+    while k >= 2 {
+        for i in (0..=n - k).step_by(k) {
+            out.push(("rebuild without runs", (i..i + k).collect()));
+        }
+        k /= 2;
+    }
+    for i in 0..n {
+        out.push(("rebuild without span", vec![i]));
+    }
+    out
 }
 
 /// When `candidate` changed choices of `best` only inside one span, and running it gave `after`, in which
@@ -462,18 +573,7 @@ fn candidates_by_pass(record: &Record) -> Vec<(&'static str, Vec<u64>)> {
     // 0. Delete runs of consecutive outermost spans, such as a stateful test case's commands: half of them,
     // then quarters, down to pairs. A long case, such as one found by building on another (ADR 0057, 0058),
     // loses most of what it does not need in a few runs, rather than one span a run (ADR 0065).
-    let mut outer: Vec<&crate::choices::Span> = record
-        .spans
-        .iter()
-        .filter(|s| {
-            !record
-                .spans
-                .iter()
-                .any(|t| t.start <= s.start && s.end <= t.end && t.len() > s.len())
-        })
-        .collect();
-    outer.sort_by_key(|s| s.start);
-    outer.dedup_by_key(|s| (s.start, s.end));
+    let outer = record.outermost();
     let mut k = outer.len() / 2;
     while k >= 2 {
         for i in (0..=outer.len() - k).step_by(k) {

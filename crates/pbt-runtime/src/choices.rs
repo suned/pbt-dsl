@@ -31,6 +31,26 @@ pub struct Record {
     pub spans: Vec<Span>,
 }
 
+impl Record {
+    /// The spans no other span contains, such as a stateful test case's commands, in order.
+    pub fn outermost(&self) -> Vec<Span> {
+        let mut outer: Vec<Span> = self
+            .spans
+            .iter()
+            .filter(|s| {
+                !self
+                    .spans
+                    .iter()
+                    .any(|t| t.start <= s.start && s.end <= t.end && t.len() > s.len())
+            })
+            .copied()
+            .collect();
+        outer.sort_by_key(|s| s.start);
+        outer.dedup_by_key(|s| (s.start, s.end));
+        outer
+    }
+}
+
 #[derive(Debug)]
 enum Source {
     Random(Rng),
