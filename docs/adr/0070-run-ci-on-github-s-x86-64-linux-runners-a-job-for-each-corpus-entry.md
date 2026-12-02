@@ -1,12 +1,12 @@
-# 0069. Run CI on GitHub's x86_64 Linux runners, a job for each corpus entry
+# 0070. Run CI on GitHub's x86_64 Linux runners, a job for each corpus entry
 
 - **Status:** Accepted
 - **Date:** 2026-12-01
 - **Deciders:** project owner
 - **Related:** [0004](0004-verify-framework-with-planted-bug-corpus.md),
   [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
-  [0067](0067-develop-and-test-on-linux-in-a-lima-vm-on-macos.md),
-  [0068](0068-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md); open question "CI platform"
+  [0068](0068-develop-and-test-on-linux-in-a-lima-vm-on-macos.md),
+  [0069](0069-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md); open question "CI platform"
 
 ## Context
 
@@ -36,7 +36,7 @@ architecture: aarch64 or x86_64.
   probe tests in one job and each corpus entry in a job of its own. An entry's job runs
   `devbox run test-entry <entry>` with plain processes, then `devbox run test-entry <entry> vm` with every
   test case in a microVM, one test at a time. The same commands run on a developer machine.
-- A job opens `/dev/kvm` to the runner's user and allows unprivileged user namespaces (ADR 0068).
+- A job opens `/dev/kvm` to the runner's user and allows unprivileged user namespaces (ADR 0069).
 
 ## Consequences
 

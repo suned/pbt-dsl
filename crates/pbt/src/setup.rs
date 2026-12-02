@@ -1098,7 +1098,7 @@ pub(crate) fn vm_image(
     pbt_vm::clone_file(&place.guest.join("upper.ext4"), &disk)
         .map_err(|e| format!("{}: {e}", disk.display()))?;
     let state = place.vms.join(format!("{id}.state"));
-    // Firecracker saves the guest's memory beside the state (ADR 0068).
+    // Firecracker saves the guest's memory beside the state (ADR 0069).
     let memory = place.vms.join(format!("{id}.state.mem"));
     Ok(VmImage {
         pinned,

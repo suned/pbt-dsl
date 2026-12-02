@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs `devbox run <args>` on Linux, in the Lima VM described by scripts/linux-vm.yaml (ADR 0067). Use it
+# Runs `devbox run <args>` on Linux, in the Lima VM described by scripts/linux-vm.yaml (ADR 0068). Use it
 # from macOS through devbox: `devbox run linux test-virt`, or `devbox run linux -- cargo test -p pbt-vm`.
 #
 # It creates or starts the VM when needed, then copies this working tree into the VM (`~/pbt-dsl`), without

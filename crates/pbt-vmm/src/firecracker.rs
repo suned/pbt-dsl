@@ -1,4 +1,4 @@
-//! The Firecracker driver, for Linux (ADR 0068). It runs `firecracker`, found on `PATH`, and drives it
+//! The Firecracker driver, for Linux (ADR 0069). It runs `firecracker`, found on `PATH`, and drives it
 //! through its API socket. It needs `/dev/kvm`, and unprivileged user namespaces.
 //!
 //! Firecracker attaches a VM's network device only to a tap device, and making one needs `CAP_NET_ADMIN`.

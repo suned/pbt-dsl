@@ -1,4 +1,4 @@
-# The Linux VM for developing and testing on Linux from macOS (ADR 0067), run by Lima with
+# The Linux VM for developing and testing on Linux from macOS (ADR 0068), run by Lima with
 # Virtualization.framework. Nested virtualization gives it /dev/kvm, so Firecracker runs inside it.
 # Start and use it through `devbox run linux …` (scripts/linux.sh), not directly.
 base: template:ubuntu-24.04
@@ -18,7 +18,7 @@ provision:
     script: |
       #!/bin/bash
       set -eux
-      # The VM driver runs Firecracker in user, network and mount namespaces of its own (ADR 0068).
+      # The VM driver runs Firecracker in user and network namespaces of its own (ADR 0069).
       # Ubuntu denies capabilities in unprivileged user namespaces unless this is off.
       echo kernel.apparmor_restrict_unprivileged_userns=0 > /etc/sysctl.d/90-pbt-userns.conf
       sysctl --system

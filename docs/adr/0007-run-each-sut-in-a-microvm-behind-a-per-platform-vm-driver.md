@@ -128,9 +128,9 @@ Findings that the design has to take into account:
 
 ## Spike results: Firecracker, nested (2026-12-01)
 
-Run with `devbox run linux test-virt` (ADR 0067): Firecracker 1.18.0 in an Ubuntu 24.04 arm64 VM with
+Run with `devbox run linux test-virt` (ADR 0068): Firecracker 1.18.0 in an Ubuntu 24.04 arm64 VM with
 nested virtualization, on the same Mac as above, with the same guest image. The driver is described in
-ADR 0068.
+ADR 0069.
 
 | # | Criterion | Result |
 |---|---|---|

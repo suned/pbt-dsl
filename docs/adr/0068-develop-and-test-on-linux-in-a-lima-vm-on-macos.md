@@ -1,11 +1,11 @@
-# 0067. Develop and test on Linux in a Lima VM on macOS
+# 0068. Develop and test on Linux in a Lima VM on macOS
 
 - **Status:** Accepted
 - **Date:** 2026-12-01
 - **Deciders:** project owner
 - **Related:** [0005](0005-manage-development-dependencies-with-devbox.md),
   [0007](0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md),
-  [0068](0068-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md); open question "CI platform"
+  [0069](0069-run-firecracker-unprivileged-in-namespaces-of-the-vm-driver.md); open question "CI platform"
 
 ## Context
 
@@ -39,7 +39,7 @@ We will develop and test the Linux side in a Lima VM on the Mac, with nested vir
   `target/`, `.devbox/` or the corpus's `bin/` directories, and a build reads from a local disk, not a
   shared folder.
 - Inside the VM, devbox installs the same tools as on macOS (ADR 0005). Its provisioning installs only
-  nix, devbox and rsync, and sets the two host settings the Firecracker driver needs (ADR 0068).
+  nix, devbox and rsync, and sets the two host settings the Firecracker driver needs (ADR 0069).
 
 Timings measured in this VM do not count towards ADR 0007's criterion 1. Those come from bare-metal Linux,
 such as a CI runner with KVM.
