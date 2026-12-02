@@ -105,3 +105,6 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0066](0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) | Judge shrinking by an order and a ratchet, and measure it over seeds | Accepted |
 | [0067](0067-answer-a-request-open-at-the-save-once-the-vm-is-restored.md) | Answer a request open at the save once the VM is restored | Accepted |
 | [0068](0068-rebuild-a-test-case-without-a-command-while-shrinking.md) | Rebuild a test case without a command while shrinking | Accepted |
+| [0069](0069-spend-fewer-runs-guessing-a-shift-after-a-deletion.md) | Spend fewer runs guessing a shift after a deletion | Proposed |
+| [0070](0070-draw-a-step-s-boundary-choices-whatever-the-state.md) | Draw a step's boundary choices whatever the state | Proposed |
+| [0071](0071-give-a-pass-that-keeps-failing-way-to-the-next.md) | Give a pass that keeps failing way to the next | Proposed |
