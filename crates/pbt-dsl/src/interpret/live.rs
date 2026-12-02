@@ -204,6 +204,7 @@ impl Spec {
             reaction: None,
             delivered: None,
             untaken: false,
+            contents: Vec::new(),
             imitated: None,
         };
         let response = Response {

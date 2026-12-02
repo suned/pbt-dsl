@@ -283,6 +283,12 @@ starting points, not recommendations.
   still judge one seed, but in one order, and hold a known stall to a ratchet; `devbox run
   measure-shrinking` shows how each bug shrinks over ten seeds
   ([ADR 0066](adr/0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md)).
+  Measured on the loyalty benchmark, every stall was a command that could be deleted only if the commands
+  after it kept their meaning; [ADR 0068](adr/0068-rebuild-a-test-case-without-a-command-while-shrinking.md)
+  deletes a command and makes the later ones again as the same commands, which shrinks more seeds to their
+  minimal case in fewer runs. Still open: a command's choices before its action take the simplest values
+  when it is made again, and a greedy shrink that takes another path can end at a larger case on some
+  seeds, since the shrinker's order is over choices while the harness's is over steps first.
 
 - **Determinism and replay.** Whether a failure artifact must also record the environment (clock, mock
   responses) on top of the seed and choice sequence that

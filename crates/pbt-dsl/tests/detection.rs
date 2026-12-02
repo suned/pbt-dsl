@@ -261,7 +261,11 @@ fn measure_runs(
     run: impl Fn(u64) -> stateful::Report<Call> + Sync,
 ) -> Row {
     let results: Vec<Option<(usize, usize, usize)>> = std::thread::scope(|s| {
+        let only: Option<u64> = std::env::var("PBT_SEED")
+            .ok()
+            .map(|s| s.parse().expect("PBT_SEED is a number"));
         let handles: Vec<_> = (0..seeds)
+            .filter(|seed| only.is_none_or(|o| o == *seed))
             .map(|seed| {
                 let run = &run;
                 s.spawn(move || {
@@ -277,7 +281,17 @@ fn measure_runs(
                             }
                             RunResult::Passed { .. } => "passed".into(),
                         };
-                        println!("seed {seed}: {found}, {} steps", report.steps.len());
+                        println!("{name} seed {seed}: {found}, {} steps", report.steps.len());
+                        if std::env::var_os("PBT_SHOW_STEPS").is_some() {
+                            for step in &report.steps {
+                                println!("{name} seed {seed}:   {step:?}");
+                            }
+                            if let RunResult::Failed(f)
+                            | RunResult::Nondeterministic { failure: f, .. } = &report.result
+                            {
+                                println!("{name} seed {seed}:   {:?}", f.violation);
+                            }
+                        }
                     }
                     match report.result {
                         RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => {
@@ -442,6 +456,8 @@ fn loyalty() {
         let config = Config {
             seed,
             max_cases: cases,
+            max_shrinks: std::env::var("PBT_MAX_SHRINKS")
+                .map_or(1000, |s| s.parse().expect("PBT_MAX_SHRINKS is a number")),
             ..Config::default()
         };
         // A specification of its own, whose search and paths no other run shares, searching the same
