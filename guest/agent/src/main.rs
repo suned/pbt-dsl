@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -194,6 +194,39 @@ struct PerfEventAttr {
     config1: u64,
 }
 
+/// The kernel's log lines about performance events, which say why it registered no PMU.
+fn kernel_says_about_pmu() -> String {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open("/dev/kmsg")
+    else {
+        return "(no /dev/kmsg)".into();
+    };
+    let mut lines = Vec::new();
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    // Each read returns one record; a nonblocking read fails once the log is exhausted.
+    while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+        let text = line
+            .split_once(';')
+            .map_or(line.as_str(), |(_, t)| t)
+            .trim();
+        if ["perf", "pmu", "Performance Events", "PMU"]
+            .iter()
+            .any(|w| text.contains(w))
+        {
+            lines.push(text.to_string());
+        }
+        line.clear();
+    }
+    if lines.is_empty() {
+        "nothing about performance events".into()
+    } else {
+        lines.join(" | ")
+    }
+}
+
 fn open_instruction_counters() -> Result<Vec<fs::File>, String> {
     const PERF_TYPE_HARDWARE: u32 = 0;
     const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
@@ -238,8 +271,10 @@ fn open_instruction_counters() -> Result<Vec<fs::File>, String> {
                     })
                     .unwrap_or_default();
                 return Err(format!(
-                    "perf_event_open on CPU {cpu}: {error}; the guest's event sources: {}",
-                    sources.join(", ")
+                    "perf_event_open on CPU {cpu}: {error}; the guest's event sources: {}; the kernel \
+                     says: {}",
+                    sources.join(", "),
+                    kernel_says_about_pmu()
                 ));
             }
             // SAFETY: the kernel just gave us this descriptor, and nothing else owns it.
