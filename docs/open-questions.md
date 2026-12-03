@@ -85,7 +85,11 @@ starting points, not recommendations.
   and measures one kind of work only. A factor narrows the gap between a correct service and a slow one:
   `canvases`' `slow-fill` takes at least 200 ms against a bound of 100 ms on a Mac, so a factor of 2 would
   no longer catch it there. It also does not help a bound that should grow with the data. Undecided:
-  whether runs scale bounds at all, and how the factor is chosen.
+  whether runs scale bounds at all, and how the factor is chosen. `devbox run measure-request-times`
+  records, for the correct services and their slow variants, each request's time beside the CPU time the
+  service used for it, on one host alone, while VMs are restored ahead and with every CPU busy, and the
+  `request-times` workflow does the same on CI: the measurements for choosing between scaling, CPU time
+  and bounds relative to other work.
 - **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
   as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   several processes in one VM first, one VM each later. Replicas restored from one saved state share its

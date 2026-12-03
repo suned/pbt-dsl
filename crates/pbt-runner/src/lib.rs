@@ -78,6 +78,29 @@ pub trait Sut {
     fn out_of_memory(&mut self) -> io::Result<bool> {
         Ok(false)
     }
+
+    /// The CPU time the SUT has used since it started, when it can be measured: only while
+    /// `PBT_REQUEST_TIMES` records request times.
+    fn cpu_usage(&mut self) -> io::Result<Option<CpuUsage>> {
+        Ok(None)
+    }
+}
+
+/// CPU time a SUT has used, and its machine's, in microseconds since some moment: only differences
+/// between two readings mean anything.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuUsage {
+    /// Used by the SUT's processes, in all and in user and kernel mode.
+    pub usage: u64,
+    pub user: u64,
+    pub system: u64,
+    /// How long some of the SUT's processes were ready to run but waited for a CPU, if the kernel reports
+    /// pressure.
+    pub waited: Option<u64>,
+    /// The whole machine's time busy, idle, and stolen by its host, to the kernel's tick (10 ms).
+    pub machine_busy: u64,
+    pub machine_idle: u64,
+    pub machine_steal: u64,
 }
 
 /// Something a SUT did outside its responses (ADR 0021).

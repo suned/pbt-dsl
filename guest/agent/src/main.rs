@@ -117,6 +117,48 @@ fn show_cgroup() -> io::Result<()> {
     )
 }
 
+/// The CPU time of the SUT's cgroup and of the whole guest, for measuring request times. A cgroup's
+/// `cpu.stat` has its usage whether or not the CPU controller is enabled.
+fn cpu_usage() -> io::Result<Reply> {
+    let stat = fs::read_to_string(format!("{SUT_CGROUP}/cpu.stat"))?;
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    // `some avg10=0.00 avg60=0.00 avg300=0.00 total=<us>`
+    let waited_us = fs::read_to_string(format!("{SUT_CGROUP}/cpu.pressure"))
+        .ok()
+        .and_then(|p| {
+            p.lines()
+                .find(|l| l.starts_with("some "))?
+                .split_whitespace()
+                .find_map(|f| f.strip_prefix("total=")?.parse().ok())
+        });
+    // `cpu  user nice system idle iowait irq softirq steal …`, in ticks of 10 ms.
+    let proc_stat = fs::read_to_string("/proc/stat")?;
+    let ticks: Vec<u64> = proc_stat
+        .lines()
+        .find(|l| l.starts_with("cpu "))
+        .map(|l| {
+            l.split_whitespace()
+                .skip(1)
+                .filter_map(|t| t.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let tick = |i: usize| ticks.get(i).copied().unwrap_or(0) * 10_000;
+    Ok(Reply::CpuUsage {
+        usage_us: field("usage_usec"),
+        user_us: field("user_usec"),
+        system_us: field("system_usec"),
+        waited_us,
+        busy_us: tick(0) + tick(1) + tick(2) + tick(5) + tick(6),
+        idle_us: tick(3) + tick(4),
+        steal_us: tick(7),
+    })
+}
+
 /// How many times the kernel has killed the SUT's cgroup for its memory limit.
 fn oom_kills() -> u64 {
     fs::read_to_string(format!("{SUT_CGROUP}/memory.events"))
@@ -355,6 +397,7 @@ fn handle(request: Request) -> io::Result<Reply> {
         Request::MemoryEvents => Reply::MemoryEvents {
             oom_kills: oom_kills(),
         },
+        Request::CpuUsage => cpu_usage()?,
         Request::StartFunction {
             argv,
             cwd,

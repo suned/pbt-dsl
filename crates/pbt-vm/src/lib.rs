@@ -589,6 +589,32 @@ impl pbt_runner::Sut for Vm {
             other => Err(io::Error::other(format!("memory events: {other:?}"))),
         }
     }
+
+    fn cpu_usage(&mut self) -> io::Result<Option<pbt_runner::CpuUsage>> {
+        if !pbt_runtime::request_times::enabled() {
+            return Ok(None);
+        }
+        match self.agent().request(&Request::CpuUsage)? {
+            Reply::CpuUsage {
+                usage_us,
+                user_us,
+                system_us,
+                waited_us,
+                busy_us,
+                idle_us,
+                steal_us,
+            } => Ok(Some(pbt_runner::CpuUsage {
+                usage: usage_us,
+                user: user_us,
+                system: system_us,
+                waited: waited_us,
+                machine_busy: busy_us,
+                machine_idle: idle_us,
+                machine_steal: steal_us,
+            })),
+            other => Err(io::Error::other(format!("CPU usage: {other:?}"))),
+        }
+    }
 }
 
 impl Vm {
