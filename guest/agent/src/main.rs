@@ -159,6 +159,43 @@ fn cpu_usage() -> io::Result<Reply> {
     })
 }
 
+/// A diagnostic: the SUT cgroup's usage, limit events, and the counters of memory.stat that show page
+/// cache being evicted and read again (thrashing), with the pressure the kernel reports, if any.
+fn memory_report() -> String {
+    let read = |f: &str| fs::read_to_string(format!("{SUT_CGROUP}/{f}")).unwrap_or_default();
+    let stat = read("memory.stat");
+    let wanted = [
+        "anon ",
+        "file ",
+        "file_mapped ",
+        "active_file ",
+        "inactive_file ",
+        "workingset_refault_file ",
+        "workingset_activate_file ",
+        "pgmajfault ",
+        "pgscan ",
+        "pgsteal ",
+    ];
+    let stat: Vec<&str> = stat
+        .lines()
+        .filter(|l| wanted.iter().any(|w| l.starts_with(w)))
+        .collect();
+    format!(
+        "current {} max {} | events {} | {} | pressure {} | uptime {}",
+        read("memory.current").trim(),
+        read("memory.max").trim(),
+        read("memory.events")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        stat.join(", "),
+        read("memory.pressure").trim().replace('\n', " / "),
+        fs::read_to_string("/proc/uptime")
+            .unwrap_or_default()
+            .trim()
+    )
+}
+
 /// How many times the kernel has killed the SUT's cgroup for its memory limit.
 fn oom_kills() -> u64 {
     fs::read_to_string(format!("{SUT_CGROUP}/memory.events"))
@@ -398,6 +435,9 @@ fn handle(request: Request) -> io::Result<Reply> {
             oom_kills: oom_kills(),
         },
         Request::CpuUsage => cpu_usage()?,
+        Request::MemoryReport => Reply::MemoryReport {
+            report: memory_report(),
+        },
         Request::StartFunction {
             argv,
             cwd,

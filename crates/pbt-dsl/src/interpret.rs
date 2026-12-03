@@ -6406,6 +6406,15 @@ impl Spec {
             (None, None) => unreachable!("an action with a request or a `close`"),
         };
         let elapsed = start.elapsed();
+        // A diagnostic, while the stall near a memory limit is investigated.
+        if matches!(fields, Err(NoResponse::TimedOut(_)))
+            && let Some(report) = by_name.get_mut(port).and_then(|s| s.memory_report())
+        {
+            eprintln!(
+                "[timeout diagnostic] `{}` got no response within {limit:?}: {report}",
+                action.name
+            );
+        }
         let cpu_response = cpu_usage(by_name, port);
         // The services may still be at work between themselves (ADR 0041).
         wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);

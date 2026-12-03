@@ -92,6 +92,8 @@ pub enum Request {
     Sync,
     /// How many times the kernel has killed the SUT's cgroup for needing more than its memory limit.
     MemoryEvents,
+    /// A diagnostic: the SUT cgroup's memory state, as text.
+    MemoryReport,
     /// The CPU time the SUT's cgroup and the whole guest have used, for measuring request times.
     CpuUsage,
     /// Starts a Lambda function's program like `Spawn`, serving it the Runtime API at `RUNTIME_API` as the
@@ -143,6 +145,9 @@ pub enum Reply {
     /// The `oom_kill` count of the SUT's cgroup's `memory.events`: 0 when it has none.
     MemoryEvents {
         oom_kills: u64,
+    },
+    MemoryReport {
+        report: String,
     },
     /// In microseconds: the SUT's cgroup's `cpu.stat` usage, user and system times and its `cpu.pressure`
     /// `some` total, if the kernel has pressure stall information; and the guest's busy, idle and stolen

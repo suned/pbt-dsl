@@ -590,6 +590,13 @@ impl pbt_runner::Sut for Vm {
         }
     }
 
+    fn memory_report(&mut self) -> Option<String> {
+        match self.agent().request(&Request::MemoryReport) {
+            Ok(Reply::MemoryReport { report }) => Some(report),
+            other => Some(format!("no report: {other:?}")),
+        }
+    }
+
     fn cpu_usage(&mut self) -> io::Result<Option<pbt_runner::CpuUsage>> {
         if !pbt_runtime::request_times::enabled() {
             return Ok(None);

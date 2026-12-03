@@ -10,6 +10,9 @@ on:
       entries:
         description: The entries to check, as a JSON list such as ["canvases"]; empty for all
         default: ""
+      tests:
+        description: The tests of each entry's microVM test binary to run, separated by spaces; empty for all
+        default: ""
 
 jobs:
   guest:
@@ -94,4 +97,6 @@ jobs:
       - name: Plain processes
         run: devbox run test-entry ${{ matrix.entry }}
       - name: Microvms
+        env:
+          PBT_TESTS: ${{ inputs.tests }}
         run: devbox run test-entry ${{ matrix.entry }} vm

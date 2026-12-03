@@ -84,6 +84,11 @@ pub trait Sut {
     fn cpu_usage(&mut self) -> io::Result<Option<CpuUsage>> {
         Ok(None)
     }
+
+    /// A diagnostic: the SUT's memory state, as text, if it can be read.
+    fn memory_report(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// CPU time a SUT has used, and its machine's, in microseconds since some moment: only differences

@@ -1079,6 +1079,10 @@ impl pbt_runner::Sut for ServiceVm {
     fn cpu_usage(&mut self) -> std::io::Result<Option<pbt_runner::CpuUsage>> {
         self.vm.cpu_usage()
     }
+
+    fn memory_report(&mut self) -> Option<String> {
+        self.vm.memory_report()
+    }
 }
 
 /// Where VMs are made: the VM driver, the guest, the directory for saved VMs, the cache of images, and the
@@ -1213,6 +1217,10 @@ impl pbt_runner::Sut for RunVm {
 
     fn cpu_usage(&mut self) -> std::io::Result<Option<pbt_runner::CpuUsage>> {
         self.vm.cpu_usage()
+    }
+
+    fn memory_report(&mut self) -> Option<String> {
+        self.vm.memory_report()
     }
 }
 
