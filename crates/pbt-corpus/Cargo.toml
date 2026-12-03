@@ -14,3 +14,4 @@ pbt = { path = "../pbt" }
 pbt-dsl = { path = "../pbt-dsl" }
 pbt-imitation = { path = "../pbt-imitation" }
 pbt-runtime.workspace = true
+pbt-runner.workspace = true

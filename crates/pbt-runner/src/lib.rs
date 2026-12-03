@@ -101,6 +101,9 @@ pub struct CpuUsage {
     pub machine_busy: u64,
     pub machine_idle: u64,
     pub machine_steal: u64,
+    /// The instructions the SUT has executed in user mode, if the machine's performance counters can be
+    /// read: since some moment, as the times.
+    pub instructions: Option<u64>,
 }
 
 /// Something a SUT did outside its responses (ADR 0021).

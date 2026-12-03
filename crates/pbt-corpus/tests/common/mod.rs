@@ -481,14 +481,16 @@ pub fn env_or(name: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn spec(dir: &Path, entry: &Entry) -> Spec {
+#[allow(dead_code)]
+pub fn spec(dir: &Path, entry: &Entry) -> Spec {
     Spec::load(&dir.join(format!("{}.pbt", entry.name))).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The entry's directory as the services run from it. An entry with Go programs is built for the host into
 /// its `bin/`; in a VM, they run from a copy of the entry built for Linux, since one directory cannot hold
 /// both builds (ADR 0044).
-fn dir(entry: &Entry, mode: Mode) -> PathBuf {
+#[allow(dead_code)]
+pub fn dir(entry: &Entry, mode: Mode) -> PathBuf {
     let dir = entry_dir(entry.name);
     if mode == Mode::Vm && dir.join("go.mod").exists() {
         linux_build(&dir, entry.name)

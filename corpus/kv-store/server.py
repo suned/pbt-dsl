@@ -15,6 +15,8 @@ VARIANTS = (
     "delete-noop",
     "stale-overwrite",
     "size-overcount",
+    # Not in expected.json: an experiment in checking how time grows with the data (scripts/measure-growth.sh).
+    "scan-get",
 )
 KEY = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
@@ -43,6 +45,11 @@ def put(key: str, value: str) -> tuple[int, str]:
 
 
 def get(key: str) -> tuple[int, str]:
+    if VARIANT == "scan-get":
+        for k, v in store.items():
+            if k == key:
+                return 200, v
+        return 404, ""
     if key not in store:
         return 404, ""
     return 200, store[key]

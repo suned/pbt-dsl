@@ -916,6 +916,7 @@ dependencies = [
  "pbt",
  "pbt-dsl",
  "pbt-imitation",
+ "pbt-runner",
  "pbt-runtime",
  "serde",
  "serde_json",

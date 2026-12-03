@@ -1,0 +1,51 @@
+# Times kv-store's get at several sizes of its store in Firecracker microVMs, counting the instructions it
+# executes where the VM's performance counters allow (crates/pbt-corpus/tests/growth_vm.rs): the CI side
+# of the experiment in checking how time grows with the data. Runs on a push to a measure-request-times*
+# branch.
+name: growth
+
+on:
+  push:
+    branches: ["measure-request-times*"]
+  workflow_dispatch:
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0073, 0075)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo chmod 666 /dev/userfaultfd
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: The runner's own performance counters
+        run: |
+          grep -m1 -o -w 'arch_perfmon' /proc/cpuinfo || echo "no arch_perfmon in the runner"
+          ls /sys/bus/event_source/devices/
+      - uses: jetify-com/devbox-install-action@v0.16.0
+        with:
+          enable-cache: true
+      - uses: actions/cache@v6.1.0
+        with:
+          path: guest/.cache
+          key: guest-cache-${{ hashFiles('guest/build.sh') }}
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          shared-key: workspace
+          save-if: false
+      - name: Record
+        env:
+          PBT_GROWTH_SIZES: "1,10,100,1000,10000"
+          PBT_GROWTH_GETS: "40"
+        run: |
+          mkdir -p target/request-times
+          devbox run -- bash -c 'guest/build.sh && scripts/build-vmm.sh && PBT_REQUEST_TIMES=$PWD/target/request-times/ci-growth.jsonl cargo test -p pbt-corpus --test growth_vm -- --ignored --nocapture'
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: growth
+          path: target/request-times/
