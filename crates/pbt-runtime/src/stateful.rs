@@ -184,6 +184,8 @@ fn run_case<M: StateMachine>(
     machine.begin(c);
     let mut counted = 0;
     while counted < max_steps {
+        // A test case shorter than `min_steps` draws no "one more command?" choice: it always goes on.
+        let at_least = c.generating() && !c.steering() && counted < min_steps;
         // Only commands drawn at random count: a replay is as long as its record, a test case that builds
         // on another goes on from where that one ended (ADR 0057), and one steered through a path found in
         // the model goes on from the path's end (ADR 0058).
@@ -192,7 +194,6 @@ fn run_case<M: StateMachine>(
         }
         // The "one more command?" choice is inside the command's span, and so is what the command draws
         // while it runs, so deleting the span deletes the whole command.
-        let at_least = c.generating() && counted <= min_steps;
         let Some((command, response)) = c.span(|c| {
             if !at_least && !more(c, 9) {
                 c.stopped = true;
