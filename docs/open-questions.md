@@ -62,13 +62,21 @@ starting points, not recommendations.
   steps, so its test holds it to a ratchet of two steps (ADR 0066). A locked screen has
   disturbed VM tests before. Suspected, not measured: macOS throttling background processes while the
   display sleeps (App Nap, timer coalescing), which the VM driver could opt out of by declaring a
-  latency-critical activity, or the scripts by running under `caffeinate`. Other ways out, in order of
+  latency-critical activity, or the scripts by running under `caffeinate`. Measured on 2026-12-02: a run of
+  the VM suite during which the screen locked took 104 minutes to finish eight entries whose tests report
+  22 minutes, and failed three restores on the lock; the next, under `caffeinate -dims`, took 67 minutes
+  for all eighteen binaries, whose tests report 67, so `devbox run test-vm` now runs its tests under it on
+  macOS (`scripts/awake.sh`). Other ways out, in order of
   cost: measuring that noise (one request replayed alone, beside other VMs, and with the display asleep);
   keeping time-bound corpus tests out of the parallel VM run; accepting, while shrinking, only a candidate
   that exceeds its bound by a margin, so the shrunk case fails every time; and bounding the CPU time the
   guest measures rather than time on the host, for a bug that only computes, which would be public syntax.
   On Firecracker, first requests after a restore were slower than later ones until the driver loaded the
   guest's memory before it runs ([ADR 0075](adr/0075-load-a-restored-firecracker-vms-memory-before-it-runs.md)).
+  Restoring the next test cases' VMs while one runs
+  ([ADR 0076](adr/0076-restore-the-next-test-cases-vms-while-one-runs.md)) slows `canvases`' steps from
+  58 to 80 ms, and two of its eight tests then fail on their 50 ms bounds; time bounds are to be revisited
+  as a whole, since they are flaky under load with or without it.
 - **How fast the host is.** A bound in a specification is in time on the host, and hosts differ: CI's
   runners are slower than an M-series Mac, so a correct service near its bound passes on one and fails on
   the other (see "Bounds on growth"). One option is a factor a run multiplies every bound by, the same for

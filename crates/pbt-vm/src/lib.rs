@@ -310,26 +310,33 @@ impl Vm {
         endpoints: Vec<Endpoint>,
         entry: u16,
     ) -> io::Result<Vm> {
+        let _timer = timing::start("vm.restore");
+        let mut vm = Vm::restore_paused(config, state, mocks, entry)?;
+        vm.resume_with(state, endpoints)?;
+        Ok(vm)
+    }
+
+    /// Restores a VM from `state` and leaves it paused, its network serving no endpoint yet: the guest runs
+    /// nothing until `resume_with` gives it its test case's. A VM can so be restored ahead of the test case
+    /// it is for, while another runs.
+    pub fn restore_paused(
+        config: &VmConfig,
+        state: &Path,
+        mocks: Vec<Mock>,
+        entry: u16,
+    ) -> io::Result<Vm> {
         // Virtualization.framework refuses to restore ("permission denied") while the screen is locked,
         // which no retry helps, and now and then when the Mac is short of memory, which a new driver
         // restores once some is free.
-        let _timer = timing::start("vm.restore");
         let mut attempts = 0;
         loop {
             attempts += 1;
-            let mut vm = Vm::launch(config, mocks.clone(), endpoints.clone(), true, entry)?;
+            let mut vm = Vm::launch(config, mocks.clone(), Vec::new(), true, entry)?;
             let restored = timing::time("vm.restore.restore", || {
                 vm.control(&format!("restore {}", state.display()))
             });
             match restored {
-                Ok(()) => {
-                    timing::time("vm.restore.resume", || vm.control("resume"))?;
-                    vm.network.adopt(read_held(state));
-                    timing::time("vm.restore.agent", || {
-                        vm.wait_for_agent(Duration::from_secs(10))
-                    })?;
-                    return Ok(vm);
-                }
+                Ok(()) => return Ok(vm),
                 Err(e) if screen_locked() => {
                     return Err(io::Error::other(format!(
                         "{e}: the screen is locked, and macOS does not restore VMs while it is; unlock it \
@@ -347,6 +354,17 @@ impl Vm {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Resumes a VM `restore_paused` restored from `state`, its network serving `endpoints`, and takes over
+    /// the connections held open at the save (ADR 0067).
+    pub fn resume_with(&mut self, state: &Path, endpoints: Vec<Endpoint>) -> io::Result<()> {
+        self.network.retarget(endpoints);
+        timing::time("vm.restore.resume", || self.control("resume"))?;
+        self.network.adopt(read_held(state));
+        timing::time("vm.restore.agent", || {
+            self.wait_for_agent(Duration::from_secs(10))
+        })
     }
 
     /// Starts the VM driver. With `clone`, the writable disk is a copy-on-write clone of the configured

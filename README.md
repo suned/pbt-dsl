@@ -220,6 +220,7 @@ scripts/
   linux.sh           runs a devbox command in the Linux VM, on a copy of the working tree (ADR 0072)
   test-entry.sh      checks one corpus entry, with plain processes or in microVMs, as CI does (ADR 0074)
   linux-vm.yaml      the Lima VM for developing and testing on Linux from macOS
+  awake.sh           runs a command keeping a Mac awake and its screen unlocked, for the VM tests
 ```
 
 The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
@@ -295,6 +296,11 @@ is wrong, and 3 when the service could not be set up.
 To see where a run's time goes, set `PBT_TIMINGS=1`: `pbt run`, and each corpus test, then print the time
 spent in each phase of a test case (setting up, each action, waiting for the services and imitations,
 tearing down), in each step of restoring a VM, and in each shrinking pass, with its runs and successes.
+
+While a test case runs, the VMs of the next three are restored and left paused, so that a test case
+rarely waits for its own; at most a quarter of the cores' worth of VMs restore at once
+([ADR 0076](docs/adr/0076-restore-the-next-test-cases-vms-while-one-runs.md)). `PBT_RESTORE_AHEAD` sets
+how many test cases ahead, 0 to restore each as it starts, and `PBT_RESTORE_LIMIT` how many VMs at once.
 
 After a run that passes, it shows how many of the test cases applied each rule of each action, of the
 specification and of each dependency described by a specification, so that a rule no test case reached

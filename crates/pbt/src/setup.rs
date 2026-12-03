@@ -630,6 +630,44 @@ fn vms<'a>(
         })
         .collect();
     let services_of = services.clone();
+    // Every test case restores the same saved states, so the next one's VMs can be restored while this one
+    // runs, and left paused until it starts: a restore takes 110 ms or more, mostly in the framework.
+    let to_restore: std::sync::Arc<Vec<ToRestore>> = std::sync::Arc::new(
+        saved
+            .iter()
+            .map(|vm| {
+                (
+                    vm.config.clone(),
+                    vm.state.clone(),
+                    vm.entry,
+                    vm._files.clone(),
+                )
+            })
+            .chain(saved_runs.iter().map(|r| {
+                (
+                    r.image.config.clone(),
+                    r.image.state.clone(),
+                    r.run.port,
+                    r.image.files.clone(),
+                )
+            }))
+            .collect(),
+    );
+    // How many test cases ahead are restored (ADR 0076): `PBT_RESTORE_AHEAD`, 0 to restore each when it
+    // starts.
+    let ahead: usize = std::env::var("PBT_RESTORE_AHEAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(RESTORE_AHEAD);
+    type Spare = (
+        std::thread::JoinHandle<Vec<std::io::Result<pbt_vm::Vm>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    );
+    let mut spare: std::collections::VecDeque<Spare> = std::collections::VecDeque::new();
+    // Set once the test is over, so that a restore ahead that has not started does not.
+    let over = Over(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+        false,
+    )));
     let factory = move || {
         let fail = |name: &str, e: std::io::Error| -> ! {
             let e = format!("restore: {e}");
@@ -753,39 +791,44 @@ fn vms<'a>(
             }
         }
         type Restored = Vec<std::io::Result<pbt_vm::Vm>>;
-        let (restored, restored_runs): (Restored, Restored) = std::thread::scope(|scope| {
-            let handles: Vec<_> = saved
-                .iter()
-                .map(|vm| {
+        let paused: Restored = match spare.pop_front() {
+            Some((restoring, needed)) => {
+                // A restore still waiting for others to finish goes ahead now.
+                needed.store(true, std::sync::atomic::Ordering::SeqCst);
+                restoring.join().expect("the restore thread")
+            }
+            None => restore_paused(&to_restore, None),
+        };
+        let mut resumed: Restored = std::thread::scope(|scope| {
+            let handles: Vec<_> = paused
+                .into_iter()
+                .zip(to_restore.iter())
+                .map(|(vm, (_, state, _, _))| {
                     let endpoints = endpoints.clone();
                     scope.spawn(move || {
-                        pbt_vm::Vm::restore(&vm.config, &vm.state, Vec::new(), endpoints, vm.entry)
+                        let mut vm = vm?;
+                        vm.resume_with(state, endpoints)?;
+                        Ok(vm)
                     })
                 })
                 .collect();
-            let run_handles: Vec<_> = saved_runs
-                .iter()
-                .map(|r| {
-                    let endpoints = endpoints.clone();
-                    scope.spawn(move || {
-                        pbt_vm::Vm::restore(
-                            &r.image.config,
-                            &r.image.state,
-                            Vec::new(),
-                            endpoints,
-                            r.run.port,
-                        )
-                    })
-                })
-                .collect();
-            let join = |h: std::thread::ScopedJoinHandle<'_, std::io::Result<pbt_vm::Vm>>| {
-                h.join().expect("the restore thread")
-            };
-            (
-                handles.into_iter().map(join).collect(),
-                run_handles.into_iter().map(join).collect(),
-            )
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("the resume thread"))
+                .collect()
         });
+        while spare.len() < ahead {
+            let to_restore = std::sync::Arc::clone(&to_restore);
+            let needed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waits = std::sync::Arc::clone(&needed);
+            let over = std::sync::Arc::clone(&over.0);
+            spare.push_back((
+                std::thread::spawn(move || restore_paused(&to_restore, Some((&waits, &over)))),
+                needed,
+            ));
+        }
+        let restored_runs: Restored = resumed.split_off(saved.len());
+        let restored: Restored = resumed;
         let mut suts: BTreeMap<String, Box<dyn pbt_runner::Sut>> = BTreeMap::new();
         for ((r, restored), relay) in saved_runs.iter().zip(restored_runs).zip(run_relays) {
             let vm = restored.unwrap_or_else(|e| fail(&r.run.config.name, e));
@@ -1122,7 +1165,12 @@ pub(crate) fn vm_image(
         pinned,
         image,
         files: Saved {
-            files: vec![state.clone(), memory, config.machine_id.clone(), disk],
+            _files: std::sync::Arc::new(SavedFiles(vec![
+                state.clone(),
+                memory,
+                config.machine_id.clone(),
+                disk,
+            ])),
         },
         config,
         state,
@@ -1174,14 +1222,110 @@ const IMAGE_PLATFORM: &str = if cfg!(target_arch = "x86_64") {
     "linux/arm64"
 };
 
-/// A saved VM's files, removed when the run that made them is over.
-pub(crate) struct Saved {
-    files: Vec<PathBuf>,
+/// How many test cases ahead of the one running have their VMs restored, unless `PBT_RESTORE_AHEAD` says
+/// otherwise (ADR 0076).
+const RESTORE_AHEAD: usize = 3;
+
+/// What a test case's VMs are restored from: each one's configuration, saved state, entry port, and the
+/// saved files, held while it is restored.
+type ToRestore = (pbt_vm::VmConfig, PathBuf, u16, Saved);
+
+/// The VMs being restored in this process, by every test running in it, and a signal when that falls.
+static RESTORING: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// How many VMs may be restored at once in this process before a restore ahead of its test case waits:
+/// restores slow each other once they outnumber the free cores. `PBT_RESTORE_LIMIT`, or a quarter of the
+/// cores.
+fn restore_limit() -> usize {
+    std::env::var("PBT_RESTORE_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).max(1)))
 }
 
-impl Drop for Saved {
+/// Restores a VM paused from each saved state, in parallel (`pbt_vm::Vm::restore_paused`). A restore ahead
+/// of its test case, with `ahead`, first waits until fewer VMs than the limit are being restored, or until
+/// its test case needs it (`ahead` is set); one for a test case that is starting does not wait.
+fn restore_paused(
+    to_restore: &[ToRestore],
+    ahead: Option<(
+        &std::sync::atomic::AtomicBool,
+        &std::sync::atomic::AtomicBool,
+    )>,
+) -> Vec<std::io::Result<pbt_vm::Vm>> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let n = to_restore.len();
+    {
+        let (restoring, fell) = &RESTORING;
+        let mut now = restoring.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((needed, over)) = ahead {
+            let _timer = pbt_runtime::timing::start("vm.restore ahead: waiting");
+            let limit = restore_limit();
+            while *now > 0 && *now + n > limit && !needed.load(SeqCst) && !over.load(SeqCst) {
+                now = fell
+                    .wait_timeout(now, std::time::Duration::from_millis(5))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            if over.load(SeqCst) && !needed.load(SeqCst) {
+                return to_restore
+                    .iter()
+                    .map(|_| Err(std::io::Error::other("the test is over")))
+                    .collect();
+            }
+        }
+        *now += n;
+    }
+    let _done = Restoring(n);
+    let _timer = pbt_runtime::timing::start("vm.restore paused");
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = to_restore
+            .iter()
+            .map(|(config, state, entry, _)| {
+                scope.spawn(move || pbt_vm::Vm::restore_paused(config, state, Vec::new(), *entry))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("the restore thread"))
+            .collect()
+    })
+}
+
+/// Marks a test over when its factory is dropped, for the restores ahead it started.
+struct Over(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Over {
     fn drop(&mut self) {
-        for f in &self.files {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Counts `n` VMs out of `RESTORING` when their restore is over, however it ends.
+struct Restoring(usize);
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        let (restoring, fell) = &RESTORING;
+        *restoring.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        fell.notify_all();
+    }
+}
+
+/// A saved VM's files, removed when the run that made them is over.
+#[derive(Clone)]
+pub(crate) struct Saved {
+    _files: std::sync::Arc<SavedFiles>,
+}
+
+/// The files of a saved VM, removed when the last `Saved` that holds them is dropped: a restore ahead of
+/// its test case may still be reading them when the run that made them is over (ADR 0076).
+struct SavedFiles(Vec<PathBuf>);
+
+impl Drop for SavedFiles {
+    fn drop(&mut self) {
+        for f in &self.0 {
             let _ = std::fs::remove_file(f);
         }
     }

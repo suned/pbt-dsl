@@ -185,6 +185,8 @@ pub struct Network {
     log: Arc<Mutex<Log>>,
     /// Connections of an earlier network to take over (`Network::adopt`).
     adopt: Arc<Mutex<Vec<Held>>>,
+    /// Endpoints to serve from now on (`Network::retarget`).
+    retarget: Arc<Mutex<Option<Vec<Endpoint>>>>,
     stop: Arc<AtomicBool>,
     /// Set to close every forwarded connection, and every one forwarded after.
     close: Arc<AtomicBool>,
@@ -223,12 +225,14 @@ impl Network {
         let stop = Arc::new(AtomicBool::new(false));
         let close = Arc::new(AtomicBool::new(false));
         let adopt = Arc::new(Mutex::new(Vec::new()));
+        let retarget = Arc::new(Mutex::new(None));
         let thread = {
             let shared = Shared {
                 log: log.clone(),
                 stop: stop.clone(),
                 close: close.clone(),
                 adopt: adopt.clone(),
+                retarget: retarget.clone(),
                 woken,
             };
             thread::spawn(move || run(socket, peer, mocks, endpoints, shared))
@@ -236,6 +240,7 @@ impl Network {
         Ok(Network {
             log,
             adopt,
+            retarget,
             stop,
             close,
             waker,
@@ -287,6 +292,14 @@ impl Network {
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Serves `endpoints` in place of those it was started with, for connections opened from now on and
+    /// connections taken over after this call: a VM restored before its test case's dependencies were
+    /// listening, and resumed once they are.
+    pub fn retarget(&self, endpoints: Vec<Endpoint>) {
+        *self.retarget.lock().expect("retarget") = Some(endpoints);
+        self.wake();
     }
 
     /// Takes over connections a guest opened on another network, such as the one of the VM it was restored
@@ -526,6 +539,7 @@ struct Shared {
     stop: Arc<AtomicBool>,
     close: Arc<AtomicBool>,
     adopt: Arc<Mutex<Vec<Held>>>,
+    retarget: Arc<Mutex<Option<Vec<Endpoint>>>>,
     /// Readable when the thread is woken (`Network::wake`).
     woken: UnixDatagram,
 }
@@ -534,7 +548,7 @@ fn run(
     socket: UnixDatagram,
     peer: PathBuf,
     mocks: Vec<Mock>,
-    endpoints: Vec<Endpoint>,
+    mut endpoints: Vec<Endpoint>,
     shared: Shared,
 ) {
     let Shared {
@@ -542,6 +556,7 @@ fn run(
         stop,
         close,
         adopt,
+        retarget,
         woken,
     } = shared;
     let mut device = Frames {
@@ -598,6 +613,9 @@ fn run(
             &sockets,
             now(),
         );
+        if let Some(e) = retarget.lock().expect("retarget").take() {
+            endpoints = e;
+        }
         adopted.extend(
             std::mem::take(&mut *adopt.lock().expect("adopt"))
                 .into_iter()
