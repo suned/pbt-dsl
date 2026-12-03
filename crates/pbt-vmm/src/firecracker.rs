@@ -208,6 +208,9 @@ impl Firecracker {
             json!({"guest_cid": GUEST_CID, "uds_path": "v.sock"}),
         )?;
         self.api("PUT", "/entropy", json!({}))?;
+        if std::env::var_os("PBT_GUEST_PMU").is_some() {
+            self.api("PUT", "/cpu-config", guest_pmu()?)?;
+        }
         self.api("PUT", "/actions", json!({"action_type": "InstanceStart"}))
     }
 
@@ -556,4 +559,35 @@ fn connect(uds: &Path, port: u32) -> io::Result<UnixStream> {
         )));
     }
     Ok(stream)
+}
+
+/// An experiment (`PBT_GUEST_PMU`): a custom CPU template that shows the guest the host's architectural
+/// performance monitoring (CPUID leaf 0xA), which Firecracker otherwise hides, so that the guest can count
+/// the instructions a service executes.
+#[cfg(target_arch = "x86_64")]
+fn guest_pmu() -> Result<Value, String> {
+    let leaf = std::arch::x86_64::__cpuid_count(0xa, 0);
+    let bits = |v: u32| format!("0b{v:032b}");
+    eprintln!(
+        "pbt-vmm: guest PMU from the host's CPUID 0xA: eax {:#x} ebx {:#x} edx {:#x}",
+        leaf.eax, leaf.ebx, leaf.edx
+    );
+    Ok(json!({
+        "cpuid_modifiers": [{
+            "leaf": "0xa",
+            "subleaf": "0x0",
+            "flags": 0,
+            "modifiers": [
+                {"register": "eax", "bitmap": bits(leaf.eax)},
+                {"register": "ebx", "bitmap": bits(leaf.ebx)},
+                {"register": "ecx", "bitmap": bits(leaf.ecx)},
+                {"register": "edx", "bitmap": bits(leaf.edx)},
+            ],
+        }],
+    }))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn guest_pmu() -> Result<Value, String> {
+    Err("PBT_GUEST_PMU is only tried on x86-64".into())
 }

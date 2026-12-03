@@ -25,7 +25,9 @@ jobs:
       - name: The runner's own performance counters
         run: |
           grep -m1 -o -w 'arch_perfmon' /proc/cpuinfo || echo "no arch_perfmon in the runner"
+          grep -m1 'model name' /proc/cpuinfo
           ls /sys/bus/event_source/devices/
+          echo "kvm enable_pmu: $(cat /sys/module/kvm/parameters/enable_pmu 2>/dev/null || echo unknown)"
       - uses: jetify-com/devbox-install-action@v0.16.0
         with:
           enable-cache: true
@@ -41,6 +43,8 @@ jobs:
         env:
           PBT_GROWTH_SIZES: "1,10,100,1000,10000"
           PBT_GROWTH_GETS: "40"
+          # Show the guest the host's performance counters (an experiment in pbt-vmm's Firecracker driver).
+          PBT_GUEST_PMU: "1"
         run: |
           mkdir -p target/request-times
           devbox run -- bash -c 'guest/build.sh && scripts/build-vmm.sh && PBT_REQUEST_TIMES=$PWD/target/request-times/ci-growth.jsonl cargo test -p pbt-corpus --test growth_vm -- --ignored --nocapture'

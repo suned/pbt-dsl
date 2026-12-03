@@ -229,9 +229,17 @@ fn open_instruction_counters() -> Result<Vec<fs::File>, String> {
                 )
             };
             if fd < 0 {
+                let error = io::Error::last_os_error();
+                let sources: Vec<String> = fs::read_dir("/sys/bus/event_source/devices")
+                    .map(|d| {
+                        d.flatten()
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 return Err(format!(
-                    "perf_event_open on CPU {cpu}: {}",
-                    io::Error::last_os_error()
+                    "perf_event_open on CPU {cpu}: {error}; the guest's event sources: {}",
+                    sources.join(", ")
                 ));
             }
             // SAFETY: the kernel just gave us this descriptor, and nothing else owns it.
