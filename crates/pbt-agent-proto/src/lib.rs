@@ -156,9 +156,6 @@ pub enum Reply {
         busy_us: u64,
         idle_us: u64,
         steal_us: u64,
-        /// The instructions the SUT's cgroup has executed in user mode, counted by the CPU's performance
-        /// counters, or why they cannot be.
-        instructions: Result<u64, String>,
     },
     /// What the function's program posted for an invocation: its response, or, with `error`, its error.
     Invoked {

@@ -603,7 +603,6 @@ impl pbt_runner::Sut for Vm {
                 busy_us,
                 idle_us,
                 steal_us,
-                instructions,
             } => Ok(Some(pbt_runner::CpuUsage {
                 usage: usage_us,
                 user: user_us,
@@ -612,12 +611,6 @@ impl pbt_runner::Sut for Vm {
                 machine_busy: busy_us,
                 machine_idle: idle_us,
                 machine_steal: steal_us,
-                instructions: instructions
-                    .map_err(|e| {
-                        static TOLD: std::sync::Once = std::sync::Once::new();
-                        TOLD.call_once(|| eprintln!("instructions cannot be counted: {e}"));
-                    })
-                    .ok(),
             })),
             other => Err(io::Error::other(format!("CPU usage: {other:?}"))),
         }

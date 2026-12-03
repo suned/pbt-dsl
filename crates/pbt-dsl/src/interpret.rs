@@ -520,12 +520,6 @@ impl Ports {
     pub fn observe(&mut self, observer: crate::Observer) {
         self.observer = Some(observer);
     }
-
-    /// The service behind `port` (`<service>.<port>`), for driving it outside a test case, as an
-    /// experiment that times it does.
-    pub fn sut(&mut self, port: &str) -> Option<&mut dyn Sut> {
-        Some(self.by_name.get_mut(port)?.as_mut())
-    }
 }
 
 /// What a request did: the response's fields, or why there is no response; how long it took; the effects
@@ -3587,7 +3581,6 @@ fn record_request_time(t: RequestTime) {
             "machine_busy_us": b.machine_busy.saturating_sub(a.machine_busy),
             "machine_idle_us": b.machine_idle.saturating_sub(a.machine_idle),
             "machine_steal_us": b.machine_steal.saturating_sub(a.machine_steal),
-            "instructions": a.instructions.zip(b.instructions).map(|(a, b)| b.saturating_sub(a)),
         })
     };
     let args: serde_json::Map<String, Json> = t

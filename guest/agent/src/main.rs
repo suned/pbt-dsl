@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -156,131 +156,7 @@ fn cpu_usage() -> io::Result<Reply> {
         busy_us: tick(0) + tick(1) + tick(2) + tick(5) + tick(6),
         idle_us: tick(3) + tick(4),
         steal_us: tick(7),
-        instructions: instructions(),
     })
-}
-
-/// The counters of the instructions the SUT's cgroup executes in user mode, one for each CPU, opened the
-/// first time they are read.
-static INSTRUCTIONS: Mutex<Option<Result<Vec<fs::File>, String>>> = Mutex::new(None);
-
-/// The instructions the SUT's cgroup has executed in user mode since they were first read.
-fn instructions() -> Result<u64, String> {
-    let mut counters = INSTRUCTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let counters = counters.get_or_insert_with(open_instruction_counters);
-    let counters = counters.as_ref().map_err(String::clone)?;
-    let mut total = 0;
-    for mut c in counters {
-        let mut count = [0u8; 8];
-        c.read_exact(&mut count)
-            .map_err(|e| format!("read a counter: {e}"))?;
-        total += u64::from_ne_bytes(count);
-    }
-    Ok(total)
-}
-
-/// `struct perf_event_attr` as of its first version (`PERF_ATTR_SIZE_VER0`).
-#[repr(C)]
-struct PerfEventAttr {
-    kind: u32,
-    size: u32,
-    config: u64,
-    sample_period: u64,
-    sample_type: u64,
-    read_format: u64,
-    flags: u64,
-    wakeup_events: u32,
-    bp_type: u32,
-    config1: u64,
-}
-
-/// The kernel's log lines about performance events, which say why it registered no PMU.
-fn kernel_says_about_pmu() -> String {
-    let Ok(file) = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open("/dev/kmsg")
-    else {
-        return "(no /dev/kmsg)".into();
-    };
-    let mut lines = Vec::new();
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    // Each read returns one record; a nonblocking read fails once the log is exhausted.
-    while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
-        let text = line
-            .split_once(';')
-            .map_or(line.as_str(), |(_, t)| t)
-            .trim();
-        if ["perf", "pmu", "Performance Events", "PMU"]
-            .iter()
-            .any(|w| text.contains(w))
-        {
-            lines.push(text.to_string());
-        }
-        line.clear();
-    }
-    if lines.is_empty() {
-        "nothing about performance events".into()
-    } else {
-        lines.join(" | ")
-    }
-}
-
-fn open_instruction_counters() -> Result<Vec<fs::File>, String> {
-    const PERF_TYPE_HARDWARE: u32 = 0;
-    const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
-    const EXCLUDE_KERNEL: u64 = 1 << 5;
-    const EXCLUDE_HV: u64 = 1 << 6;
-    const PERF_FLAG_PID_CGROUP: libc::c_ulong = 1 << 2;
-    let cgroup = fs::File::open(SUT_CGROUP).map_err(|e| format!("open {SUT_CGROUP}: {e}"))?;
-    let attr = PerfEventAttr {
-        kind: PERF_TYPE_HARDWARE,
-        size: std::mem::size_of::<PerfEventAttr>() as u32,
-        config: PERF_COUNT_HW_INSTRUCTIONS,
-        sample_period: 0,
-        sample_type: 0,
-        read_format: 0,
-        flags: EXCLUDE_KERNEL | EXCLUDE_HV,
-        wakeup_events: 0,
-        bp_type: 0,
-        config1: 0,
-    };
-    // SAFETY: sysconf takes no pointers.
-    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1);
-    (0..cpus)
-        .map(|cpu| {
-            // SAFETY: `attr` outlives the call, and the kernel reads no more than its `size`.
-            let fd = unsafe {
-                libc::syscall(
-                    libc::SYS_perf_event_open,
-                    &attr as *const PerfEventAttr,
-                    cgroup.as_raw_fd(),
-                    cpu as libc::c_int,
-                    -1 as libc::c_int,
-                    PERF_FLAG_PID_CGROUP,
-                )
-            };
-            if fd < 0 {
-                let error = io::Error::last_os_error();
-                let sources: Vec<String> = fs::read_dir("/sys/bus/event_source/devices")
-                    .map(|d| {
-                        d.flatten()
-                            .map(|e| e.file_name().to_string_lossy().into_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                return Err(format!(
-                    "perf_event_open on CPU {cpu}: {error}; the guest's event sources: {}; the kernel \
-                     says: {}",
-                    sources.join(", "),
-                    kernel_says_about_pmu()
-                ));
-            }
-            // SAFETY: the kernel just gave us this descriptor, and nothing else owns it.
-            Ok(unsafe { fs::File::from_raw_fd(fd as libc::c_int) })
-        })
-        .collect()
 }
 
 /// How many times the kernel has killed the SUT's cgroup for its memory limit.
