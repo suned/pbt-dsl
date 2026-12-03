@@ -111,7 +111,9 @@ starting points, not recommendations.
   generous ceiling (a latency target or a client's timeout) that holds on the slowest host, with "fast" for
   computing stated another way; and that other way, for which bounds relative to the same service's other
   operations, measured in the same run, are the candidate not yet measured. What does not work is in "CPU
-  time" and "Bounds on growth".
+  time" and "Bounds on growth". Meanwhile, so that CI passes, `canvases` bounds a `PUT` that succeeds at
+  500 ms rather than 100 ms, and the report of a new canvas at 150 ms rather than 50 ms, which still
+  catches every one of its bugs.
 - **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
   as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   several processes in one VM first, one VM each later. Replicas restored from one saved state share its

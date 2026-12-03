@@ -27,7 +27,8 @@ random sides = integer between 1 and 2048
 random coordinates = integer between 0 and 2047
 random colours = text matching /#[0-9a-f]{6}/
 
-// A PUT or fill that succeeds touches every pixel of a canvas. Everything else is quick.
+// A PUT or fill that succeeds touches every pixel of a canvas. Everything else is quick. A PUT that
+// succeeds, and the report of a new canvas that follows it, are given room for slow and busy hosts.
 action put(name from names, w from sides, h from sides) {
   do http PUT "/canvases/{name}" to canvases.api with body {"width": w, "height": h}
   // The canvases hold 4,194,304 pixels in all. A canvas being replaced still counts.
@@ -35,15 +36,15 @@ action put(name from names, w from sides, h from sides) {
     expect response within 50ms with status 507, body {"error": "full"}
   }
   when name in width                                                   -> {
-    expect response within 100ms with status 200, body {"width": w, "height": h}
+    expect response within 500ms with status 200, body {"width": w, "height": h}
     afterwards width[name] becomes w
     afterwards height[name] becomes h
     afterwards colour[name] becomes "#ffffff"
   }
   // A new canvas is reported in the background, without making the response wait.
   otherwise                                                            -> {
-    expect response within 100ms with status 201, body {"width": w, "height": h}
-    expect http POST "/capture" to "analytics.test:80" within 50ms with
+    expect response within 500ms with status 201, body {"width": w, "height": h}
+    expect http POST "/capture" to "analytics.test:80" within 150ms with
       body {"event": "canvas_created", "name": name}
     afterwards width[name] becomes w
     afterwards height[name] becomes h

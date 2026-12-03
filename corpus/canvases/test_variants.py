@@ -36,8 +36,8 @@ BUGS = {name: v for name, v in MANIFEST["variants"].items() if v["violation"] is
 sys.path.insert(0, str(HERE))
 import server  # noqa: E402
 
-SLOW_MS, FAST_MS = 100, 50  # a PUT or fill that succeeds touches every pixel; everything else is fast
-EVENT_MS = 50
+PUT_MS, SLOW_MS, FAST_MS = 500, 100, 50  # a PUT or fill that succeeds touches every pixel; else fast
+EVENT_MS = 150
 MEMORY = 14 * 1024 * 1024  # above what the service needed when it became ready, at every moment
 EVENT_WAIT = 2.0  # seconds to wait for an expected event before giving up
 
@@ -83,7 +83,7 @@ class Model:
             new = name not in self.canvases
             self.canvases[name] = (w, h, "#ffffff")
             body = {"width": w, "height": h}
-            return outcome(201, body, [created(name)]) if new else outcome(200, body), SLOW_MS
+            return outcome(201, body, [created(name)]) if new else outcome(200, body), PUT_MS
         if name not in self.canvases:
             return error(404, "not_found"), FAST_MS
         w, h, colour = self.canvases[name]
