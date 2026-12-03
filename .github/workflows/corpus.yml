@@ -6,6 +6,10 @@ name: corpus
 on:
   push:
   workflow_dispatch:
+    inputs:
+      entries:
+        description: The entries to check, as a JSON list such as ["canvases"]; empty for all
+        default: ""
 
 jobs:
   guest:
@@ -65,22 +69,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        entry:
-          - accounts
-          - attachments
-          - canvases
-          - deposits
-          - fulfilment
-          - kv-store
-          - loyalty
-          - notes
-          - notices
-          - orders
-          - projects
-          - referrals
-          - rooms
-          - sessions
-          - shop
+        entry: ${{ fromJSON(inputs.entries || '["accounts", "attachments", "canvases", "deposits", "fulfilment", "kv-store", "loyalty", "notes", "notices", "orders", "projects", "referrals", "rooms", "sessions", "shop"]') }}
     steps:
       - uses: actions/checkout@v7
       - name: Let the VM driver use KVM, userfaultfd and user namespaces (ADR 0073, 0075)
