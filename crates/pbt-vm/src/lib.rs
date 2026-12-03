@@ -96,6 +96,8 @@ pub struct Vm {
     /// What `effects` last saw: the agent's file list and the number of connections, or `None` before the
     /// first call.
     seen: Option<(Vec<FileEffect>, usize)>,
+    /// Whether the service thrashed at its memory limit, as the last `out_of_memory` found (ADR 0077).
+    thrashed: bool,
 }
 
 impl Vm {
@@ -451,6 +453,7 @@ impl Vm {
             agent: None,
             entry,
             seen: None,
+            thrashed: false,
         })
     }
 
@@ -585,16 +588,19 @@ impl pbt_runner::Sut for Vm {
 
     fn out_of_memory(&mut self) -> io::Result<bool> {
         match self.agent().request(&Request::MemoryEvents)? {
-            Reply::MemoryEvents { oom_kills } => Ok(oom_kills > 0),
+            Reply::MemoryEvents {
+                oom_kills,
+                thrashed,
+            } => {
+                self.thrashed = thrashed;
+                Ok(oom_kills > 0)
+            }
             other => Err(io::Error::other(format!("memory events: {other:?}"))),
         }
     }
 
-    fn memory_report(&mut self) -> Option<String> {
-        match self.agent().request(&Request::MemoryReport) {
-            Ok(Reply::MemoryReport { report }) => Some(report),
-            other => Some(format!("no report: {other:?}")),
-        }
+    fn thrashed(&mut self) -> bool {
+        self.thrashed
     }
 
     fn cpu_usage(&mut self) -> io::Result<Option<pbt_runner::CpuUsage>> {

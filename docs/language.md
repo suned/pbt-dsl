@@ -962,6 +962,11 @@ action put(name from names, w from sides, h from sides) {
   killed before it is ready cannot be tested, and `pbt run` exits with 3. A runtime that sizes itself from
   its container's limit finds this one at `/sys/fs/cgroup`. The service's files are on a disk, so what it
   writes is page cache, as in a container.
+- **Thrashing is running out of memory.** The service's own files, its interpreter's code among them, are
+  page cache too, so a service whose memory reaches its limit loses them before it is killed, and reads
+  them again as it runs: it thrashes, alive but slow. A step that misses a time bound while the service
+  thrashed at its limit is a `resource` violation, not a `timeout`
+  ([ADR 0077](adr/0077-report-a-missed-time-bound-while-the-service-thrashes-at-its-memory-limit-as-a-resource-violation.md)).
 - **Sizes** are a whole number and a binary unit: `B`, `KiB`, `MiB` or `GiB`, such as `40MiB`. For now they
   appear only in the `service` block.
 - **A limit needs a capacity.** A service that stores whatever it is sent fails under any limit once enough

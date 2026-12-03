@@ -537,6 +537,8 @@ pub struct Response {
     pub matched: Vec<Option<Duration>>,
     /// The service the kernel killed for needing more memory than its limit, by name, if one was.
     pub out_of_memory: Option<String>,
+    /// A service that thrashed at its memory limit during the step, by name, if one did (ADR 0077).
+    pub thrashed: Option<String>,
     /// When the action started, and the events and ends read on the sessions during the step (ADR 0053).
     pub start: Instant,
     pub events: Vec<Event>,
@@ -605,6 +607,15 @@ fn killed(suts: &mut BTreeMap<String, Box<dyn Sut>>) -> Option<String> {
     })
 }
 
+/// The service that thrashed at its memory limit during the step, by name, if one did (ADR 0077). Asked
+/// after `killed`, which ends the step for each service.
+fn thrashed(suts: &mut BTreeMap<String, Box<dyn Sut>>) -> Option<String> {
+    suts.iter_mut().find_map(|(port, s)| {
+        let service = port.split_once('.').map_or(port.as_str(), |(s, _)| s);
+        s.thrashed().then(|| service.to_string())
+    })
+}
+
 /// Waits, until `deadline` at the latest, for the services to be done with each other (ADR 0041).
 fn wait_until_quiet(suts: &mut BTreeMap<String, Box<dyn Sut>>, deadline: Instant) {
     let _timer = pbt_runtime::timing::start("wait.services");
@@ -630,6 +641,7 @@ impl Response {
             effects: None,
             matched: Vec::new(),
             out_of_memory: None,
+            thrashed: None,
             start: now,
             events,
             infra: None,
@@ -2978,6 +2990,37 @@ fn shorten(text: &str) -> String {
     }
 }
 
+impl Spec {
+    /// A step that missed a time bound while a service thrashed at its memory limit is the service's need
+    /// for more memory than its limit, not its speed (ADR 0077).
+    fn thrashing_explains(&self, v: Violation, response: &Response) -> Violation {
+        let Some(name) = response
+            .thrashed
+            .as_ref()
+            .filter(|_| v.kind == Kind::Timeout)
+        else {
+            return v;
+        };
+        let service = self.program.services.iter().find(|s| &s.name == name);
+        let limit = service
+            .and_then(|s| s.memory_limit)
+            .map_or_else(String::new, |b| format!(" of {}", size(b)));
+        let whose = match service {
+            Some(s) if self.program.services.len() > 1 => format!("`{}`", s.name),
+            _ => "the service".to_string(),
+        };
+        Violation {
+            kind: Kind::Resource,
+            check: v.check.clone(),
+            expected: format!("{whose} works within its `memory_limit`{limit}"),
+            observed: format!(
+                "it thrashed at its `memory_limit`{limit} during `{}`, reading its own evicted files again, so that {}",
+                v.check, v.expected
+            ),
+        }
+    }
+}
+
 impl StateMachine for Spec {
     type Model = Model;
     type Command = Call;
@@ -3218,12 +3261,14 @@ impl StateMachine for Spec {
 
     fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
         // What the Lambda platform did during the step explains what was observed (ADR 0043).
-        self.check_step(model, call, response).map_err(|mut v| {
-            if !response.platform.is_empty() {
-                v.observed = format!("{} ({})", v.observed, response.platform.join("; "));
-            }
-            v
-        })
+        self.check_step(model, call, response)
+            .map_err(|v| self.thrashing_explains(v, response))
+            .map_err(|mut v| {
+                if !response.platform.is_empty() {
+                    v.observed = format!("{} ({})", v.observed, response.platform.join("; "));
+                }
+                v
+            })
     }
 
     /// Settles the system once the last step has run (ADR 0052): waits until the service is done, and
@@ -4552,6 +4597,7 @@ impl Spec {
         };
         let arrived = await_step(by_name, sessions, (&[], &[], None), &env, &[], start);
         let out_of_memory = killed(by_name);
+        let thrashed = thrashed(by_name);
         let infra = infra.as_ref().map(|infra| {
             self.infra_step(
                 infra,
@@ -4567,6 +4613,7 @@ impl Spec {
             effects: arrived.effects,
             matched: Vec::new(),
             out_of_memory,
+            thrashed,
             start,
             events: arrived.events,
             infra,
@@ -5647,12 +5694,14 @@ impl Spec {
         let kinds = rule(action, &env).map_or(&[][..], |r| &r.bindings);
         let arrived = await_step(by_name, sessions, (&lines, &each, end), &env, kinds, start);
         let out_of_memory = killed(by_name);
+        let thrashed = thrashed(by_name);
         Response {
             fields,
             elapsed,
             effects: arrived.effects,
             matched: arrived.matched,
             out_of_memory,
+            thrashed,
             start,
             events: arrived.events,
             infra: Some(step),
@@ -6406,15 +6455,6 @@ impl Spec {
             (None, None) => unreachable!("an action with a request or a `close`"),
         };
         let elapsed = start.elapsed();
-        // A diagnostic, while the stall near a memory limit is investigated.
-        if matches!(fields, Err(NoResponse::TimedOut(_)))
-            && let Some(report) = by_name.get_mut(port).and_then(|s| s.memory_report())
-        {
-            eprintln!(
-                "[timeout diagnostic] `{}` got no response within {limit:?}: {report}",
-                action.name
-            );
-        }
         let cpu_response = cpu_usage(by_name, port);
         // The services may still be at work between themselves (ADR 0041).
         wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);
@@ -6458,6 +6498,7 @@ impl Spec {
             });
         }
         let out_of_memory = killed(by_name);
+        let thrashed = thrashed(by_name);
         // The service may use its dependencies in answering (ADR 0038).
         let infra = infra.as_ref().map(|infra| {
             self.infra_step(
@@ -6474,6 +6515,7 @@ impl Spec {
             effects: arrived.effects,
             matched: arrived.matched,
             out_of_memory,
+            thrashed,
             start,
             events: arrived.events,
             infra,

@@ -1076,12 +1076,12 @@ impl pbt_runner::Sut for ServiceVm {
         self.vm.out_of_memory()
     }
 
-    fn cpu_usage(&mut self) -> std::io::Result<Option<pbt_runner::CpuUsage>> {
-        self.vm.cpu_usage()
+    fn thrashed(&mut self) -> bool {
+        self.vm.thrashed()
     }
 
-    fn memory_report(&mut self) -> Option<String> {
-        self.vm.memory_report()
+    fn cpu_usage(&mut self) -> std::io::Result<Option<pbt_runner::CpuUsage>> {
+        self.vm.cpu_usage()
     }
 }
 
@@ -1215,12 +1215,12 @@ impl pbt_runner::Sut for RunVm {
         self.vm.out_of_memory()
     }
 
-    fn cpu_usage(&mut self) -> std::io::Result<Option<pbt_runner::CpuUsage>> {
-        self.vm.cpu_usage()
+    fn thrashed(&mut self) -> bool {
+        self.vm.thrashed()
     }
 
-    fn memory_report(&mut self) -> Option<String> {
-        self.vm.memory_report()
+    fn cpu_usage(&mut self) -> std::io::Result<Option<pbt_runner::CpuUsage>> {
+        self.vm.cpu_usage()
     }
 }
 

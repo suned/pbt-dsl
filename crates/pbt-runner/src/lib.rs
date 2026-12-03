@@ -79,15 +79,17 @@ pub trait Sut {
         Ok(false)
     }
 
+    /// Whether the SUT thrashed at its memory limit during the step the last `out_of_memory` ended
+    /// (ADR 0077): the kernel reclaimed from it at its limit, and the file pages it evicted, such as the
+    /// SUT's own code, were read again. A SUT without a limit never does.
+    fn thrashed(&mut self) -> bool {
+        false
+    }
+
     /// The CPU time the SUT has used since it started, when it can be measured: only while
     /// `PBT_REQUEST_TIMES` records request times.
     fn cpu_usage(&mut self) -> io::Result<Option<CpuUsage>> {
         Ok(None)
-    }
-
-    /// A diagnostic: the SUT's memory state, as text, if it can be read.
-    fn memory_report(&mut self) -> Option<String> {
-        None
     }
 }
 

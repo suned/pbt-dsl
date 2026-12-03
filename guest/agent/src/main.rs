@@ -159,41 +159,30 @@ fn cpu_usage() -> io::Result<Reply> {
     })
 }
 
-/// A diagnostic: the SUT cgroup's usage, limit events, and the counters of memory.stat that show page
-/// cache being evicted and read again (thrashing), with the pressure the kernel reports, if any.
-fn memory_report() -> String {
-    let read = |f: &str| fs::read_to_string(format!("{SUT_CGROUP}/{f}")).unwrap_or_default();
-    let stat = read("memory.stat");
-    let wanted = [
-        "anon ",
-        "file ",
-        "file_mapped ",
-        "active_file ",
-        "inactive_file ",
-        "workingset_refault_file ",
-        "workingset_activate_file ",
-        "pgmajfault ",
-        "pgscan ",
-        "pgsteal ",
-    ];
-    let stat: Vec<&str> = stat
-        .lines()
-        .filter(|l| wanted.iter().any(|w| l.starts_with(w)))
-        .collect();
-    format!(
-        "current {} max {} | events {} | {} | pressure {} | uptime {}",
-        read("memory.current").trim(),
-        read("memory.max").trim(),
-        read("memory.events")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-        stat.join(", "),
-        read("memory.pressure").trim().replace('\n', " / "),
-        fs::read_to_string("/proc/uptime")
-            .unwrap_or_default()
-            .trim()
-    )
+/// How many times the SUT's cgroup has reached its limit, and how many of the file pages evicted from it
+/// have been read again, when it was last asked whether it thrashed: from when the SUT became ready.
+static RECLAIMED: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+/// Whether the SUT's cgroup thrashed since the last time this was asked (ADR 0077): it reached its limit,
+/// so the kernel reclaimed from it, and file pages evicted from it, such as the SUT's own code, were read
+/// again. A SUT whose own memory leaves no room for its code does little else, and the kernel does not
+/// kill it while evicting pages still frees memory.
+fn thrashed() -> bool {
+    let events = fs::read_to_string(format!("{SUT_CGROUP}/memory.events")).unwrap_or_default();
+    let stat = fs::read_to_string(format!("{SUT_CGROUP}/memory.stat")).unwrap_or_default();
+    let field = |text: &str, name: &str| -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let now = (
+        field(&events, "max"),
+        field(&stat, "workingset_refault_file"),
+    );
+    let mut seen = RECLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    let thrashed = seen.is_some_and(|(limit, refaults)| now.0 > limit && now.1 > refaults);
+    *seen = Some(now);
+    thrashed
 }
 
 /// How many times the kernel has killed the SUT's cgroup for its memory limit.
@@ -378,6 +367,7 @@ fn handle(request: Request) -> io::Result<Reply> {
                 let output = String::from_utf8_lossy(&output.lock().expect("output")).into_owned();
                 return Err(io::Error::other(format!("{why}. Its output:\n{output}")));
             }
+            thrashed();
             Reply::Ready
         }
         Request::FileEffects => {
@@ -433,11 +423,9 @@ fn handle(request: Request) -> io::Result<Reply> {
         }
         Request::MemoryEvents => Reply::MemoryEvents {
             oom_kills: oom_kills(),
+            thrashed: thrashed(),
         },
         Request::CpuUsage => cpu_usage()?,
-        Request::MemoryReport => Reply::MemoryReport {
-            report: memory_report(),
-        },
         Request::StartFunction {
             argv,
             cwd,
@@ -465,6 +453,7 @@ fn handle(request: Request) -> io::Result<Reply> {
             };
             started.start()?;
             *function = Some(started);
+            thrashed();
             Reply::Ready
         }
         Request::Invoke {
