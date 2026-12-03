@@ -5,9 +5,9 @@
 //! `retry-new-key` and `analytics-blocking` need a call that fails, which waits for the record on faults
 //! (ADR 0031); they are listed in the manifest but not tested here.
 //!
-//! macOS only, and ignored by default because it needs the signed VM driver and the guest image. Run it
+//! Ignored by default, because it needs the VM driver and the guest image. Run it
 //! with `devbox run test-vm`. Budgets can be raised with `PBT_CASES` and `PBT_SEEDS`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod common;
 

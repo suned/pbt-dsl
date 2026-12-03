@@ -1,26 +1,5 @@
-//! The Virtualization.framework driver.
-//!
-//! Arguments:
-//!
-//! ```text
-//! pbt-vmm --kernel PATH --initrd PATH --cmdline TEXT --cpus N --memory-mib N
-//!         --machine-id PATH --console PATH --net PATH --vsock PATH [--disk PATH]... [--rw-disk PATH]
-//! ```
-//!
-//! - `--disk`: a disk image attached read-only as a virtio block device, in order (`/dev/vda`, `/dev/vdb`, …).
-//! - `--rw-disk`: a disk image attached writable, after the read-only ones.
-//! - `--machine-id`: the VM's identity. Created when missing. A saved state can only be restored by a VM
-//!   with the same identity.
-//! - `--console`: a file that receives the guest's console output.
-//! - `--net`: a Unix datagram socket bound by the framework. The VM's network device sends each Ethernet
-//!   frame there as one datagram, from a socket bound at `<net>.vmm`; datagrams sent to `<net>.vmm` reach
-//!   the guest.
-//! - `--vsock`: a Unix stream socket this process listens on. A client sends `connect <port>\n`, gets back
-//!   `ok\n` or `error <reason>\n`, and is then spliced to that vsock port in the guest.
-//!
-//! Control: one command per line on stdin, answered on stdout with `ok <command>` or
-//! `error <command> <reason>`. Commands: `start`, `pause`, `resume`, `save <path>`, `restore <path>`
-//! (only before `start`; the VM is paused afterwards) and `stop`. The process exits when stdin closes.
+//! The Virtualization.framework driver, for macOS. `--machine-id` is the VM's identity: it is created when
+//! missing, and a saved state can only be restored by a VM with the same identity.
 
 use std::ffi::c_int;
 use std::fs::{self, File};
@@ -30,6 +9,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
+
+use crate::args::Args;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -50,58 +31,6 @@ use objc2_virtualization::{
 /// The guest's MAC address.
 const GUEST_MAC: &str = "02:00:00:00:00:0f";
 
-struct Args {
-    kernel: PathBuf,
-    initrd: PathBuf,
-    cmdline: String,
-    cpus: usize,
-    memory_mib: u64,
-    machine_id: PathBuf,
-    console: PathBuf,
-    net: PathBuf,
-    vsock: PathBuf,
-    disks: Vec<PathBuf>,
-    rw_disk: Option<PathBuf>,
-}
-
-fn number<T: std::str::FromStr>(value: String, name: &str) -> Result<T, String> {
-    value
-        .parse()
-        .map_err(|_| format!("--{name} must be a number"))
-}
-
-fn parse_args() -> Result<Args, String> {
-    let mut map = std::collections::HashMap::new();
-    let mut disks = Vec::new();
-    let mut it = std::env::args().skip(1);
-    while let Some(flag) = it.next() {
-        let name = flag
-            .strip_prefix("--")
-            .ok_or_else(|| format!("unexpected argument {flag}"))?;
-        let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
-        if name == "disk" {
-            disks.push(PathBuf::from(value));
-        } else {
-            map.insert(name.to_string(), value);
-        }
-    }
-    let rw_disk = map.remove("rw-disk").map(PathBuf::from);
-    let mut get = |name: &str| map.remove(name).ok_or_else(|| format!("missing --{name}"));
-    Ok(Args {
-        kernel: get("kernel")?.into(),
-        initrd: get("initrd")?.into(),
-        cmdline: get("cmdline")?,
-        cpus: number(get("cpus")?, "cpus")?,
-        memory_mib: number(get("memory-mib")?, "memory-mib")?,
-        machine_id: get("machine-id")?.into(),
-        console: get("console")?.into(),
-        net: get("net")?.into(),
-        vsock: get("vsock")?.into(),
-        disks,
-        rw_disk,
-    })
-}
-
 /// A Virtualization.framework object that is only ever used on the VM's dispatch queue.
 struct OnQueue<T>(T);
 // SAFETY: every use of the wrapped object happens inside a block on the VM's serial queue, or is a
@@ -109,7 +38,7 @@ struct OnQueue<T>(T);
 unsafe impl<T> Send for OnQueue<T> {}
 
 pub fn main() {
-    let args = parse_args().unwrap_or_else(|e| {
+    let args = Args::parse().unwrap_or_else(|e| {
         eprintln!("pbt-vmm: {e}");
         std::process::exit(2)
     });
@@ -216,7 +145,10 @@ fn configure(args: &Args) -> Result<Retained<VZVirtualMachineConfiguration>, Str
             &file_url(&args.kernel.to_string_lossy()),
         );
         boot.setInitialRamdiskURL(Some(&file_url(&args.initrd.to_string_lossy())));
-        boot.setCommandLine(&NSString::from_str(&args.cmdline));
+        boot.setCommandLine(&NSString::from_str(&format!(
+            "{} console=hvc0",
+            args.cmdline
+        )));
 
         let platform = VZGenericPlatformConfiguration::new();
         let machine_id = machine_identifier(&args.machine_id)?;

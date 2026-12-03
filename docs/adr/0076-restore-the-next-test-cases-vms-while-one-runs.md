@@ -1,4 +1,4 @@
-# 0072. Restore the next test cases' VMs while one runs
+# 0076. Restore the next test cases' VMs while one runs
 
 - **Status:** Accepted
 - **Date:** 2026-12-02
@@ -7,7 +7,8 @@
   [0041](0041-run-several-services-together.md),
   [0045](0045-run-infrastructure-from-its-own-image-beside-the-services.md),
   [0067](0067-answer-a-request-open-at-the-save-once-the-vm-is-restored.md),
-  [0071](0071-give-a-pass-that-keeps-failing-way-to-the-next.md)
+  [0071](0071-give-a-pass-that-keeps-failing-way-to-the-next.md),
+  [0075](0075-load-a-restored-firecracker-vms-memory-before-it-runs.md)
 
 ## Context
 

@@ -1,7 +1,7 @@
 //! Runs a SUT in a microVM (ADR 0007): starts the VM driver, connects to the guest agent over vsock, and
 //! serves the VM's network with `pbt-net`.
 //!
-//! Only the macOS driver (`pbt-vmm`, Virtualization.framework) exists so far.
+//! The driver, `pbt-vmm`, uses Virtualization.framework on macOS and Firecracker on Linux.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -69,10 +69,11 @@ pub struct RunOnce {
     pub file: Option<Vec<u8>>,
 }
 
-/// The kernel command line: the console, and the guest's static address on the VM network, with a host name.
+/// The kernel command line: the guest's static address on the VM network, with a host name.
 /// Without one the kernel names the guest by its address, and Go's resolver, finding no `search` line,
-/// takes the domain from that name (`0.2.15`) and looks up `store.0.2.15` before `store`.
-const CMDLINE: &str = "console=hvc0 quiet ip=10.0.2.15::10.0.2.2:255.255.255.0:sut:eth0:off";
+/// takes the domain from that name (`0.2.15`) and looks up `store.0.2.15` before `store`. The driver adds
+/// the console.
+const CMDLINE: &str = "quiet ip=10.0.2.15::10.0.2.2:255.255.255.0:sut:eth0:off";
 
 static NEXT_VM: AtomicUsize = AtomicUsize::new(0);
 
@@ -388,9 +389,8 @@ impl Vm {
         })?;
         let writable = match &config.writable {
             Some(disk) if clone => {
-                // On APFS, `copy` clones the file, which copies nothing.
                 let copy = dir.join("disk");
-                timing::time("vm.launch.clone disk", || std::fs::copy(disk, &copy))?;
+                timing::time("vm.launch.clone disk", || clone_file(disk, &copy))?;
                 Some(copy)
             }
             other => other.clone(),
@@ -707,6 +707,60 @@ impl Drop for Vm {
             let _ = std::fs::remove_dir_all(&self.dir);
         });
     }
+}
+
+/// Copies a disk image cheaply. On APFS, `copy` clones the file, which copies nothing.
+#[cfg(not(target_os = "linux"))]
+pub fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::copy(from, to).map(|_| ())
+}
+
+/// Copies a disk image cheaply: by cloning it where the file system can (btrfs, XFS), and otherwise by
+/// copying only the parts that hold data, so that the copy stays as sparse as the original. A plain `copy`
+/// writes out the holes, a whole gigabyte for the writable disk.
+#[cfg(target_os = "linux")]
+pub fn clone_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    /// `FICLONE`, from `linux/fs.h`.
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let source = std::fs::File::open(from)?;
+    let copy = std::fs::File::create(to)?;
+    // SAFETY: FICLONE takes the source's descriptor.
+    if unsafe { libc::ioctl(copy.as_raw_fd(), FICLONE as _, source.as_raw_fd()) } == 0 {
+        return Ok(());
+    }
+    let length = source.metadata()?.len();
+    copy.set_len(length)?;
+    let seek = |offset: u64, whence| {
+        // SAFETY: lseek on a file we own.
+        let at = unsafe { libc::lseek(source.as_raw_fd(), offset as libc::off_t, whence) };
+        if at >= 0 {
+            Ok(Some(at as u64))
+        } else {
+            let e = io::Error::last_os_error();
+            // No data after `offset`.
+            if e.raw_os_error() == Some(libc::ENXIO) {
+                Ok(None)
+            } else {
+                Err(e)
+            }
+        }
+    };
+    let mut buffer = vec![0; 1 << 20];
+    let mut at = 0;
+    while let Some(data) = seek(at, libc::SEEK_DATA)? {
+        let hole = seek(data, libc::SEEK_HOLE)?.unwrap_or(length);
+        let mut offset = data;
+        while offset < hole {
+            let n = buffer.len().min((hole - offset) as usize);
+            source.read_exact_at(&mut buffer[..n], offset)?;
+            copy.write_all_at(&buffer[..n], offset)?;
+            offset += n as u64;
+        }
+        at = hole;
+    }
+    Ok(())
 }
 
 /// Whether the user's screen is locked, as macOS says in its I/O registry.

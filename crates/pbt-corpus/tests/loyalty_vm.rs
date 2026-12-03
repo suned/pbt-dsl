@@ -3,9 +3,9 @@
 //! every planted bug is caught with the expected kind and shrunk to no larger than its known minimal case.
 //! The Go programs run from a copy of the entry built for Linux.
 //!
-//! macOS only, and ignored by default because it needs the signed VM driver and the guest image. Run it
+//! Ignored by default, because it needs the VM driver and the guest image. Run it
 //! with `devbox run test-vm`. Budgets can be raised with `PBT_CASES` and `PBT_SEEDS`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod common;
 

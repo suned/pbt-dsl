@@ -62,15 +62,30 @@ starting points, not recommendations.
   steps, so its test holds it to a ratchet of two steps (ADR 0066). A locked screen has
   disturbed VM tests before. Suspected, not measured: macOS throttling background processes while the
   display sleeps (App Nap, timer coalescing), which the VM driver could opt out of by declaring a
-  latency-critical activity, or the scripts by running under `caffeinate`. Other ways out, in order of
+  latency-critical activity, or the scripts by running under `caffeinate`. Measured on 2026-12-02: a run of
+  the VM suite during which the screen locked took 104 minutes to finish eight entries whose tests report
+  22 minutes, and failed three restores on the lock; the next, under `caffeinate -dims`, took 67 minutes
+  for all eighteen binaries, whose tests report 67, so `devbox run test-vm` now runs its tests under it on
+  macOS (`scripts/awake.sh`). Other ways out, in order of
   cost: measuring that noise (one request replayed alone, beside other VMs, and with the display asleep);
   keeping time-bound corpus tests out of the parallel VM run; accepting, while shrinking, only a candidate
   that exceeds its bound by a margin, so the shrunk case fails every time; and bounding the CPU time the
   guest measures rather than time on the host, for a bug that only computes, which would be public syntax.
+  On Firecracker, first requests after a restore were slower than later ones until the driver loaded the
+  guest's memory before it runs ([ADR 0075](adr/0075-load-a-restored-firecracker-vms-memory-before-it-runs.md)).
   Restoring the next test cases' VMs while one runs
-  ([ADR 0072](adr/0072-restore-the-next-test-cases-vms-while-one-runs.md)) slows `canvases`' steps from
+  ([ADR 0076](adr/0076-restore-the-next-test-cases-vms-while-one-runs.md)) slows `canvases`' steps from
   58 to 80 ms, and two of its eight tests then fail on their 50 ms bounds; time bounds are to be revisited
   as a whole, since they are flaky under load with or without it.
+- **How fast the host is.** A bound in a specification is in time on the host, and hosts differ: CI's
+  runners are slower than an M-series Mac, so a correct service near its bound passes on one and fails on
+  the other (see "Bounds on growth"). One option is a factor a run multiplies every bound by, the same for
+  every specification and reported beside the bound it scales; set for each environment (CI's runners),
+  or measured when a run starts by timing a fixed workload against a reference host, which costs seconds
+  and measures one kind of work only. A factor narrows the gap between a correct service and a slow one:
+  `canvases`' `slow-fill` takes at least 200 ms against a bound of 100 ms on a Mac, so a factor of 2 would
+  no longer catch it there. It also does not help a bound that should grow with the data. Undecided:
+  whether runs scale bounds at all, and how the factor is chosen.
 - **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
   as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   several processes in one VM first, one VM each later. Replicas restored from one saved state share its
@@ -446,7 +461,22 @@ starting points, not recommendations.
   needs a capacity in its specification. Whether a service that has no capacity needs a limit that grows
   with the model, and how it would be enforced, is open until one does.
 - **Bounds on growth.** How time or memory grows with the size of the input (a request that is linear in
-  the size of a canvas, not quadratic), rather than a bound at each step (ADR 0030).
+  the size of a canvas, not quadratic), rather than a bound at each step (ADR 0030). A fixed bound on
+  work that grows with the data must allow for the largest input on the slowest host, and is then too
+  loose for small inputs: on CI on 2026-12-02, the correct `canvases` took 50.7 ms against `within 50ms`
+  to create a 1596 by 1890 canvas and report it. Developers often state such a limit as a rate ("this
+  endpoint is linear in what it works on"). Three kinds of time limit may be needed side by side:
+  - a fixed bound, for a latency target or a client's timeout, as most of the corpus's bounds are;
+  - a bound that is a function of the model, a fixed part plus a cost per unit of the data (a pixel, an
+    item), which still depends on the host's speed;
+  - a bound on growth, checked by comparing runs at several sizes on one host, which does not depend on
+    the host's speed.
+
+  Growth alone does not catch the corpus's timing bugs: `canvases`' `slow-fill` sets pixels one at a time,
+  still linear in them, and its `slow-miss` waits a fixed 250 ms, whatever the data. Open for a bound on
+  growth: how many runs a check needs against noise, what its counterexample is (perhaps the smallest pair
+  of sizes whose times grow too fast), and how that is shrunk. Open for all: which kinds the language
+  states, and how a bound names the data it depends on.
 - **The size of a text.** Whether the model can say how long a text is, for bounds and capacities in terms
   of bytes stored rather than counts.
 - **Contents that are not text.** ADR 0021 matches file contents and request bodies as UTF-8 text or JSON.
@@ -725,6 +755,13 @@ starting points, not recommendations.
   seed when the service's behaviour does not depend on the random values it chooses. One whose behaviour
   does (a bug that shows only for some tokens) still varies from run to run, unless the guest's random
   number generator is made repeatable.
+- **Half-closed connections on Firecracker.** Firecracker closes a vsock connection in both directions when
+  the host closes its writing half, so a client that half-closes and then waits for the reply gets nothing
+  ([ADR 0007](adr/0007-run-each-sut-in-a-microvm-behind-a-per-platform-vm-driver.md)'s Firecracker spike).
+  The framework's own HTTP clients do not half-close. Connections relayed between services (ADR 0041) pass a
+  half-close on, so a service whose client half-closes would fail on Linux only. Options include framing the
+  forwarded streams so that the agent learns of the close in-band, a second channel for the close, or
+  declaring half-close unsupported.
 - **A search of the model that stops at a time limit.**
   [ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)'s search runs up to 20,000 sequences
   or 10 seconds. `loyalty`'s reaches the time limit even alone, so the paths it finds, and the test cases
@@ -732,8 +769,6 @@ starting points, not recommendations.
   different test cases, or not at all, from one run to the next. Undecided: bounding the search by its
   number of sequences only (reproducible, but slower or weaker on a slow machine), a smaller number for
   large specifications, or keeping the time limit and giving up reproducibility for such specifications.
-- **CI platform.** Whether CI that exercises the virtualization layer runs on Linux only, and how
-  contributors on macOS run the corpus locally. Depends on the host platform question above.
 
 ## Reporting
 

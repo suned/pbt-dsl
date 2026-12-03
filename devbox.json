@@ -1,18 +1,27 @@
 {
   "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.17.5/.schema/devbox.schema.json",
-  "packages": [
-    "python@3.12",
-    "rustup@latest",
-    "zig@latest",
-    "go@latest",
-    "zstd@latest",
-    "crane@latest",
-    "erofs-utils@latest",
-    "e2fsprogs@latest",
-    "nodejs@22",
-    "dynamodb-local@latest",
-    "awscli2@latest"
-  ],
+  "packages": {
+    "python":         "3.12",
+    "rustup":         "latest",
+    "zig":            "latest",
+    "go":             "latest",
+    "zstd":           "latest",
+    "crane":          "latest",
+    "erofs-utils":    "latest",
+    "e2fsprogs":      "latest",
+    "nodejs":         "22",
+    "dynamodb-local": "latest",
+    "awscli2":        "latest",
+    "lima": {
+      "version":   "latest",
+      "platforms": ["aarch64-darwin", "x86_64-darwin"]
+    },
+    "firecracker": {
+      "version":   "1.18.0",
+      "platforms": ["aarch64-linux", "x86_64-linux"]
+    },
+    "gh": "latest"
+  },
   "shell": {
     "scripts": {
       "test-pbt": [
@@ -50,17 +59,15 @@
       ],
       "test-virt": [
         "guest/build.sh",
-        "cargo build -p pbt-vmm",
-        "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
+        "scripts/build-vmm.sh",
         "cargo test -p pbt-vm --test virt -- --ignored --nocapture --test-threads=1"
       ],
       "test-vm": [
         "guest/build.sh",
         "npm ci --prefix crates/pbt/tests/cognito --no-audit --no-fund",
-        "cargo build -p pbt-vmm",
-        "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm",
-        "cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm --test fulfilment_vm --test shop_vm --test deposits_vm --test referrals_vm --test notes_vm --test loyalty_vm --test notices_vm -- --ignored --nocapture --test-threads=3",
-        "cargo test -p pbt --test tls_vm --test cognito_vm --test gateway_vm -- --ignored --nocapture --test-threads=1"
+        "scripts/build-vmm.sh",
+        "scripts/awake.sh cargo test -p pbt-corpus --test kv_store_vm --test accounts_vm --test sessions_vm --test attachments_vm --test orders_vm --test canvases_vm --test projects_vm --test rooms_vm --test fulfilment_vm --test shop_vm --test deposits_vm --test referrals_vm --test notes_vm --test loyalty_vm --test notices_vm -- --ignored --nocapture --test-threads=3",
+        "scripts/awake.sh cargo test -p pbt --test tls_vm --test cognito_vm --test gateway_vm -- --ignored --nocapture --test-threads=1"
       ],
       "lint": [
         "cargo fmt --check",
@@ -72,8 +79,13 @@
         "guest/build.sh"
       ],
       "build-vmm": [
-        "cargo build -p pbt-vmm",
-        "codesign --force --sign - --entitlements crates/pbt-vmm/vmm.entitlements target/debug/pbt-vmm"
+        "scripts/build-vmm.sh"
+      ],
+      "linux": [
+        "scripts/linux.sh \"$@\""
+      ],
+      "test-entry": [
+        "scripts/test-entry.sh \"$@\""
       ]
     }
   }

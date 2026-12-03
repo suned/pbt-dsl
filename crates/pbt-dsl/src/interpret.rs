@@ -1307,13 +1307,19 @@ impl<'a> Env<'a> {
     }
 
     fn lookup(&self, name: &str) -> &Value {
+        self.get(name)
+            .unwrap_or_else(|| panic!("the checker resolved `{name}`"))
+    }
+
+    /// The value of `name`, or `None` when it has none yet: a name a line binds, while the line is shown
+    /// although it matched nothing.
+    fn get(&self, name: &str) -> Option<&Value> {
         self.args
             .iter()
             .chain(self.bindings)
             .find(|(n, _)| n == name)
             .map(|(_, v)| v)
             .or_else(|| self.state.get(name))
-            .unwrap_or_else(|| panic!("the checker resolved `{name}`"))
     }
 }
 
@@ -1733,6 +1739,8 @@ fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
         }
         ExprKind::Any(..) => "any".into(),
         ExprKind::New(_) => "new".into(),
+        // A name the line binds elsewhere, when the line matched nothing: as written.
+        ExprKind::Name(n) if env.get(n).is_none() => n.clone(),
         // Text that binds with `{any …}`: the values it inserts, and the bindings as written.
         ExprKind::Str(parts) if check::binds_in_text(e) => {
             let mut text = String::new();
@@ -1741,6 +1749,9 @@ fn show_pattern(e: &Expr, env: &Env) -> Result<String, EvalError> {
                     StrPart::Lit(s) => text.push_str(s),
                     StrPart::Interp(x) => match &x.kind {
                         ExprKind::Any(id, _) => text.push_str(&format!("{{any {}}}", id.name)),
+                        ExprKind::Name(n) if env.get(n).is_none() => {
+                            text.push_str(&format!("{{{n}}}"))
+                        }
                         _ => text.push_str(&eval(x, env)?.to_text()),
                     },
                 }
@@ -2518,6 +2529,7 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
                 StrPart::Lit(l) => s.push_str(l),
                 StrPart::Interp(e) => match &e.kind {
                     ExprKind::Any(id, _) => s.push_str(&format!("{{any {}}}", id.name)),
+                    ExprKind::Name(n) if env.get(n).is_none() => s.push_str(&format!("{{{n}}}")),
                     _ => s.push_str(&encode(&eval(e, env)?.to_text())),
                 },
             }
@@ -2538,6 +2550,10 @@ fn show_def(line: &EffectDef, env: &Env) -> Result<String, EvalError> {
             && check::binds_in_text(e)
         {
             Ok(Json::String(text(parts, &|s| s.to_string())?).to_string())
+        } else if let ExprKind::Name(n) = &e.kind
+            && env.get(n).is_none()
+        {
+            Ok(n.clone())
         } else {
             Ok(Json::String(eval(e, env)?.to_text()).to_string())
         }

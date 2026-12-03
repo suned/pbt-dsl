@@ -2,9 +2,9 @@
 //! 0041), set up from the specification's `service` blocks as `pbt run` does: each service is started and
 //! saved once, every test case restores all three, and the host passes the connections between them.
 //!
-//! macOS only, and ignored by default because it needs the signed VM driver and the guest image. Run it
+//! Ignored by default, because it needs the VM driver and the guest image. Run it
 //! with `devbox run test-vm`. Budgets can be raised with `PBT_CASES` and `PBT_SEEDS`.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod common;
 

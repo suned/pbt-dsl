@@ -392,9 +392,9 @@ fn vms<'a>(
     dir: &Path,
     options: &RunOptions,
 ) -> Result<(Factory<'a>, Setup), SetupError> {
-    if !cfg!(target_os = "macos") {
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return Err(SetupError::Setup(
-            "there is no VM driver for this platform yet; use --no-isolation".into(),
+            "there is no VM driver for this platform; use --no-isolation".into(),
         ));
     }
     let setup = |e: String| SetupError::Setup(e);
@@ -653,7 +653,7 @@ fn vms<'a>(
             }))
             .collect(),
     );
-    // How many test cases ahead are restored (ADR 0072): `PBT_RESTORE_AHEAD`, 0 to restore each when it
+    // How many test cases ahead are restored (ADR 0076): `PBT_RESTORE_AHEAD`, 0 to restore each when it
     // starts.
     let ahead: usize = std::env::var("PBT_RESTORE_AHEAD")
         .ok()
@@ -928,8 +928,11 @@ fn vms<'a>(
 /// Keeps the Mac awake, with its display on, for as long as this process runs. Once the display turns off,
 /// and the screen locks, Virtualization.framework refuses to restore a VM ("permission denied"), so a run
 /// left alone would fail minutes later. `caffeinate` holds the power assertions until this process exits.
-/// Started once for each process.
+/// Started once for each process. Only macOS needs it.
 fn stay_awake() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
     static AWAKE: std::sync::Once = std::sync::Once::new();
     AWAKE.call_once(|| {
         let pid = std::process::id().to_string();
@@ -1128,8 +1131,13 @@ pub(crate) fn vm_image(
         })
         .collect();
     eprintln!("{name}: preparing {pinned}");
-    let image = pbt_image::prepare(&pinned, "linux/arm64", &layers, &place.cache.join("images"))
-        .map_err(|e| format!("image {pinned}: {e}"))?;
+    let image = pbt_image::prepare(
+        &pinned,
+        IMAGE_PLATFORM,
+        &layers,
+        &place.cache.join("images"),
+    )
+    .map_err(|e| format!("image {pinned}: {e}"))?;
     let id = format!(
         "{}-{}",
         std::process::id(),
@@ -1147,15 +1155,19 @@ pub(crate) fn vm_image(
     };
     // A fresh disk for the files it writes, from the empty one built with the guest (ADR 0030).
     let disk = config.writable.clone().expect("a writable disk");
-    std::fs::copy(place.guest.join("upper.ext4"), &disk)
+    // Copied so that it stays sparse: every restore clones it, and a plain copy writes out all 1 GiB.
+    pbt_vm::clone_file(&place.guest.join("upper.ext4"), &disk)
         .map_err(|e| format!("{}: {e}", disk.display()))?;
-    let state = place.vms.join(format!("{id}.vzstate"));
+    let state = place.vms.join(format!("{id}.state"));
+    // Firecracker saves the guest's memory beside the state (ADR 0073).
+    let memory = place.vms.join(format!("{id}.state.mem"));
     Ok(VmImage {
         pinned,
         image,
         files: Saved {
             _files: std::sync::Arc::new(SavedFiles(vec![
                 state.clone(),
+                memory,
                 config.machine_id.clone(),
                 disk,
             ])),
@@ -1203,8 +1215,15 @@ fn vm_memory_mib(memory_limit: Option<u64>) -> u64 {
     256.max(limit_mib + 128)
 }
 
+/// The platform of the images VMs run: the host's architecture, which the guest is built for.
+const IMAGE_PLATFORM: &str = if cfg!(target_arch = "x86_64") {
+    "linux/amd64"
+} else {
+    "linux/arm64"
+};
+
 /// How many test cases ahead of the one running have their VMs restored, unless `PBT_RESTORE_AHEAD` says
-/// otherwise (ADR 0072).
+/// otherwise (ADR 0076).
 const RESTORE_AHEAD: usize = 3;
 
 /// What a test case's VMs are restored from: each one's configuration, saved state, entry port, and the
@@ -1301,7 +1320,7 @@ pub(crate) struct Saved {
 }
 
 /// The files of a saved VM, removed when the last `Saved` that holds them is dropped: a restore ahead of
-/// its test case may still be reading them when the run that made them is over (ADR 0072).
+/// its test case may still be reading them when the run that made them is over (ADR 0076).
 struct SavedFiles(Vec<PathBuf>);
 
 impl Drop for SavedFiles {

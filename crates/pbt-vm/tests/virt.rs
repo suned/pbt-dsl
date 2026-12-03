@@ -3,9 +3,9 @@
 //! four acceptance criteria of ADR 0007: clock control, file effects, outbound connections and mocks, and
 //! boot and restore times.
 //!
-//! macOS only, and ignored by default because they need the signed VM driver and the guest image. Run them
-//! with `devbox run test-virt`.
-#![cfg(target_os = "macos")]
+//! Ignored by default, because they need the VM driver and the guest image. Run them with
+//! `devbox run test-virt` on macOS, and `devbox run linux test-virt` for Firecracker.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -169,13 +169,14 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
+/// Sends `ping` to the echo server and reads it back. It does not close its side first: Firecracker closes
+/// both directions of a vsock connection when the host closes one.
 fn echo(vm: &Vm) -> String {
     let mut s = vm.connect_port(8080).expect("connect to the SUT");
     s.write_all(b"ping").unwrap();
-    s.shutdown(std::net::Shutdown::Write).unwrap();
-    let mut reply = String::new();
-    s.read_to_string(&mut reply).unwrap();
-    reply
+    let mut reply = [0; 4];
+    s.read_exact(&mut reply).unwrap();
+    String::from_utf8_lossy(&reply).into_owned()
 }
 
 // Criterion 1: cold boot and restore, each until a SUT answers.
@@ -209,7 +210,7 @@ fn boot_and_restore_times() {
     }
 
     // Save a VM whose SUT is up and forwarded.
-    let state = repo().join("target/virt/timing.vzstate");
+    let state = repo().join("target/virt/timing.state");
     let mut vm = Vm::boot(&config, vec![]).unwrap();
     vm.agent()
         .request(&Request::Spawn {
@@ -231,7 +232,10 @@ fn boot_and_restore_times() {
     vm.save(&state).unwrap();
     let save_time = t.elapsed();
     drop(vm);
-    let state_mib = std::fs::metadata(&state).unwrap().len() as f64 / (1 << 20) as f64;
+    // Firecracker keeps the guest's memory in a file of its own.
+    let memory = std::path::PathBuf::from(format!("{}.mem", state.display()));
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |m| m.len());
+    let state_mib = (size(&state) + size(&memory)) as f64 / (1 << 20) as f64;
 
     let mut restores = Vec::new();
     let mut clock_after_restore = 0.0;
