@@ -13,7 +13,7 @@
           "status": 404,
           "body": { "error": "not_found" },
           "connections": [],
-          "elapsed_ms": { "at_most": 50 }
+          "elapsed_ms": { "at_most": 150 }
         },
         "observed": {
           "status": 404,

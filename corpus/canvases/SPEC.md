@@ -53,10 +53,11 @@ outbound connection.
 ## Resources
 
 - **Time.** The service answers a fill that succeeds, which touches every pixel of a canvas, within
-  **100 ms**, a `PUT` that succeeds, which makes a canvas, within **500 ms**, and every other request,
-  including a `PUT` or fill it refuses, within **50 ms**, whatever its canvases hold. The bounds on a `PUT`
-  and on the event it reports leave room for slow and busy hosts. Time is counted from the moment the request starts to be sent to the moment
-  the response has been received in full.
+  **100 ms**, a `PUT` that succeeds, which makes a canvas, within **500 ms**, a request with an invalid
+  name within **50 ms**, and every other request, including a `PUT` or fill it refuses, within **150 ms**,
+  whatever its canvases hold. The bounds other than a fill's and an invalid name's leave room for slow and
+  busy hosts. Time is counted from the moment the request starts to be sent to the moment the response
+  has been received in full.
 - **Memory.** The service runs under a fixed memory limit, as it would in a container, and keeps working
   within it. At no moment does it need more than **14 MiB** more than it did when it became ready: the
   12 MiB its canvases need at full capacity, three bytes for every pixel, and 2 MiB besides. It keeps

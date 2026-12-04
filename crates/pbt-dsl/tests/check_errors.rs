@@ -645,19 +645,19 @@ fn first_lines(errors: &str) -> Vec<&str> {
 fn resource_errors() {
     for (from, to, first_line) in [
         (
-            "expect response within 50ms with status 204",
-            "expect response within 50 with status 204",
-            "canvases.pbt:86:28: error: `within` needs a duration, but this is an integer; write its unit, such as `50ms`",
+            "expect response within 150ms with status 204",
+            "expect response within 150 with status 204",
+            "canvases.pbt:91:28: error: `within` needs a duration, but this is an integer; write its unit, such as `50ms`",
         ),
         (
-            "expect response within 50ms with status 204",
-            "expect response within 50ms * 2ms with status 204",
-            "canvases.pbt:86:28: error: cannot multiply a duration by a duration; a duration multiplies an integer, such as `1ms * n`",
+            "expect response within 150ms with status 204",
+            "expect response within 150ms * 2ms with status 204",
+            "canvases.pbt:91:28: error: cannot multiply a duration by a duration; a duration multiplies an integer, such as `1ms * n`",
         ),
         (
-            "expect response within 50ms with status 204",
-            "expect response with status 204, within 50ms",
-            "canvases.pbt:86:38: error: `within` comes after the line's head, before `with`, as in `expect response within 50ms with status 200` (ADR 0040)",
+            "expect response within 150ms with status 204",
+            "expect response with status 204, within 150ms",
+            "canvases.pbt:91:38: error: `within` comes after the line's head, before `with`, as in `expect response within 50ms with status 200` (ADR 0040)",
         ),
         (
             "memory_limit = 32MiB",
@@ -677,7 +677,7 @@ fn resource_errors() {
         (
             "+ w * h > 4194304",
             "+ w * h > 4MiB",
-            "canvases.pbt:35:64: error: a size can only be used in the `service` block, as in `memory_limit = 40MiB`",
+            "canvases.pbt:36:64: error: a size can only be used in the `service` block, as in `memory_limit = 40MiB`",
         ),
     ] {
         let errors = canvases_errors(from, to);
@@ -697,8 +697,8 @@ fn an_effect_bound_cannot_read_its_own_line() {
 #[test]
 fn a_bound_may_read_the_response() {
     let src = CANVASES.replacen(
-        "expect response within 50ms with status 200, body {\"colour\": colour[name]}",
-        "expect response within 50ms with status 200, body {\"colour\": any c where c == colour[name]}",
+        "expect response within 150ms with status 200, body {\"colour\": colour[name]}",
+        "expect response within 150ms with status 200, body {\"colour\": any c where c == colour[name]}",
         1,
     );
     assert_ne!(src, CANVASES);

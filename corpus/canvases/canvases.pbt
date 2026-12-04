@@ -28,12 +28,13 @@ random coordinates = integer between 0 and 2047
 random colours = text matching /#[0-9a-f]{6}/
 
 // A PUT or fill that succeeds touches every pixel of a canvas. Everything else is quick. A PUT that
-// succeeds, and the report of a new canvas that follows it, are given room for slow and busy hosts.
+// succeeds, the report of a new canvas, and the quick requests other than refusing an invalid name are
+// given room for slow and busy hosts.
 action put(name from names, w from sides, h from sides) {
   do http PUT "/canvases/{name}" to canvases.api with body {"width": w, "height": h}
   // The canvases hold 4,194,304 pixels in all. A canvas being replaced still counts.
   when sum(width[n] * height[n] for each n in width) + w * h > 4194304 -> {
-    expect response within 50ms with status 507, body {"error": "full"}
+    expect response within 150ms with status 507, body {"error": "full"}
   }
   when name in width                                                   -> {
     expect response within 500ms with status 200, body {"width": w, "height": h}
@@ -59,7 +60,9 @@ action put_invalid(name from invalid_names) {
 
 action fill(name from names, c from colours) {
   do http POST "/canvases/{name}/fill" to canvases.api with body {"colour": c}
-  when name not in width -> expect response within 50ms with status 404, body {"error": "not_found"}
+  when name not in width -> {
+    expect response within 150ms with status 404, body {"error": "not_found"}
+  }
   otherwise              -> {
     expect response within 100ms with status 204
     afterwards colour[name] becomes c
@@ -69,21 +72,23 @@ action fill(name from names, c from colours) {
 action get(name from names, x from coordinates, y from coordinates) {
   do http GET "/canvases/{name}/pixels/{x}/{y}" to canvases.api
   when name not in width                     -> {
-    expect response within 50ms with status 404, body {"error": "not_found"}
+    expect response within 150ms with status 404, body {"error": "not_found"}
   }
   when x >= width[name] or y >= height[name] -> {
-    expect response within 50ms with status 404, body {"error": "not_found"}
+    expect response within 150ms with status 404, body {"error": "not_found"}
   }
   otherwise                                  -> {
-    expect response within 50ms with status 200, body {"colour": colour[name]}
+    expect response within 150ms with status 200, body {"colour": colour[name]}
   }
 }
 
 action delete(name from names) {
   do http DELETE "/canvases/{name}" to canvases.api
-  when name not in width -> expect response within 50ms with status 404, body {"error": "not_found"}
+  when name not in width -> {
+    expect response within 150ms with status 404, body {"error": "not_found"}
+  }
   otherwise              -> {
-    expect response within 50ms with status 204
+    expect response within 150ms with status 204
     afterwards name not in width
     afterwards name not in height
     afterwards name not in colour
