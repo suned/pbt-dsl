@@ -36,7 +36,7 @@ BUGS = {name: v for name, v in MANIFEST["variants"].items() if v["violation"] is
 sys.path.insert(0, str(HERE))
 import server  # noqa: E402
 
-PUT_MS, SLOW_MS, FAST_MS = 500, 100, 150  # a PUT or fill that succeeds touches every pixel; else fast
+PUT_MS, SLOW_MS, FAST_MS = 500, 100, 50  # a PUT or fill that succeeds touches every pixel; else fast
 EVENT_MS = 150
 MEMORY = 14 * 1024 * 1024  # above what the service needed when it became ready, at every moment
 EVENT_WAIT = 2.0  # seconds to wait for an expected event before giving up

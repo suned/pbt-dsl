@@ -490,6 +490,14 @@ starting points, not recommendations.
   same canvas took 27.6 ms of CPU on a quiet runner and 102 ms on a busy one. Whether a guest kernel built
   to leave steal time out of task time would fix this is unmeasured; the guest kernel is Kata Containers'.
   CPU time also depends on the host's speed as much as time does.
+- **Thrashing as a memory violation.** Under [ADR 0030](adr/0030-resources-in-the-dsl.md) only a kill
+  is a `resource` violation: the page cache the kernel reclaims at the limit does not count. A service
+  whose own memory leaves no room for its code thrashes instead, reading its evicted files again, and
+  [ADR 0077](adr/0077-report-a-missed-time-bound-while-the-service-thrashes-at-its-memory-limit-as-a-resource-violation.md)
+  reports that only when it makes a step miss a time bound. Whether thrashing should be a violation on
+  its own, as needing more than the limit, is open; it would need a threshold on the evicted pages read
+  again in a step, set from what a correct service at its limit reads (unmeasured) and what a thrashing
+  one does (about 9,000 in a test case of `canvases`' `delete-keeps-pixels` on CI on 2026-12-03).
 - **Limits that follow the model.** ADR 0030's memory limit is fixed, so a service whose data has no limit
   needs a capacity in its specification. Whether a service that has no capacity needs a limit that grows
   with the model, and how it would be enforced, is open until one does.

@@ -40,6 +40,10 @@ moved the timeout to another request, up to one bounded at 500 ms.
 4. **Explain a missed time bound by thrashing.** When a step misses a time bound, and during that step
    the service reached its limit and read evicted files again, report the step as the service needing
    more memory than its limit, a `resource` violation, rather than as slow.
+5. **Report thrashing itself as a `resource` violation**, whether or not a bound is missed, as needing
+   more than the limit. Partly reverses ADR 0030, under which the page cache does not count, and needs a
+   threshold: a correct service at its limit also has its page cache reclaimed and may read some of it
+   again, and how much is unmeasured.
 
 ## Decision
 
@@ -59,7 +63,10 @@ The violation says that the service thrashed at its limit during the action, and
   keeps the cases that fail by thrashing.
 - A correct service that thrashes at its limit and misses a bound is reported as needing more memory,
   which it does: its limit leaves no room for its own code.
-- A service that thrashes but meets every bound passes; only a time bound makes thrashing a violation.
+- A service that thrashes but meets every bound passes, as under ADR 0030, where the page cache the kernel
+  reclaims at the limit does not count and only a kill is a `resource` violation. Thrashing is reported
+  only as the cause of a missed time bound. Whether it should be a violation on its own (option 5) is an
+  open question.
 - A request with no bound of its own may take 5 s (ADR 0030); one that thrashes past that is a
   `resource` violation too.
 - Each step already asks the agent about memory; the answer gains whether the service thrashed.
