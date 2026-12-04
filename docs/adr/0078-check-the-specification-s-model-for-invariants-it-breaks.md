@@ -7,9 +7,9 @@
   [0031](0031-imitated-dependencies-in-the-dsl.md),
   [0037](0037-imitate-infrastructure-through-an-interface-users-can-implement.md) (amended),
   [0052](0052-expect-what-must-happen-later-with-eventually.md),
-  [0058](0058-search-the-model-for-a-path-to-each-rule.md),
-  [0061](0061-imitate-a-service-from-its-real-specification.md); open question "Checking a specification
-  against itself"
+  [0058](0058-search-the-model-for-a-path-to-each-rule.md) (amended),
+  [0061](0061-imitate-a-service-from-its-real-specification.md); open questions "Checking a specification
+  against itself" and "A search of the model that stops at a time limit"
 
 ## Context
 
@@ -73,12 +73,27 @@ cannot see from one that is equivalent.
    - (a) At its step: a timing a correct service may choose, but only one.
    - (b) **At a step the search chooses**, its own or a later one. A line that binds a handle with `new`
      happens at its step, since its rule's `afterwards` lines read the handle.
-5. **When it runs.**
-   - (a) **Before the first test case of `pbt run`, where the search already runs.** After the services
-     are set up, since a setup program's outputs are part of the model.
-   - (b) In `pbt check` too, with no service set up. Adds up to the search's time limit, ten seconds, to
-     every check; the outputs of setup programs are not known, and steps that read them are not followed.
-   - (c) A command of its own.
+5. **When it runs.** The search serves two ends that need different amounts of it: paths to the rules,
+   which it stops finding after a few hundred sequences (measured below), and broken invariants, which
+   it finds more of the longer it runs.
+   - (a) Before the first test case of `pbt run`, where the search already runs, after the services are
+     set up, since a setup program's outputs are part of the model. Measured first: it made the search of
+     a specification with dependencies 1.5 to 16 times slower, and a run spent up to the time limit on it.
+   - (b) In `pbt check` too, with no service set up. Adds the search to every check; the outputs of setup
+     programs are not known, and steps that read them are not followed.
+   - (c) **A command of its own, `pbt model-check`**, with no service set up, bounded by a number of
+     sequences rather than a time, so that a seed repeats it. `pbt run`'s search no longer checks the
+     invariants. The outputs of setup programs are not known, as in (b).
+   - (d) In a thread beside `pbt run`'s test cases, which mostly wait for the services, stopping the run
+     at a broken invariant. Keeps it in every run, at the cost of a run's result depending on how far the
+     thread got.
+7. **When `pbt run`'s search for paths stops.** ADR 0058 stops it at 20,000 sequences or ten seconds,
+   so that the paths it finds depend on how fast and how loaded the machine is.
+   - (a) As before.
+   - (b) **Once 1,000 sequences in a row find no rule it has not found, or at 20,000.** Reproducible
+     from the seed, and it finds the same paths as a search that runs on: the first path to each rule is
+     the one kept.
+   - (c) At 20,000 sequences only: reproducible, and as slow as the slowest search.
 6. **What a broken invariant is.**
    - (a) **A mistake in the specification** (exit code 2), reported with the shortest sequence of actions
      found that breaks it, the condition and the state it read.
@@ -86,7 +101,8 @@ cannot see from one that is equivalent.
 
 ## Decision
 
-Proposed: 1a, 2b, 3a, 4b, 5a, 6a. 5b is for the project owner to choose. This amends ADR 0037's interface.
+Proposed: 1a, 2b, 3a, 4b, 5c, 6a, 7b. This amends ADR 0037's interface and ADR 0058's bound on the
+search.
 
 ### The search's model
 
@@ -119,14 +135,24 @@ Proposed: 1a, 2b, 3a, 4b, 5a, 6a. 5b is for the project owner to choose. This am
   the specification says it was not. **EventBridge** applies a put as its `put`; its deliveries go to
   functions, whose invocations the framework completes. **Cognito** does not implement them yet.
 
+### The search for paths
+
+- **`pbt run`'s search stops once 1,000 sequences in a row find no rule it has not found**, or at 20,000
+  sequences, with no time limit. It does not check the invariants.
+- **A sequence that found a rule first is kept with the model where it ended**, and a later sequence that
+  builds on it goes on from there rather than replaying it.
+
 ### Model checking
 
-- **After every step of the search**, every invariant is evaluated on the model's state. The first that
-  does not hold ends the search for broken invariants; the search for paths to rules goes on.
+- **`pbt model-check <specification>…`** searches each specification's model as `pbt run` does, with no
+  service set up, for up to `--sequences` sequences (20,000 by default), with `--seed` to repeat a search
+  (random when not given, and reported). After every step, every invariant is evaluated on the model's
+  state, and the first that does not hold ends the search.
 - **Its sequence is shortened** by deleting steps while it still breaks the same invariant, as a path to a
   rule is (ADR 0058).
-- **A broken invariant stops the run before its first test case**, as a mistake in the specification
-  (exit code 2): the invariant, the steps, the condition and the state it read.
+- **A broken invariant is a mistake in the specification** (exit code 2), reported with the invariant, the
+  steps, the condition and the state it read. A specification that breaks none is reported with the
+  number of sequences and the time taken, and exit code 0.
 - **A condition the model cannot evaluate is not judged** there; it is checked when a service runs.
 - **Model checking is what this record means by it**: the model's own actions, with answers a service
   that meets the specification may give, keep the invariants. It does not prove they always do.
@@ -155,16 +181,21 @@ on every corpus specification: the same everywhere but two.
   choosing rules at random.
 
 **What the search costs.** All 20,000 sequences, without the time limit, seed 0, in seconds, before this
-record and with it: no slower for a specification without dependencies (`accounts` 1.3 and 1.4, `orders`
-11.1 and 6.2); for one with dependencies, 1.5 to 16 times slower, as the model now does what the service
-does: `fulfilment` 7.5 and 9.9, `referrals` 4.4 and 6.3, `notices` 2.5 and 13.2, `loyalty` 7.2 and 32.6,
-`deposits` 6.5 and 41.6, `checkout` 0.7 and 11.7. Four changes brought it there from up to a hundred times:
-the step changes the model where it is rather than a copy; the dependencies are routed once per step; an
-index into a state, `in` and `for each` read the state where it is rather than a copy of it, which every
-run's interpreter does too; and Cognito signs the same claims once. With the search's time limit, as a run
-has it, it found a path to the same rules as before on every corpus specification, `checkout` and
-`deposits` as above, over seeds 0 to 2. A run of a specification with dependencies spends up to the time
-limit on the search, where it spent 1 to 7 seconds.
+record's model and with it: no slower for a specification without dependencies (`accounts` 1.3 and 1.4,
+`orders` 11.1 and 6.2); for one with dependencies, 1.5 to 16 times slower, as the model now does what the
+service does: `fulfilment` 7.5 and 9.9, `referrals` 4.4 and 6.3, `notices` 2.5 and 13.2, `loyalty` 7.2 and
+32.6, `deposits` 6.5 and 41.6, `checkout` 0.7 and 11.7. Four changes brought it there from up to a hundred
+times: the step changes the model where it is rather than a copy; the dependencies are routed once per
+step; an index into a state, `in` and `for each` read the state where it is rather than a copy of it, which
+every run's interpreter does too; and Cognito signs the same claims once.
+
+**When the search stops finding paths.** On twelve corpus specifications, seeds 0 to 2, the last rule the
+search found a path to was found within 322 sequences and 0.7 seconds, mostly within 0.2. The rest of the
+20,000 served only the invariants. Replaying a kept sequence before going on from it took a quarter of the
+search. With 7b and the end of each kept sequence kept, every corpus specification, seeds 0 to 2, has its
+paths found in 0.04 to 2.3 seconds, to the same rules as the search that ran all 20,000 sequences.
+`pbt model-check`'s 20,000 sequences take 1 to 11 seconds on a specification without dependencies and up
+to 76 (`deposits`, seed 1) on one with them, and found nothing broken on any.
 
 **Shrinking.** The paths replayed change which test case finds a bug first. `fulfilment`'s bugs, over 10
 seeds each, before and with this record: `cancel-before-place` caught 7 and 8, minimal 6 of 7 and 8 of 8;
@@ -174,17 +205,24 @@ found from a case that delivers the two orders one at a time, which shrinks to f
 5000 runs), where its ratchet is four: the minimal case delivers them in one receive, and no pass moves a
 send before a delivery.
 
-Both mistakes in `accounts` and `sessions` were found before by a run against a correct service, as
-`invariant` violations; they are now found before the first test case. The steps a break shows are
+Both mistakes in `accounts` and `sessions` are also found by a run against a correct service, as
+`invariant` violations; `pbt model-check` finds them with no service. The steps a break shows are
 shortened, but their values are not: `deposit "~108.0" 1343` where a run would shrink to `deposit 1 1`, and
 a value the service chose and no dependency reads shows as the search's fresh value, `"~108.0"`.
 
 ## Consequences
 
-- A specification whose actions break its own invariants is reported before any test case runs, with a
-  sequence of the model's own steps, and exit code 2, where before a service had to run and the failure
-  exited with 1. That includes invariants over what the services put on a bus or in a queue, and over the
-  state of a dependency described by a specification.
+- `pbt model-check` reports a specification whose actions break its own invariants, with a sequence of
+  the model's own steps and exit code 2, with no service set up. That includes invariants over what the
+  services put on a bus or in a queue, and over the state of a dependency described by a specification.
+  `pbt run` does not check the model: a broken invariant it reaches is still an `invariant` violation,
+  exit code 1, so running `pbt model-check` first tells the two apart.
+- `pbt run`'s search is reproducible from its seed, and takes about as long as a few hundred sequences of
+  it, where it took up to ten seconds. A specification whose rules are found late, such as a deeper one
+  than the corpus has, may need more than 1,000 sequences in a row without a new rule: to be checked on
+  one.
+- Steps that read a setup program's outputs are not followed by `pbt model-check`, which sets nothing
+  up.
 - The paths ADR 0058 replays follow what the imitations hold, so a delivery replays what was put, and a
   rule after a dependency's answer is reached for that answer. Rules no run can reach without faults are
   reported as having no path in the model.
@@ -194,7 +232,7 @@ a value the service chose and no dependency reads shows as the search's fresh va
 - What a dependency described by a specification owes (ADR 0052), such as a payment provider's webhooks,
   and a consumer of such a dependency taking what reached its queue (ADR 0061), are still left out of the
   search; a rule that needs them may have no path in the model.
-- The search's time limit bounds the check. A broken invariant behind a path the random search does not
+- The number of sequences bounds the check. A broken invariant behind a path the random search does not
   find is still found by a run, as before.
 - The values in a reported break are not shrunk. Shrinking them, as a test case's are (ADR 0008), would
   make the report read as a run's does.

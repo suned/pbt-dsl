@@ -3338,17 +3338,6 @@ impl StateMachine for Spec {
 
     fn prepare(&self, seed: u64) {
         self.plan(seed);
-        // An invariant the model breaks with no service running is a mistake in the specification, found
-        // before the first test case.
-        let broken = self
-            .planning
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .broken
-            .clone();
-        if let Some(broken) = broken {
-            std::panic::panic_any(SpecMistake(broken.to_string()));
-        }
     }
 
     fn begin(&self, c: &mut Choices) {

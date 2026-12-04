@@ -835,10 +835,12 @@ starting points, not recommendations.
   different test cases, or not at all, from one run to the next. Undecided: bounding the search by its
   number of sequences only (reproducible, but slower or weaker on a slow machine), a smaller number for
   large specifications, or keeping the time limit and giving up reproducibility for such specifications.
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) stops it
+  once 1,000 sequences in a row find no new rule, or at 20,000, with no time limit.
 - **Checking a specification against itself.** A run checks a service against its specification; nothing
   checks that the specification would notice a service that is wrong.
-  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) checks that
-  the model keeps its own invariants. Two further checks are undecided:
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) checks, with
+  `pbt model-check`, that the model keeps its own invariants. Two further checks are undecided:
   - **Mutating answers**: imitate a service from its specification, answering outside it now and then,
     and expect a failure. An answer the step's own `expect` line rejects is rejected by construction, so this
     says nothing. It says something only when the answer meets the step's `expect` line but differs from

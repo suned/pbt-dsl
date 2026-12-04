@@ -14,10 +14,12 @@
 //! run does (ADR 0057), then shortens each rule's sequence by deleting steps while its last still applies
 //! the rule.
 //!
-//! The invariants are checked after every step of the search: one that the model breaks, with no service
-//! running, is a mistake in the specification (model checking). Its sequence is shortened by deleting steps
-//! while it still breaks the invariant. An invariant the model cannot evaluate, such as one comparing a
-//! value the service chose with a number, is not judged.
+//! The search for paths stops once a thousand sequences in a row find no rule it has not found.
+//!
+//! The same search, run for its own sake rather than before a run, checks the invariants after every step:
+//! one that the model breaks, with no service running, is a mistake in the specification (model checking).
+//! Its sequence is shortened by deleting steps while it still breaks the invariant. An invariant the model
+//! cannot evaluate, such as one comparing a value the service chose with a number, is not judged.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -80,10 +82,11 @@ impl std::fmt::Display for ModelBreak {
     }
 }
 
-/// How many sequences the search draws at most, how long it may take, and how many steps a sequence has
-/// at most.
+/// How many sequences the search for paths draws at most, how many in a row that find no rule it has not
+/// found yet end it, and how many steps a sequence has at most. The search that checks the invariants is
+/// given its number of sequences.
 const SEQUENCES: usize = 20_000;
-const TIME_LIMIT: Duration = Duration::from_secs(10);
+const SATURATED: usize = 1_000;
 const SEQUENCE_STEPS: usize = 30;
 
 /// What the search found, the paths still to replay, the one being replayed, and how the replays went.
@@ -99,8 +102,6 @@ pub(crate) struct Planning {
     /// The rules whose path was replayed, and those whose replayed path did not apply them.
     pub replayed: BTreeSet<(usize, usize)>,
     pub missed: BTreeSet<(usize, usize)>,
-    /// An invariant the search found the model breaks.
-    pub broken: Option<ModelBreak>,
     queue: VecDeque<Plan>,
     /// The plan being replayed, and the next of its steps.
     active: Option<(Plan, usize)>,
@@ -110,10 +111,23 @@ pub(crate) struct Planning {
     /// test case running is, with the next of them: the shrinker rebuilding a case without some commands.
     rebuild: Option<Vec<Rebuilt<Call>>>,
     rebuilding: Option<(Vec<Rebuilt<Call>>, usize)>,
-    /// Whether the search runs all its sequences however long they take, rather than stopping at
-    /// `TIME_LIMIT`: for measuring the shrinker over many seeds in parallel, which needs every run to search
-    /// the same, however loaded the machine (see the open question on a search that stops at a time limit).
-    untimed: bool,
+}
+
+/// What a search of the model found: the first path to each rule, the actions it could not follow, and
+/// a path after which an invariant, by its index, does not hold, when it checked them.
+struct Searched {
+    found: BTreeMap<(usize, usize), Vec<Step>>,
+    unfollowed: BTreeSet<usize>,
+    broken: Option<(Vec<Step>, usize)>,
+}
+
+/// What a search of the model is for: paths to the rules, which it stops looking for once `SATURATED`
+/// sequences in a row find none it has not, or broken invariants, checked after every step of up to its
+/// number of sequences.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Paths,
+    Invariants(usize),
 }
 
 /// An action a step applies, with its arguments, and for a delivery, what it takes, as its dependency
@@ -133,63 +147,67 @@ fn fresh(step: usize, k: usize) -> Value {
 }
 
 impl Spec {
-    /// Makes the search of the model run all its sequences, however long that takes, so that a run is the
-    /// same from its seed however fast or loaded the machine is. Every copy of the specification shares it.
-    pub fn search_untimed(&self) {
-        self.planning
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .untimed = true;
-    }
-
     /// Searches the model alone, with no service running, for a sequence of actions after which an
-    /// invariant does not hold: a mistake in the specification. It is the search a run makes before its
-    /// first test case.
-    pub fn check_model(&self, seed: u64) -> Option<ModelBreak> {
-        self.plan(seed);
-        self.planning
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    /// invariant does not hold: a mistake in the specification. It draws up to `sequences` sequences, and
+    /// stops at the first that breaks one.
+    pub fn check_model(&self, seed: u64, sequences: usize) -> Option<ModelBreak> {
+        let initial = self.init_model();
+        let searched = self.search(&initial, seed, Purpose::Invariants(sequences));
+        searched
             .broken
-            .clone()
+            .map(|(path, inv)| self.model_break(&initial, &path, inv))
     }
 
     /// Searches the model for a path to each rule, with the run's seed, and queues the paths for replay,
     /// the deepest first.
     pub(super) fn plan(&self, seed: u64) {
         let start = Instant::now();
-        let untimed = self
-            .planning
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .untimed;
         let initial = self.init_model();
+        let Searched {
+            found, unfollowed, ..
+        } = self.search(&initial, seed, Purpose::Paths);
+        let mut plans: Vec<Plan> = found
+            .iter()
+            .map(|(rule, path)| Plan {
+                rule: *rule,
+                steps: self.shorten(&initial, path, *rule),
+            })
+            .collect();
+        // The deepest first, so that the rules hardest to reach by chance are replayed first.
+        plans.sort_by_key(|p| std::cmp::Reverse(p.steps.len()));
+        let mut planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
+        planning.found = found.into_keys().collect();
+        planning.unfollowed = unfollowed;
+        planning.queue = plans.into();
+        planning.searched = Some(start.elapsed());
+    }
+
+    /// Draws sequences of steps from `initial`, half of them from the end of a sequence that found a rule
+    /// first, keeping the first path to each rule, and, for `Purpose::Invariants`, the first path after
+    /// which an invariant does not hold.
+    fn search(&self, initial: &Abstract, seed: u64, purpose: Purpose) -> Searched {
         let mut found: BTreeMap<(usize, usize), Vec<Step>> = BTreeMap::new();
-        let mut kept: Vec<Vec<Step>> = Vec::new();
+        // Each sequence that found a rule, with the model where it ended, to go on from.
+        let mut kept: Vec<(Vec<Step>, Abstract)> = Vec::new();
         let mut unfollowed = BTreeSet::new();
-        let mut broken: Option<(Vec<Step>, usize)> = None;
         let mut ids = 0;
         let mut rng = Rng::new(seed ^ 0x006d_6f64_656c);
-        for _ in 0..SEQUENCES {
-            if !untimed && start.elapsed() > TIME_LIMIT {
+        let (sequences, saturated) = match purpose {
+            Purpose::Paths => (SEQUENCES, SATURATED),
+            Purpose::Invariants(n) => (n, usize::MAX),
+        };
+        let mut nothing_new = 0;
+        for _ in 0..sequences {
+            if nothing_new >= saturated {
                 break;
             }
-            let mut at = initial.clone();
-            let mut path: Vec<Step> = Vec::new();
-            if !kept.is_empty() && rng.up_to(1) == 1 {
-                let prefix = &kept[rng.up_to(kept.len() as u64 - 1) as usize];
-                for s in prefix {
-                    let mut s = s.clone();
-                    // A step that fails leaves the model as it was part way through: start afresh.
-                    if self.model_step(&mut at, &mut s, None).is_none() {
-                        at = initial.clone();
-                        path.clear();
-                        break;
-                    }
-                    path.push(s);
-                }
-            }
+            let (mut path, mut at) = if !kept.is_empty() && rng.up_to(1) == 1 {
+                kept[rng.up_to(kept.len() as u64 - 1) as usize].clone()
+            } else {
+                (Vec::new(), initial.clone())
+            };
             let mut new = false;
+            let mut failed = false;
             for _ in 0..SEQUENCE_STEPS {
                 let Some((mut step, routed)) = self.random_step(&at, &mut rng, ids) else {
                     break;
@@ -201,39 +219,46 @@ impl Spec {
                         continue;
                     }
                     unfollowed.insert(step.action);
+                    failed = true;
                     break;
                 };
                 path.push(step);
-                if broken.is_none()
+                if matches!(purpose, Purpose::Invariants(_))
                     && let Some(inv) = self.broken_invariant(&at)
                 {
-                    broken = Some((path.clone(), inv));
+                    return Searched {
+                        found,
+                        unfollowed,
+                        broken: Some((path, inv)),
+                    };
                 }
                 if let std::collections::btree_map::Entry::Vacant(e) = found.entry(key) {
                     e.insert(path.clone());
                     new = true;
                 }
             }
-            if new {
-                kept.push(path);
+            nothing_new = if new { 0 } else { nothing_new + 1 };
+            if !new {
+                continue;
             }
+            // A step that fails leaves the model part way through it: the steps before it are run again.
+            if failed {
+                at = initial.clone();
+                let mut again = path.clone();
+                if !again
+                    .iter_mut()
+                    .all(|s| self.model_step(&mut at, s, None).is_some())
+                {
+                    continue;
+                }
+            }
+            kept.push((path, at));
         }
-        let mut plans: Vec<Plan> = found
-            .iter()
-            .map(|(rule, path)| Plan {
-                rule: *rule,
-                steps: self.shorten(&initial, path, *rule),
-            })
-            .collect();
-        // The deepest first, so that the rules hardest to reach by chance are replayed first.
-        plans.sort_by_key(|p| std::cmp::Reverse(p.steps.len()));
-        let broken = broken.map(|(path, inv)| self.model_break(&initial, &path, inv));
-        let mut planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
-        planning.broken = broken;
-        planning.found = found.into_keys().collect();
-        planning.unfollowed = unfollowed;
-        planning.queue = plans.into();
-        planning.searched = Some(start.elapsed());
+        Searched {
+            found,
+            unfollowed,
+            broken: None,
+        }
     }
 
     /// The first invariant, by its index, that does not hold at `at`. A condition the model cannot

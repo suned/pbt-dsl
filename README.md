@@ -330,10 +330,14 @@ count towards `--max-steps` either. The report says how many rules the search fo
 actions the model could not follow, such as one that reads a dependency's state, and marks a rule it found
 no path to, `(no path in the model)`, and one whose path did not apply it when replayed, `(its path did not
 apply it)` ([ADR 0058](docs/adr/0058-search-the-model-for-a-path-to-each-rule.md)). The search plays a service
-that does what the specification says, with the imitations of its dependencies, and checks the
-specification's invariants after each of its steps: one the model breaks, with no service involved, is a
-mistake in the specification, and stops the run before its first test case with exit code 2 and the steps
-that break it ([ADR 0078](docs/adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md)).
+that does what the specification says, with the imitations of its dependencies, and stops once a thousand
+sequences in a row find no rule it has not found.
+
+`pbt model-check` runs the same search on each specification given, with no service set up, and checks the
+specification's invariants after each of its steps: one the model breaks is a mistake in the
+specification, reported with the steps that break it and exit code 2. `--sequences` bounds the search
+(20,000 by default) and `--seed` repeats one
+([ADR 0078](docs/adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md)).
 
 ## Decisions and design records
 

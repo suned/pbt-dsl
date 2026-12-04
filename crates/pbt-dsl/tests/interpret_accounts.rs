@@ -255,39 +255,6 @@ fn objects_match_exactly_unless_they_end_with_rest() {
 }
 
 #[test]
-fn an_invariant_the_model_breaks_stops_the_run_before_its_first_test_case() {
-    let line = "    afterwards balances[source] becomes balances[source] - amount\n";
-    assert!(ACCOUNTS.contains(line));
-    let without = ACCOUNTS.replacen(line, "", 1);
-    let cases = Arc::new(Mutex::new(0));
-    let spec = Spec::parse("accounts.pbt", &without).unwrap();
-    let counted = Arc::clone(&cases);
-    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        stateful::check(
-            &spec,
-            || {
-                *counted.lock().unwrap() += 1;
-                spec.ports(Box::new(Fake(Accounts::default())))
-            },
-            &Config::default(),
-            20,
-        )
-    }))
-    .expect_err("stops");
-    let mistake = stopped
-        .downcast_ref::<pbt_dsl::SpecMistake>()
-        .expect("a mistake");
-    assert!(
-        mistake.0.starts_with(
-            "in `balances_add_up`: the model breaks it, with no service running, after\n"
-        ),
-        "{}",
-        mistake.0
-    );
-    assert_eq!(*cases.lock().unwrap(), 0);
-}
-
-#[test]
 fn contradicting_postconditions_are_a_mistake_in_the_specification() {
     let rule = "  when source == target          -> {\n    expect response with\n      status 200,\n      body {\"from_balance\": balances[source], \"to_balance\": balances[source]}\n  }\n";
     assert!(ACCOUNTS.contains(rule));
@@ -296,4 +263,23 @@ fn contradicting_postconditions_are_a_mistake_in_the_specification() {
     assert_eq!(f.violation.kind, Kind::Specification);
     assert_eq!(f.violation.check, "transfer");
     assert_eq!(steps, ["open", "deposit 1 1", "transfer 1 1 1"]);
+}
+
+#[test]
+fn a_transfer_that_forgets_its_source_breaks_an_invariant() {
+    let line = "    afterwards balances[source] becomes balances[source] - amount\n";
+    assert!(ACCOUNTS.contains(line));
+    let without = ACCOUNTS.replacen(line, "", 1);
+    let (f, steps) = failure(&without, Bug::None);
+    assert_eq!(f.violation.kind, Kind::Invariant);
+    assert_eq!(f.violation.check, "balances_add_up");
+    assert_eq!(steps, ["open", "deposit 1 1", "open", "transfer 1 2 1"]);
+    assert_eq!(
+        f.violation.expected,
+        "sum(balances[id] for each id in balances) == net"
+    );
+    assert_eq!(
+        f.violation.observed,
+        "after `transfer`, balances is {1: 1, 2: 1}, net is 1"
+    );
 }
