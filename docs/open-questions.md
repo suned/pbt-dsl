@@ -275,7 +275,7 @@ starting points, not recommendations.
   which no edit does. `canvases`' `delete-keeps-pixels` ended at four steps, with an extra canvas, until
   deleting runs of commands
   ([ADR 0065](adr/0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md)) removed the extra
-  canvas before the others were lowered; it now reaches its three steps, in a VM too. Hypothesis has a pass for this: lower one
+  canvas before the others were lowered; it now reaches its three steps, in a VM too. `undo-history` stalls this way on CI's x86-64 runners, where the service is killed at fewer pixels than on macOS: it stopped at four steps, a `fill` of a canvas that does not exist and an extra canvas among them, where a `put` and a `fill` suffice. Hypothesis has a pass for this: lower one
   value while raising another by as much. Open: whether to add one, how it pairs values that belong to
   different steps, and what it costs in a VM. Its acceptance test holds it to the size it reaches, a ratchet
   ([ADR 0066](adr/0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md)), as for

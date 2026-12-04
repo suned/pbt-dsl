@@ -49,7 +49,21 @@ fn slow_fill() {
 #[test]
 #[ignore]
 fn undo_history() {
-    common::assert_caught(&CANVASES, Mode::Vm, "undo-history", 300);
+    // On a host where the service needs more memory, such as CI's x86-64 runners, the case can stall
+    // with an extra canvas that adds up past the limit.
+    common::assert_caught_within(
+        &CANVASES,
+        Mode::Vm,
+        "undo-history",
+        300,
+        Size {
+            steps: 4,
+            chars: 54,
+            magnitude: 5123,
+            elements: 0,
+        },
+        common::THRESHOLD,
+    );
 }
 
 #[test]
