@@ -75,6 +75,10 @@
         "cargo run -q -p pbt -- fmt --check corpus/*/*.pbt corpus/shop/*/*.pbt",
         "cd guest && cargo fmt --check && cargo clippy -- -D warnings"
       ],
+      "measure-request-times": [
+        "guest/build.sh",
+        "scripts/measure-request-times.sh \"$@\""
+      ],
       "build-guest": [
         "guest/build.sh"
       ],

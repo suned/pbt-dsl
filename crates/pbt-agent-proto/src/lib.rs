@@ -90,8 +90,11 @@ pub enum Request {
     },
     /// Writes every file system's changes to its disk, so that a saved VM and its disks agree.
     Sync,
-    /// How many times the kernel has killed the SUT's cgroup for needing more than its memory limit.
+    /// How many times the kernel has killed the SUT's cgroup for needing more than its memory limit, and
+    /// whether the cgroup thrashed at its limit since the last time this was asked (ADR 0077).
     MemoryEvents,
+    /// The CPU time the SUT's cgroup and the whole guest have used, for measuring request times.
+    CpuUsage,
     /// Starts a Lambda function's program like `Spawn`, serving it the Runtime API at `RUNTIME_API` as the
     /// function `arn` (ADR 0044), and waits until it first asks for an invocation. Fails if it reports an
     /// initialisation error or exits first, or `ready_timeout_ms` passes, with its output in the message.
@@ -138,9 +141,26 @@ pub enum Reply {
     Files {
         contents: Vec<Option<Vec<u8>>>,
     },
-    /// The `oom_kill` count of the SUT's cgroup's `memory.events`: 0 when it has none.
+    /// The `oom_kill` count of the SUT's cgroup's `memory.events`: 0 when it has none. `thrashed`: since
+    /// the last `MemoryEvents`, or since the SUT became ready, the cgroup reached its limit and file pages
+    /// evicted from it were read again.
     MemoryEvents {
         oom_kills: u64,
+        #[serde(default)]
+        thrashed: bool,
+    },
+    /// In microseconds: the SUT's cgroup's `cpu.stat` usage, user and system times and its `cpu.pressure`
+    /// `some` total, if the kernel has pressure stall information; and the guest's busy, idle and stolen
+    /// time from `/proc/stat`, to the tick.
+    CpuUsage {
+        usage_us: u64,
+        user_us: u64,
+        system_us: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waited_us: Option<u64>,
+        busy_us: u64,
+        idle_us: u64,
+        steal_us: u64,
     },
     /// What the function's program posted for an invocation: its response, or, with `error`, its error.
     Invoked {

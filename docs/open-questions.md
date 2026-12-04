@@ -70,7 +70,8 @@ starting points, not recommendations.
   cost: measuring that noise (one request replayed alone, beside other VMs, and with the display asleep);
   keeping time-bound corpus tests out of the parallel VM run; accepting, while shrinking, only a candidate
   that exceeds its bound by a margin, so the shrunk case fails every time; and bounding the CPU time the
-  guest measures rather than time on the host, for a bug that only computes, which would be public syntax.
+  guest measures rather than time on the host, for a bug that only computes, which would be public syntax
+  (measured on 2026-12-03 and not robust to load; see "CPU time").
   On Firecracker, first requests after a restore were slower than later ones until the driver loaded the
   guest's memory before it runs ([ADR 0075](adr/0075-load-a-restored-firecracker-vms-memory-before-it-runs.md)).
   Restoring the next test cases' VMs while one runs
@@ -85,7 +86,35 @@ starting points, not recommendations.
   and measures one kind of work only. A factor narrows the gap between a correct service and a slow one:
   `canvases`' `slow-fill` takes at least 200 ms against a bound of 100 ms on a Mac, so a factor of 2 would
   no longer catch it there. It also does not help a bound that should grow with the data. Undecided:
-  whether runs scale bounds at all, and how the factor is chosen.
+  whether runs scale bounds at all, and how the factor is chosen. `devbox run measure-request-times`
+  records, for the correct services and their slow variants, each request's time beside the CPU time the
+  service used for it, on one host alone, while VMs are restored ahead and with every CPU busy, and the
+  `request-times` workflow does the same on CI. Measured on 2026-12-03, on an M5 Pro Mac and on CI's
+  x86-64 runners:
+  - CI computes 3 to 8 times slower than the Mac, at the 99th percentile of the CPU a request used:
+    creating a canvas 3.1 ms on the Mac and 25 ms on a quiet runner, refusing an invalid name 1.1 ms and
+    9.1 ms; Node's first read of a room 13 ms and 68 ms, a new room 2.3 ms and 7.9 ms. With every CPU of the
+    runner busy, the same work took about 3.5 times longer again (creating a canvas 88 ms, against its
+    bound of 100 ms). One factor does not fit every kind of work: Python's was about 8, Node's 3 to 5.
+  - Time a correct service spends off the CPU before it answers, waiting, stays under about 7 ms on every
+    host and under every load measured, and `slow-miss`, which retries before it answers, waits at least 80
+    times as long as the correct service's slowest, on every host and condition. Effects cannot be split this way, as an effect has no
+    CPU reading of its own.
+  - On the Mac every planted bug took at least 43 times the correct service's slowest time, under every
+    condition. On CI the gaps narrow where the correct service computes before the effect: on a busy
+    runner the correct `canvases` reported a new canvas after up to 111 ms, as it creates the canvas
+    first, and `batched-capture`'s report after 250 ms was only 2.3 times that. Bounds fail on CI mostly
+    because one fixed number cannot sit between correct and slow on hosts this far apart, and on a busy
+    runner, for work that computes, barely at all.
+
+  Undecided, and a choice about what a specification says: whether `within` stays a fixed bound, set as a
+  generous ceiling (a latency target or a client's timeout) that holds on the slowest host, with "fast" for
+  computing stated another way; and that other way, for which bounds relative to the same service's other
+  operations, measured in the same run, are the candidate not yet measured. What does not work is in "CPU
+  time" and "Bounds on growth". Meanwhile, so that CI passes, `canvases` bounds a `PUT` that succeeds at
+  500 ms rather than 100 ms, and the report of a new canvas and its quick requests at 150 ms rather than
+  50 ms, except refusing an invalid name, which stays at 50 ms so that `backtracking-name` is caught on a
+  fast host; every one of its bugs is still caught.
 - **Replicas.** How a service runs as several replicas sharing state, and how requests are routed to them
   as a choice ([ADR 0025](adr/0025-control-the-service-s-infrastructure-within-its-contract.md)):
   several processes in one VM first, one VM each later. Replicas restored from one saved state share its
@@ -246,7 +275,7 @@ starting points, not recommendations.
   which no edit does. `canvases`' `delete-keeps-pixels` ended at four steps, with an extra canvas, until
   deleting runs of commands
   ([ADR 0065](adr/0065-delete-runs-of-commands-and-shifted-picks-while-shrinking.md)) removed the extra
-  canvas before the others were lowered; it now reaches its three steps, in a VM too. Hypothesis has a pass for this: lower one
+  canvas before the others were lowered; it now reaches its three steps, in a VM too. `undo-history` stalls this way on CI's x86-64 runners, where the service is killed at fewer pixels than on macOS: it stopped at four steps, a `fill` of a canvas that does not exist and an extra canvas among them, where a `put` and a `fill` suffice. Hypothesis has a pass for this: lower one
   value while raising another by as much. Open: whether to add one, how it pairs values that belong to
   different steps, and what it costs in a VM. Its acceptance test holds it to the size it reaches, a ratchet
   ([ADR 0066](adr/0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md)), as for
@@ -456,7 +485,20 @@ starting points, not recommendations.
   instead is undecided, as is everything for files.
 - **CPU time.** [ADR 0030](adr/0030-resources-in-the-dsl.md) bounds the time a request takes and the
   memory a service may hold, not the CPU time it uses, totals over a run, or the number of CPUs it is
-  given.
+  given. Measured on 2026-12-03 (see "How fast the host is"): the CPU time the guest charges to the
+  service's cgroup is no more robust than time on the host. On a CI runner with every CPU busy, the guest
+  saw the host take its CPUs from it (steal time), yet charged that time to the service as CPU time: the
+  same canvas took 27.6 ms of CPU on a quiet runner and 102 ms on a busy one. Whether a guest kernel built
+  to leave steal time out of task time would fix this is unmeasured; the guest kernel is Kata Containers'.
+  CPU time also depends on the host's speed as much as time does.
+- **Thrashing as a memory violation.** Under [ADR 0030](adr/0030-resources-in-the-dsl.md) only a kill
+  is a `resource` violation: the page cache the kernel reclaims at the limit does not count. A service
+  whose own memory leaves no room for its code thrashes instead, reading its evicted files again, and
+  [ADR 0077](adr/0077-report-a-missed-time-bound-while-the-service-thrashes-at-its-memory-limit-as-a-resource-violation.md)
+  reports that only when it makes a step miss a time bound. Whether thrashing should be a violation on
+  its own, as needing more than the limit, is open; it would need a threshold on the evicted pages read
+  again in a step, set from what a correct service at its limit reads (unmeasured) and what a thrashing
+  one does (about 9,000 in a test case of `canvases`' `delete-keeps-pixels` on CI on 2026-12-03).
 - **Limits that follow the model.** ADR 0030's memory limit is fixed, so a service whose data has no limit
   needs a capacity in its specification. Whether a service that has no capacity needs a limit that grows
   with the model, and how it would be enforced, is open until one does.
@@ -477,6 +519,30 @@ starting points, not recommendations.
   growth: how many runs a check needs against noise, what its counterexample is (perhaps the smallest pair
   of sizes whose times grow too fast), and how that is shrunk. Open for all: which kinds the language
   states, and how a bound names the data it depends on.
+
+  Growth is what users most often mean by an operation being fast: a key-value store's get does not depend
+  on how many keys it holds, while a fill clearly depends on the size of the canvas. Measured on
+  2026-12-03, with a get that scans every key planted in `kv-store` and timed at several sizes of its
+  store, each in a VM of its own, from outside the guest:
+  - A get takes about 0.15 ms on the Mac and 0.5 ms on CI, and its median varies by about 40% from one VM
+    to the next, while scanning one key costs about 14 ns. The scan first showed at 30,000
+    keys on the Mac, as 2.5 times the correct get, and not at all at 10,000 keys on CI. Filling a store
+    costs about 0.5 ms a key, so 14 s for 30,000 keys on the Mac, for each operation checked. Roughly, a
+    check needs enough elements that their cost is several times that variation, which for a fast service
+    is tens of thousands of elements; filling once and restoring a saved VM, comparing sizes within one VM, or
+    repeating more only lower the constant.
+  - Counting the instructions a service executes, instead of timing it, would need very little data: it
+    does not depend on the host's speed or load. Neither platform offers it. In Virtualization.framework's
+    VMs the guest has no performance counters. Hypervisor.framework, with EL2 enabled (macOS 15, M3 or
+    later), emulates a PMU for its guest, but with no event counters, and its cycle counter runs at a
+    fixed rate of time, so it grows with load as time does. GitHub's runners are a mix: on the AMD ones KVM
+    offers guests no PMU at all; on the Intel ones a Firecracker CPU template can show the guest the
+    host's counters, but Kata's guest kernel then has no driver for them ("unsupported CPU family 6 model
+    173"). Counting from the host, on the VM's threads, needs `perf_event_paranoid` lowered or
+    `CAP_PERFMON`, which Debian and Ubuntu do not grant to users by default, and is still Linux only.
+
+  So a check of growth from outside the service is not affordable in every run with what pbt's VMs offer
+  today; how growth could be stated and checked otherwise is open.
 - **The size of a text.** Whether the model can say how long a text is, for bounds and capacities in terms
   of bytes stored rather than counts.
 - **Contents that are not text.** ADR 0021 matches file contents and request bodies as UTF-8 text or JSON.

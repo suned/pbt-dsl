@@ -1075,6 +1075,14 @@ impl pbt_runner::Sut for ServiceVm {
     fn out_of_memory(&mut self) -> std::io::Result<bool> {
         self.vm.out_of_memory()
     }
+
+    fn thrashed(&mut self) -> bool {
+        self.vm.thrashed()
+    }
+
+    fn cpu_usage(&mut self) -> std::io::Result<Option<pbt_runner::CpuUsage>> {
+        self.vm.cpu_usage()
+    }
 }
 
 /// Where VMs are made: the VM driver, the guest, the directory for saved VMs, the cache of images, and the
@@ -1205,6 +1213,14 @@ impl pbt_runner::Sut for RunVm {
 
     fn out_of_memory(&mut self) -> std::io::Result<bool> {
         self.vm.out_of_memory()
+    }
+
+    fn thrashed(&mut self) -> bool {
+        self.vm.thrashed()
+    }
+
+    fn cpu_usage(&mut self) -> std::io::Result<Option<pbt_runner::CpuUsage>> {
+        self.vm.cpu_usage()
     }
 }
 
