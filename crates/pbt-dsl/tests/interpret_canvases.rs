@@ -366,8 +366,8 @@ fn a_slow_miss_times_out() {
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(f.violation.kind, Kind::Timeout);
     assert_eq!(f.violation.check, "get");
-    assert_eq!(f.violation.expected, "a response within 50ms");
-    assert_eq!(f.violation.observed, "none within 50ms");
+    assert_eq!(f.violation.expected, "a response within 150ms");
+    assert_eq!(f.violation.observed, "none within 150ms");
 }
 
 #[test]
@@ -400,11 +400,11 @@ fn a_late_event_times_out() {
     assert_eq!(f.violation.check, "put");
     assert!(
         f.violation.expected.starts_with(r#"http POST "/capture" on "analytics.test:80" with body {"event": "canvas_created", "name": "#)
-            && f.violation.expected.ends_with(" within 50ms"),
+            && f.violation.expected.ends_with(" within 150ms"),
         "{}",
         f.violation.expected
     );
-    assert_eq!(f.violation.observed, "none within 50ms");
+    assert_eq!(f.violation.observed, "none within 150ms");
 }
 
 #[test]
