@@ -4,7 +4,7 @@
 //! protocol's fields, checks the shape of each action, and translates `afterwards` postconditions into
 //! updates (ADR 0012, "State after an action").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::diag::Diagnostic;
@@ -53,6 +53,9 @@ pub struct Program {
     /// The consumers of the dependencies imitated from their specifications, which take what reaches
     /// their queues at step boundaries (ADR 0061).
     pub imitated_consumers: Vec<ImitatedConsumer>,
+    /// The states of the dependencies its expressions read, each as `<dependency>.<name>`: the model reads
+    /// only these of what the dependencies hold.
+    pub dependency_reads: BTreeSet<String>,
 }
 
 /// A dependency run from its own image, in a VM of its own (ADR 0045).
@@ -692,6 +695,8 @@ struct Checker {
     setting_names: Vec<String>,
     /// The dependencies imitated from a specification, by name (ADR 0031).
     spec_deps: BTreeMap<String, SpecInfo>,
+    /// The states of the dependencies an expression reads, as `<dependency>.<name>`.
+    dependency_reads: BTreeSet<String>,
     /// The consumers of the dependencies imitated from their specifications (ADR 0061).
     imitated_consumers: Vec<ImitatedConsumer>,
     /// Their `random` definitions, which come first in the user's own.
@@ -1560,6 +1565,7 @@ impl Checker {
             setting_names: std::mem::take(&mut self.setting_names),
             reactions: std::mem::take(&mut self.reactions),
             imitated_consumers: std::mem::take(&mut self.imitated_consumers),
+            dependency_reads: std::mem::take(&mut self.dependency_reads),
         }
     }
 
@@ -6640,6 +6646,8 @@ impl Checker {
                     );
                     return self.fresh();
                 }
+                self.dependency_reads
+                    .insert(format!("{}.{}", dependency.name, resource.name));
                 // A state of a dependency imitated from a specification, as it is once the step has ended
                 // (ADR 0031).
                 if let Some(info) = self.spec_deps.get(&dependency.name) {

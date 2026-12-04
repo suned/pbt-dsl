@@ -14,7 +14,8 @@
 //! run does (ADR 0057), then shortens each rule's sequence by deleting steps while its last still applies
 //! the rule.
 //!
-//! The search for paths stops once a thousand sequences in a row find no rule it has not found.
+//! The search for paths draws up to 20,000 sequences, however long they take, so that a run is the same
+//! from its seed on any machine, and stops once every rule has a path.
 //!
 //! The same search, run for its own sake rather than before a run, checks the invariants after every step:
 //! one that the model breaks, with no service running, is a mistake in the specification (model checking).
@@ -82,11 +83,9 @@ impl std::fmt::Display for ModelBreak {
     }
 }
 
-/// How many sequences the search for paths draws at most, how many in a row that find no rule it has not
-/// found yet end it, and how many steps a sequence has at most. The search that checks the invariants is
-/// given its number of sequences.
+/// How many sequences the search for paths draws at most, and how many steps a sequence has at most. The
+/// search that checks the invariants is given its number of sequences.
 const SEQUENCES: usize = 20_000;
-const SATURATED: usize = 1_000;
 const SEQUENCE_STEPS: usize = 30;
 
 /// What the search found, the paths still to replay, the one being replayed, and how the replays went.
@@ -121,9 +120,8 @@ struct Searched {
     broken: Option<(Vec<Step>, usize)>,
 }
 
-/// What a search of the model is for: paths to the rules, which it stops looking for once `SATURATED`
-/// sequences in a row find none it has not, or broken invariants, checked after every step of up to its
-/// number of sequences.
+/// What a search of the model is for: paths to the rules, until every rule has one, or broken invariants,
+/// checked after every step of up to its number of sequences.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Paths,
@@ -134,9 +132,9 @@ enum Purpose {
 /// names it.
 type Taken = (usize, Vec<(String, Value)>, Option<Val>);
 
-/// What the dependencies hold once routed at the start of a step, the routing, and the step's choices after
-/// routing.
-type Routed = (Vec<Box<dyn Instance>>, infra::Routing, Choices);
+/// The choices of a step after what the dependencies hold for one another was routed, where they are, at
+/// its start.
+type Routed = Choices;
 
 /// The model's state during the search: the model a run keeps.
 type Abstract = Model;
@@ -192,13 +190,15 @@ impl Spec {
         let mut unfollowed = BTreeSet::new();
         let mut ids = 0;
         let mut rng = Rng::new(seed ^ 0x006d_6f64_656c);
-        let (sequences, saturated) = match purpose {
-            Purpose::Paths => (SEQUENCES, SATURATED),
-            Purpose::Invariants(n) => (n, usize::MAX),
+        let sequences = match purpose {
+            Purpose::Paths => SEQUENCES,
+            Purpose::Invariants(n) => n,
         };
-        let mut nothing_new = 0;
+        // The first path to a rule is the one kept, so once every rule has one, more sequences change
+        // nothing.
+        let rules: usize = self.program.actions.iter().map(groups_len).sum();
         for _ in 0..sequences {
-            if nothing_new >= saturated {
+            if purpose == Purpose::Paths && found.len() == rules {
                 break;
             }
             let (mut path, mut at) = if !kept.is_empty() && rng.up_to(1) == 1 {
@@ -209,7 +209,7 @@ impl Spec {
             let mut new = false;
             let mut failed = false;
             for _ in 0..SEQUENCE_STEPS {
-                let Some((mut step, routed)) = self.random_step(&at, &mut rng, ids) else {
+                let Some((mut step, routed)) = self.random_step(&mut at, &mut rng, ids) else {
                     break;
                 };
                 ids += 1;
@@ -237,7 +237,6 @@ impl Spec {
                     new = true;
                 }
             }
-            nothing_new = if new { 0 } else { nothing_new + 1 };
             if !new {
                 continue;
             }
@@ -354,9 +353,10 @@ impl Spec {
 
     /// A step drawn at random among the actions that are ready in the model: an action that a dependency
     /// delivers to, when the dependency has something to deliver once what it holds for others is routed.
+    /// What the dependencies hold for one another is routed in `at`, as at the start of any step.
     fn random_step(
         &self,
-        at: &Abstract,
+        at: &mut Abstract,
         rng: &mut Rng,
         id: usize,
     ) -> Option<(Step, Option<Routed>)> {
@@ -374,20 +374,21 @@ impl Spec {
         };
         let routed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut c = Choices::random(seed);
-            let (infra, routing, _) = self.routed(at, &mut c, now);
-            (infra, routing, c)
+            self.route(&mut at.infra, &mut at.routing, &mut c, now);
+            c
         }))
         .ok();
+        let at = &*at;
         let ready: Vec<usize> = (0..self.program.actions.len())
             .filter(|&i| {
                 let action = &self.program.actions[i];
                 if let Some(op) = action.operation.as_ref().filter(|op| op.delivers.is_some()) {
-                    let Some((infra, routing, _)) = &routed else {
+                    if routed.is_none() {
                         return false;
-                    };
+                    }
                     return match self.function_target(op) {
-                        Some(f) => routing.queues[f].ready(now),
-                        None => infra[self.dependency_index(&op.dependency)]
+                        Some(f) => at.routing.queues[f].ready(now),
+                        None => at.infra[self.dependency_index(&op.dependency)]
                             .ready(&op.operation, &op.resource),
                     };
                 }
@@ -435,9 +436,10 @@ impl Spec {
     /// cannot run there, or the model cannot follow it: then the path stops there.
     ///
     /// The step changes the model where it is: when it fails, the model is left part way through, and the
-    /// caller drops it, unless the step's own operation was refused, which happens before any change.
-    /// `routed` is what the dependencies hold once routed for the step, with the choices after routing,
-    /// when the step was drawn on this model.
+    /// caller drops it, unless the step's own operation was refused: then the model is as it was once what
+    /// the dependencies hold for one another was routed at the start of the step.
+    /// `routed` is the step's choices once what the dependencies hold was routed in `at`, when the step was
+    /// drawn on this model.
     fn model_step(
         &self,
         at: &mut Abstract,
@@ -467,11 +469,17 @@ impl Spec {
         };
         // What the dependencies hold for others reaches it first, as at the start of a step in a run
         // (ADR 0047).
-        let (mut infra, mut routing, mut c) = routed.unwrap_or_else(|| {
+        let mut c = routed.unwrap_or_else(|| {
             let mut c = Choices::random(step.seed);
-            let (infra, routing, _) = self.routed(at, &mut c, now);
-            (infra, routing, c)
+            self.route(&mut at.infra, &mut at.routing, &mut c, now);
+            c
         });
+        let mut infra = std::mem::take(&mut at.infra);
+        let mut routing = std::mem::take(&mut at.routing);
+        // A step whose own operation is refused leaves the model as it was before the `eventually` lines
+        // below happened.
+        let own = action.operation.as_ref().filter(|op| op.delivers.is_none());
+        let before = (own.is_some() && !at.deferred.is_empty()).then(|| infra.clone());
         // What earlier `eventually` lines said the service does, it may do by now (ADR 0052). The model
         // itself changes only once the step's own operation is done.
         let mut later = Vec::new();
@@ -576,6 +584,8 @@ impl Spec {
                         Ok(p) => p,
                         Err(Refusal::Refused(_)) => {
                             step.refused.set(true);
+                            at.infra = before.unwrap_or(infra);
+                            at.routing = routing;
                             return None;
                         }
                         Err(Refusal::Mistake(_)) => return None,

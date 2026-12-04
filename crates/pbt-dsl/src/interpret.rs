@@ -4936,27 +4936,38 @@ impl Spec {
     ) -> (Vec<Box<dyn Instance>>, infra::Routing, Vec<u64>) {
         let mut states = model.infra.clone();
         let mut routing = model.routing.clone();
+        let drawn = self.route(&mut states, &mut routing, c, now);
+        (states, routing, drawn)
+    }
+
+    /// Routes what the dependencies `states` hold for one another, where they are, and returns the choices
+    /// routing drew.
+    pub(super) fn route(
+        &self,
+        states: &mut [Box<dyn Instance>],
+        routing: &mut infra::Routing,
+        c: &mut Choices,
+        now: i64,
+    ) -> Vec<u64> {
         if states.is_empty() {
-            return (states, routing, Vec::new());
+            return Vec::new();
         }
         let mut chooser = Recording {
             c,
             drawn: Vec::new(),
             departures: Vec::new(),
         };
-        {
-            let mut instances: Vec<&mut (dyn Instance + 'static)> =
-                states.iter_mut().map(|s| &mut **s).collect();
-            infra::route_all(
-                &mut instances,
-                &mut routing,
-                &self.program.dependencies,
-                now,
-                &mut chooser,
-            )
-            .unwrap_or_else(|e| spec_error("routing", EvalError(e)));
-        }
-        (states, routing, chooser.drawn)
+        let mut instances: Vec<&mut (dyn Instance + 'static)> =
+            states.iter_mut().map(|s| &mut **s).collect();
+        infra::route_all(
+            &mut instances,
+            routing,
+            &self.program.dependencies,
+            now,
+            &mut chooser,
+        )
+        .unwrap_or_else(|e| spec_error("routing", EvalError(e)));
+        chooser.drawn
     }
 
     /// A dependency's own handle as the model holds it: the handle of what was first forwarded, when it is
@@ -4994,19 +5005,26 @@ impl Spec {
     }
 
     /// Puts what each dependency holds of each resource in `state`, as `<dependency>.<resource>`.
+    /// Reads into `state` what the dependencies hold, of what the specification's expressions read.
     fn read_infra(&self, infra: &[Box<dyn Instance>], state: &mut BTreeMap<String, Value>) {
+        let reads = &self.program.dependency_reads;
         for (i, d) in self.program.dependencies.iter().enumerate() {
             // A dependency imitated from its specification holds its states (ADR 0031).
             if let Some(imitation) = spec_imitation(&*infra[i]) {
                 for (name, v) in imitation.states() {
-                    state.insert(format!("{}.{name}", d.name), v.clone());
+                    let n = format!("{}.{name}", d.name);
+                    if reads.contains(&n) {
+                        state.insert(n, v.clone());
+                    }
                 }
                 continue;
             }
             let handle = self.handle_word(i);
             for r in &d.resources {
-                let v = from_val(&infra[i].read(&r.name), handle);
-                state.insert(format!("{}.{}", d.name, r.name), v);
+                let n = format!("{}.{}", d.name, r.name);
+                if reads.contains(&n) {
+                    state.insert(n, from_val(&infra[i].read(&r.name), handle));
+                }
             }
         }
     }

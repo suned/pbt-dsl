@@ -602,6 +602,14 @@ starting points, not recommendations.
   An EventBridge target's own retry policy and dead-letter queue
   ([ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)) take effect only when delivery
   to a target fails, and wait for it too.
+  The search of the model ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md),
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md)) runs the imitations
+  on choices too, so it could draw their faults, and find paths to the rules that only faults reach, such as
+  `deposits`' rule for both attempts failing, which has none today. Undecided with the faults: how often the
+  search draws them, since sequences that fail often reach the other rules later; how a run injects the
+  fault a replayed path drew, at the same step; and what the model does for faults the framework makes on
+  the connection to a dependency run from its image, which the model does not hold. Checking invariants
+  after faults (`pbt model-check`) is where a specification's handling of failures would be tested.
 - **Data owned by other services.** A service often reads, at the start of a test case, data another
   service writes: permissions, accounts, campaigns. The model's `state` starts from a literal, but the
   service's own store can only be filled through its image, a `layer`, or its own requests, which may not
@@ -835,8 +843,12 @@ starting points, not recommendations.
   different test cases, or not at all, from one run to the next. Undecided: bounding the search by its
   number of sequences only (reproducible, but slower or weaker on a slow machine), a smaller number for
   large specifications, or keeping the time limit and giving up reproducibility for such specifications.
-  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) stops it
-  once 1,000 sequences in a row find no new rule, or at 20,000, with no time limit.
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) bounds it
+  by 20,000 sequences only, with no time limit, and stops it once every rule has a path. Still undecided:
+  stopping earlier, once the search stops finding new rules, for a specification with a rule it never
+  finds. On the corpus, no rule came after more than 277 sequences in a row that found none;
+  on a referral specification of a real system, its main payout rule came after 1,425, so a stop rule
+  needs data from more specifications of real systems.
 - **Checking a specification against itself.** A run checks a service against its specification; nothing
   checks that the specification would notice a service that is wrong.
   [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) checks, with
