@@ -49,7 +49,7 @@ fn a_run_that_passes_counts_the_test_cases_that_applied_each_rule() {
     );
     // Then what the search of the model found (ADR 0058): a path to every rule, `place`'s included,
     // whose rules read what inventory and payments answer, which the search asks their imitations
-    // (ADR 0077).
+    // (ADR 0078).
     let searched = lines.next().expect("the search's line");
     assert!(
         searched

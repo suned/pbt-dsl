@@ -89,6 +89,18 @@ pub fn check<M: StateMachine>(
     config: &Config,
     max_steps: usize,
 ) -> Report<M::Command> {
+    check_lengths(machine, new_sut, config, 0, max_steps)
+}
+
+/// [`check`], with every test case generated at least `min_steps` commands long, unless a command cannot
+/// be drawn: for measuring many steps against few SUTs, not for finding bugs, as such cases shrink poorly.
+pub fn check_lengths<M: StateMachine>(
+    machine: &M,
+    new_sut: impl FnMut() -> M::Sut,
+    config: &Config,
+    min_steps: usize,
+    max_steps: usize,
+) -> Report<M::Command> {
     machine.prepare(config.seed);
     let new_sut = RefCell::new(new_sut);
     let last_steps = RefCell::new(Vec::new());
@@ -100,7 +112,7 @@ pub fn check<M: StateMachine>(
         let outcome = run_case(
             machine,
             &mut *new_sut.borrow_mut(),
-            max_steps,
+            (min_steps, max_steps),
             c,
             &mut steps,
         );
@@ -159,7 +171,7 @@ pub fn check<M: StateMachine>(
 fn run_case<M: StateMachine>(
     machine: &M,
     new_sut: &mut impl FnMut() -> M::Sut,
-    max_steps: usize,
+    (min_steps, max_steps): (usize, usize),
     c: &mut Choices,
     steps: &mut Vec<M::Command>,
 ) -> Outcome {
@@ -172,6 +184,8 @@ fn run_case<M: StateMachine>(
     machine.begin(c);
     let mut counted = 0;
     while counted < max_steps {
+        // A test case shorter than `min_steps` draws no "one more command?" choice: it always goes on.
+        let at_least = c.generating() && !c.steering() && counted < min_steps;
         // Only commands drawn at random count: a replay is as long as its record, a test case that builds
         // on another goes on from where that one ended (ADR 0057), and one steered through a path found in
         // the model goes on from the path's end (ADR 0058).
@@ -181,7 +195,7 @@ fn run_case<M: StateMachine>(
         // The "one more command?" choice is inside the command's span, and so is what the command draws
         // while it runs, so deleting the span deletes the whole command.
         let Some((command, response)) = c.span(|c| {
-            if !more(c, 9) {
+            if !at_least && !more(c, 9) {
                 c.stopped = true;
                 return None;
             }

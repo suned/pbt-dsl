@@ -9,7 +9,7 @@
 //! its condition says it equals, and the `afterwards` lines. What the rule's lines say the service does to
 //! an imitated dependency is applied to the imitation, and what an imitation delivers is delivered as in a
 //! run, routed between imitations first, and what a line says the service sends a dependency described by
-//! a specification is sent to its imitation, whose answer the rules read (ADR 0077). What such a dependency
+//! a specification is sent to its imitation, whose answer the rules read (ADR 0078). What such a dependency
 //! owes is left out. It draws at random and builds on sequences that applied a rule first, as a
 //! run does (ADR 0057), then shortens each rule's sequence by deleting steps while its last still applies
 //! the rule.
@@ -597,7 +597,7 @@ impl Spec {
             first.get_or_insert((index, group));
             handled.push((local, results));
         }
-        // What the service was done with, as the rules say it was (ADR 0077).
+        // What the service was done with, as the rules say it was (ADR 0078).
         if let Some(op) = delivering {
             let d = self.dependency_index(&op.dependency);
             for (local, results) in handled {
@@ -814,7 +814,7 @@ impl Spec {
             fields.push((name.clone(), v.unwrap_or(Value::Null)));
         }
         // What the service does to the imitated dependencies, as the rule's lines and the action's say, done
-        // to the imitations (ADR 0077).
+        // to the imitations (ADR 0078).
         let defs_of: Vec<&EffectDef> = r
             .effects
             .iter()

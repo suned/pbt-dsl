@@ -172,7 +172,7 @@ crates/
   pbt/               the `pbt` command and the library behind `pbt run` (ADR 0014)
   pbt-dsl/           the specification language: parser, checker, interpreter, formatter, protocol adapters
   pbt-http/          HTTP/1.1 as a codec in both directions, used by the `http` protocol adapter
-  pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037, 0077)
+  pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037, 0078)
   pbt-sqs/           Amazon SQS, imitated against that interface only
   pbt-eventbridge/   Amazon EventBridge, imitated against that interface only: rules, patterns and targets (ADR 0047)
   pbt-api-gateway/   Amazon API Gateway in front of Lambda functions, imitated: REST APIs with mocks, gateway responses and Cognito authorizers, HTTP APIs with JWT authorizers, WebSocket APIs and the Management API (ADR 0048)
@@ -221,6 +221,8 @@ scripts/
   test-entry.sh      checks one corpus entry, with plain processes or in microVMs, as CI does (ADR 0074)
   linux-vm.yaml      the Lima VM for developing and testing on Linux from macOS
   awake.sh           runs a command keeping a Mac awake and its screen unlocked, for the VM tests
+  measure-request-times.sh     records request and CPU times of the time-bound corpus entries in microVMs
+  summarise-request-times.py   compares those times across variants, hosts and conditions
 ```
 
 The framework is written in Rust ([ADR 0002](docs/adr/0002-implementation-language-rust.md)).
@@ -253,6 +255,7 @@ devbox run test-corpus    # check that every corpus entry behaves as its expecte
 devbox run test-entry kv-store     # one corpus entry with plain processes, as CI checks it
 devbox run test-entry kv-store vm  # the same entry with every test case in a microVM
 devbox run measure-shrinking  # how each corpus bug shrinks over 10 seeds (PBT_MEASURE_SEEDS), with plain processes
+devbox run measure-request-times  # request and CPU times of the time-bound corpus entries in microVMs, alone, restoring ahead and on a busy host
 devbox run lint           # rustfmt and clippy, including the guest crate, and the layout of every .pbt file
 devbox run build-guest    # build the guest kernel, initrd and disk into guest/out/
 devbox run build-vmm      # build the VM driver, and sign it on macOS
@@ -297,6 +300,15 @@ To see where a run's time goes, set `PBT_TIMINGS=1`: `pbt run`, and each corpus 
 spent in each phase of a test case (setting up, each action, waiting for the services and imitations,
 tearing down), in each step of restoring a VM, and in each shrinking pass, with its runs and successes.
 
+To see how long requests take and how much of that the service spent on a CPU, set `PBT_REQUEST_TIMES` to a
+file: each request then appends a JSON line with its time, the CPU time the service used in the guest, and
+when each effect line first matched. While it records, time bounds are measured but not enforced, and a
+step waits for its effect lines `PBT_REQUEST_TIMES_SLACK` times their bounds (default 10).
+`devbox run measure-request-times` records the corpus entries with time bounds this way, alone, while VMs
+are restored ahead and on a host with every CPU busy, into `target/request-times/`, and
+`scripts/summarise-request-times.py target/request-times/*.jsonl` compares the correct services with their
+slow variants. The `request-times` workflow, run by hand, does the same on CI and keeps the files.
+
 While a test case runs, the VMs of the next three are restored and left paused, so that a test case
 rarely waits for its own; at most a quarter of the cores' worth of VMs restore at once
 ([ADR 0076](docs/adr/0076-restore-the-next-test-cases-vms-while-one-runs.md)). `PBT_RESTORE_AHEAD` sets
@@ -321,7 +333,7 @@ apply it)` ([ADR 0058](docs/adr/0058-search-the-model-for-a-path-to-each-rule.md
 that does what the specification says, with the imitations of its dependencies, and checks the
 specification's invariants after each of its steps: one the model breaks, with no service involved, is a
 mistake in the specification, and stops the run before its first test case with exit code 2 and the steps
-that break it ([ADR 0077](docs/adr/0077-check-the-specification-s-model-for-invariants-it-breaks.md)).
+that break it ([ADR 0078](docs/adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md)).
 
 ## Decisions and design records
 

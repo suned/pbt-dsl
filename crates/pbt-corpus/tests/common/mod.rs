@@ -598,6 +598,59 @@ fn run(entry: &Entry, mode: Mode, variant: &str, seed: u64, max_cases: usize) ->
     report
 }
 
+/// Runs `variant` with seeds 0 to `seeds`, `cases` test cases of `steps` steps each and no shrinking,
+/// with its request times
+/// recorded under the label `<entry>/<variant>`. Needs `PBT_REQUEST_TIMES`, under which time bounds are not
+/// enforced; a test case that fails for another reason ends its seed's run.
+#[allow(dead_code)]
+pub fn record_times(
+    entry: &Entry,
+    mode: Mode,
+    variant: &str,
+    seeds: usize,
+    cases: usize,
+    steps: usize,
+) {
+    assert!(
+        pbt_runtime::request_times::enabled(),
+        "set PBT_REQUEST_TIMES to the file to record to"
+    );
+    pbt_runtime::request_times::set_label(&format!("{}/{variant}", entry.name));
+    for seed in 0..seeds as u64 {
+        let dir = dir(entry, mode);
+        let spec = spec(&dir, entry);
+        let options = RunOptions {
+            no_isolation: mode == Mode::Process,
+            free_ports: mode == Mode::Process,
+            extra_args: vec!["--variant".into(), variant.into()],
+            cache: Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pbt-cache")),
+            ..RunOptions::default()
+        };
+        let (factory, _) = pbt::sut_factory(&spec, &dir, &options)
+            .unwrap_or_else(|e| panic!("[{variant}] set up: {e:?}"));
+        let config = Config {
+            seed,
+            max_cases: cases,
+            max_shrinks: 0,
+            confirmations: 0,
+        };
+        let started = Instant::now();
+        let report = stateful::check_lengths(&spec, factory, &config, steps, steps);
+        let outcome = match &report.result {
+            RunResult::Passed { cases } => format!("{cases} cases"),
+            RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => format!(
+                "stopped after {} cases: {:?} {}",
+                f.cases_to_detect, f.violation.kind, f.violation.observed
+            ),
+        };
+        println!(
+            "[{}/{variant}] seed {seed}: {outcome} in {:.1?}",
+            entry.name,
+            started.elapsed()
+        );
+    }
+}
+
 /// The `at_most` of the first `elapsed_ms` in a manifest's expected outcome.
 fn time_bound(failure: &serde_json::Value) -> Option<i64> {
     fn find(v: &serde_json::Value) -> Option<i64> {
@@ -629,6 +682,7 @@ pub fn render(steps: &[Step]) -> String {
 
 /// Checks that `variant` raises no violation, over `PBT_SEEDS` runs (default `seeds`) of `PBT_CASES` test
 /// cases (default `cases`).
+#[allow(dead_code)]
 pub fn assert_no_violation(entry: &Entry, mode: Mode, variant: &str, seeds: usize, cases: usize) {
     let cases = env_or("PBT_CASES", cases);
     for seed in 0..env_or("PBT_SEEDS", seeds) as u64 {
@@ -658,6 +712,7 @@ enum Judge {
 
 /// Checks that `variant`'s bug is caught within `PBT_CASES` test cases (default `cases`), with the
 /// expected kind, and shrunk to no larger than the known minimal case.
+#[allow(dead_code)]
 pub fn assert_caught(entry: &Entry, mode: Mode, variant: &str, cases: usize) {
     caught(entry, mode, variant, cases, 0, None, Judge::Minimal);
 }

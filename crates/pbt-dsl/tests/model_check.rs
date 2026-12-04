@@ -1,4 +1,4 @@
-//! Checking the model alone for invariants it breaks (ADR 0077): a mistake in the specification, found
+//! Checking the model alone for invariants it breaks (ADR 0078): a mistake in the specification, found
 //! before any service runs, with every seed.
 
 use std::path::Path;
@@ -33,7 +33,7 @@ fn no_corpus_specification_breaks_its_invariants() {
     }
     assert!(paths.len() > 10);
     // Each search takes up to its time limit, so the specifications are searched side by side. Twenty seeds
-    // of each found none when ADR 0077 was measured; one is checked here.
+    // of each found none when ADR 0078 was measured; one is checked here.
     std::thread::scope(|s| {
         for path in &paths {
             s.spawn(move || {

@@ -78,7 +78,7 @@ impl Key {
         let header = json!({"kid": self.kid, "alg": "RS256"});
         let input = format!("{}.{}", part(&header), part(claims));
         // RS256 signs the same input the same way, and signing is slow, so a signature already made is
-        // used again, as a search of the model signs the same sign-ins in many sequences (ADR 0077).
+        // used again, as a search of the model signs the same sign-ins in many sequences (ADR 0078).
         if let Some(signature) = SIGNED.lock().expect("signatures").get(&input) {
             return format!("{input}.{signature}");
         }

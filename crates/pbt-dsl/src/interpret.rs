@@ -190,7 +190,7 @@ pub struct Model {
     put_by: BTreeMap<Value, (usize, String, bool)>,
     /// How many handles each dependency had made after the last step.
     puts_seen: Vec<u64>,
-    /// For a search of the model alone (ADR 0077): what `eventually` lines said the service does to an
+    /// For a search of the model alone (ADR 0078): what `eventually` lines said the service does to an
     /// imitated dependency that it has not done yet.
     deferred: Vec<Deferred>,
 }
@@ -545,6 +545,8 @@ pub struct Response {
     pub matched: Vec<Option<Duration>>,
     /// The service the kernel killed for needing more memory than its limit, by name, if one was.
     pub out_of_memory: Option<String>,
+    /// A service that thrashed at its memory limit during the step, by name, if one did (ADR 0077).
+    pub thrashed: Option<String>,
     /// When the action started, and the events and ends read on the sessions during the step (ADR 0053).
     pub start: Instant,
     pub events: Vec<Event>,
@@ -613,6 +615,15 @@ fn killed(suts: &mut BTreeMap<String, Box<dyn Sut>>) -> Option<String> {
     })
 }
 
+/// The service that thrashed at its memory limit during the step, by name, if one did (ADR 0077). Asked
+/// after `killed`, which ends the step for each service.
+fn thrashed(suts: &mut BTreeMap<String, Box<dyn Sut>>) -> Option<String> {
+    suts.iter_mut().find_map(|(port, s)| {
+        let service = port.split_once('.').map_or(port.as_str(), |(s, _)| s);
+        s.thrashed().then(|| service.to_string())
+    })
+}
+
 /// Waits, until `deadline` at the latest, for the services to be done with each other (ADR 0041).
 fn wait_until_quiet(suts: &mut BTreeMap<String, Box<dyn Sut>>, deadline: Instant) {
     let _timer = pbt_runtime::timing::start("wait.services");
@@ -638,6 +649,7 @@ impl Response {
             effects: None,
             matched: Vec::new(),
             out_of_memory: None,
+            thrashed: None,
             start: now,
             events,
             infra: None,
@@ -1182,7 +1194,7 @@ fn deadlines(
         .iter()
         .map(|l| {
             let d = l.with(env, |env| positive(l.def.within.as_ref()?, env).ok())?;
-            Some(start + d)
+            Some(start + d * pbt_runtime::request_times::slack())
         })
         .collect();
     let mut end = each.iter().flatten().max().copied();
@@ -1193,7 +1205,7 @@ fn deadlines(
             if !read.contains(&e.name)
                 && let Ok(d) = positive(d, env)
             {
-                end = end.max(Some(start + d));
+                end = end.max(Some(start + d * pbt_runtime::request_times::slack()));
             }
         }
     }
@@ -1260,7 +1272,11 @@ fn await_step(
                 seen.extend(events.iter().cloned().map(Observed::Event));
                 note(&seen, checked, &mut matched);
                 let now = Instant::now();
-                if now >= end {
+                // While request times are recorded, what matters is when the lines matched, not what else
+                // arrives before their bounds.
+                let all_matched =
+                    (0..lines.len()).all(|i| deadlines[i].is_none() || matched[i].is_some());
+                if now >= end || (all_matched && pbt_runtime::request_times::enabled()) {
                     break;
                 }
                 if !pending(&matched, now).is_empty() {
@@ -3030,6 +3046,37 @@ fn shorten(text: &str) -> String {
     }
 }
 
+impl Spec {
+    /// A step that missed a time bound while a service thrashed at its memory limit is the service's need
+    /// for more memory than its limit, not its speed (ADR 0077).
+    fn thrashing_explains(&self, v: Violation, response: &Response) -> Violation {
+        let Some(name) = response
+            .thrashed
+            .as_ref()
+            .filter(|_| v.kind == Kind::Timeout)
+        else {
+            return v;
+        };
+        let service = self.program.services.iter().find(|s| &s.name == name);
+        let limit = service
+            .and_then(|s| s.memory_limit)
+            .map_or_else(String::new, |b| format!(" of {}", size(b)));
+        let whose = match service {
+            Some(s) if self.program.services.len() > 1 => format!("`{}`", s.name),
+            _ => "the service".to_string(),
+        };
+        Violation {
+            kind: Kind::Resource,
+            check: v.check.clone(),
+            expected: format!("{whose} works within its `memory_limit`{limit}"),
+            observed: format!(
+                "it thrashed at its `memory_limit`{limit} during `{}`, reading its own evicted files again, so that {}",
+                v.check, v.expected
+            ),
+        }
+    }
+}
+
 impl StateMachine for Spec {
     type Model = Model;
     type Command = Call;
@@ -3271,12 +3318,14 @@ impl StateMachine for Spec {
 
     fn check(&self, model: &mut Model, call: &Call, response: &Response) -> Result<(), Violation> {
         // What the Lambda platform did during the step explains what was observed (ADR 0043).
-        self.check_step(model, call, response).map_err(|mut v| {
-            if !response.platform.is_empty() {
-                v.observed = format!("{} ({})", v.observed, response.platform.join("; "));
-            }
-            v
-        })
+        self.check_step(model, call, response)
+            .map_err(|v| self.thrashing_explains(v, response))
+            .map_err(|mut v| {
+                if !response.platform.is_empty() {
+                    v.observed = format!("{} ({})", v.observed, response.platform.join("; "));
+                }
+                v
+            })
     }
 
     /// Settles the system once the last step has run (ADR 0052): waits until the service is done, and
@@ -3596,6 +3645,107 @@ fn positive(e: &Expr, env: &Env) -> Result<Duration, EvalError> {
         ))),
         other => unreachable!("checked: `within` {other}"),
     }
+}
+
+/// The CPU time the service behind `port` has used, while request times are recorded.
+fn cpu_usage(
+    suts: &mut BTreeMap<String, Box<dyn Sut>>,
+    port: &str,
+) -> Option<pbt_runner::CpuUsage> {
+    if !pbt_runtime::request_times::enabled() {
+        return None;
+    }
+    suts.get_mut(port)?.cpu_usage().ok().flatten()
+}
+
+/// What `PBT_REQUEST_TIMES` records of one request.
+struct RequestTime<'a> {
+    action: &'a ActionDef,
+    call: &'a Call,
+    port: &'a str,
+    /// The rule that applied, by its place in the action, if it was known before the request.
+    rule: Option<usize>,
+    /// Its bound, if it was known before the request.
+    bound: Option<Duration>,
+    fields: &'a Result<Vec<(String, Value)>, NoResponse>,
+    elapsed: Duration,
+    /// Readings before the request, once the response was read, and once the step's effect lines had
+    /// been waited for.
+    cpu: [Option<pbt_runner::CpuUsage>; 3],
+    /// When each effect line's bound ran out, stretched by `PBT_REQUEST_TIMES_SLACK`, and when one first
+    /// matched it.
+    effect_bounds: &'a [Option<Instant>],
+    matched: &'a [Option<Duration>],
+    start: Instant,
+}
+
+/// Appends one line about a request to `PBT_REQUEST_TIMES`.
+fn record_request_time(t: RequestTime) {
+    let us = |d: Duration| d.as_micros() as u64;
+    let diff = |a: Option<pbt_runner::CpuUsage>, b: Option<pbt_runner::CpuUsage>| -> Json {
+        let (Some(a), Some(b)) = (a, b) else {
+            return Json::Null;
+        };
+        serde_json::json!({
+            "usage_us": b.usage.saturating_sub(a.usage),
+            "user_us": b.user.saturating_sub(a.user),
+            "system_us": b.system.saturating_sub(a.system),
+            "waited_us": a.waited.zip(b.waited).map(|(a, b)| b.saturating_sub(a)),
+            "machine_busy_us": b.machine_busy.saturating_sub(a.machine_busy),
+            "machine_idle_us": b.machine_idle.saturating_sub(a.machine_idle),
+            "machine_steal_us": b.machine_steal.saturating_sub(a.machine_steal),
+        })
+    };
+    let args: serde_json::Map<String, Json> = t
+        .call
+        .args
+        .iter()
+        .map(|(name, v)| {
+            let v = match v {
+                Value::Num(n) => Json::from(*n),
+                Value::Text(s) => serde_json::json!({ "len": s.chars().count() }),
+                other => Json::from(other.to_string().chars().take(80).collect::<String>()),
+            };
+            (name.clone(), v)
+        })
+        .collect();
+    let (outcome, status) = match t.fields {
+        Ok(f) => (
+            "response",
+            f.iter()
+                .find(|(n, _)| n == "status")
+                .map(|(_, v)| Json::from(v.to_string())),
+        ),
+        Err(NoResponse::TimedOut(_)) => ("timed out", None),
+        Err(NoResponse::Failed(_)) => ("failed", None),
+    };
+    let slack = pbt_runtime::request_times::slack();
+    let effects: Vec<Json> = t
+        .effect_bounds
+        .iter()
+        .enumerate()
+        .map(|(i, deadline)| {
+            serde_json::json!({
+                "bound_us": deadline.map(|d| us(d.saturating_duration_since(t.start) / slack)),
+                "matched_us": t.matched.get(i).copied().flatten().map(us),
+            })
+        })
+        .collect();
+    let line = serde_json::json!({
+        "label": pbt_runtime::request_times::label(),
+        "port": t.port,
+        "action": t.action.name,
+        "rule": t.rule,
+        "args": args,
+        "outcome": outcome,
+        "status": status,
+        "bound_us": t.bound.map(us),
+        "elapsed_us": us(t.elapsed),
+        "cpu_response": diff(t.cpu[0], t.cpu[1]),
+        "cpu_step": diff(t.cpu[0], t.cpu[2]),
+        "effects": effects,
+    });
+    pbt_runtime::request_times::write(&line.to_string());
 }
 
 /// A time a request or an effect took, to a tenth of a millisecond.
@@ -4001,6 +4151,7 @@ impl Spec {
             && responds
             && let bound = positive(d, &env).map_err(mistake)?
             && response.elapsed > bound
+            && !pbt_runtime::request_times::enabled()
         {
             return Err(violation(
                 Kind::Timeout,
@@ -4138,7 +4289,9 @@ impl Spec {
                     .map_err(mistake)?;
                 let shown = value::duration(bound.as_millis() as i64);
                 let observed = match matched[i] {
-                    Some(t) if t <= bound => return Ok(None),
+                    Some(t) if t <= bound || pbt_runtime::request_times::enabled() => {
+                        return Ok(None);
+                    }
                     Some(t) => format!("it happened after {}", elapsed(t)),
                     None => format!("none within {shown}"),
                 };
@@ -4512,6 +4665,7 @@ impl Spec {
         };
         let arrived = await_step(by_name, sessions, (&[], &[], None), &env, &[], start);
         let out_of_memory = killed(by_name);
+        let thrashed = thrashed(by_name);
         let infra = infra.as_ref().map(|infra| {
             self.infra_step(
                 infra,
@@ -4527,6 +4681,7 @@ impl Spec {
             effects: arrived.effects,
             matched: Vec::new(),
             out_of_memory,
+            thrashed,
             start,
             events: arrived.events,
             infra,
@@ -5607,12 +5762,14 @@ impl Spec {
         let kinds = rule(action, &env).map_or(&[][..], |r| &r.bindings);
         let arrived = await_step(by_name, sessions, (&lines, &each, end), &env, kinds, start);
         let out_of_memory = killed(by_name);
+        let thrashed = thrashed(by_name);
         Response {
             fields,
             elapsed,
             effects: arrived.effects,
             matched: arrived.matched,
             out_of_memory,
+            thrashed,
             start,
             events: arrived.events,
             infra: Some(step),
@@ -6271,10 +6428,15 @@ impl Spec {
         } else {
             None
         };
-        let limit = rule
+        let bound_before = rule
             .filter(|r| !r.within_reads_response)
             .and_then(|r| r.within.as_ref())
-            .and_then(|d| positive(d, &env).ok())
+            .and_then(|d| positive(d, &env).ok());
+        // While request times are recorded, bounds are measured, not enforced, apart from an opening's,
+        // which is how long the framework waits for it (ADR 0034).
+        let opens = action.request.as_ref().is_some_and(|r| r.opens);
+        let limit = bound_before
+            .filter(|_| opens || !pbt_runtime::request_times::enabled())
             .unwrap_or(IO_TIMEOUT);
 
         let port = action
@@ -6287,6 +6449,7 @@ impl Spec {
             infra,
             ..
         } = ports;
+        let cpu_before = cpu_usage(by_name, port);
         let mut start = Instant::now();
         let fields = match (&action.request, &action.close) {
             (_, Some(h)) if action.disconnects => {
@@ -6360,6 +6523,7 @@ impl Spec {
             (None, None) => unreachable!("an action with a request or a `close`"),
         };
         let elapsed = start.elapsed();
+        let cpu_response = cpu_usage(by_name, port);
         // The services may still be at work between themselves (ADR 0041).
         wait_until_quiet(by_name, Instant::now() + IO_TIMEOUT);
 
@@ -6385,7 +6549,24 @@ impl Spec {
         let (each, end) = deadlines(&defs, &lines, &env, start);
         let kinds = rule.map_or(&[][..], |r| &r.bindings);
         let arrived = await_step(by_name, sessions, (&lines, &each, end), &env, kinds, start);
+        if pbt_runtime::request_times::enabled() {
+            let cpu_step = cpu_usage(by_name, port);
+            record_request_time(RequestTime {
+                action,
+                call,
+                port,
+                rule: rule.and_then(|r| action.rules.iter().position(|x| std::ptr::eq(x, r))),
+                bound: bound_before,
+                fields: &fields,
+                elapsed,
+                cpu: [cpu_before, cpu_response, cpu_step],
+                effect_bounds: &each,
+                matched: &arrived.matched,
+                start,
+            });
+        }
         let out_of_memory = killed(by_name);
+        let thrashed = thrashed(by_name);
         // The service may use its dependencies in answering (ADR 0038).
         let infra = infra.as_ref().map(|infra| {
             self.infra_step(
@@ -6402,6 +6583,7 @@ impl Spec {
             effects: arrived.effects,
             matched: arrived.matched,
             out_of_memory,
+            thrashed,
             start,
             events: arrived.events,
             infra,

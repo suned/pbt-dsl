@@ -213,6 +213,7 @@ impl Spec {
             effects: None,
             matched: Vec::new(),
             out_of_memory: None,
+            thrashed: None,
             start: Instant::now(),
             events: Vec::new(),
             infra: None,

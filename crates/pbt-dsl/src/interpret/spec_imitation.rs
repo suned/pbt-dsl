@@ -188,7 +188,7 @@ impl SpecImitation {
         out
     }
 
-    /// For a search of the model, with no service running (ADR 0077): a value drawn with `c` from the
+    /// For a search of the model, with no service running (ADR 0078): a value drawn with `c` from the
     /// `random` definition of the argument that reads `value` back from `request`, which the imitation then
     /// holds, as a service that meets this specification would send. `None` when no argument reads it.
     pub(crate) fn draw_for(

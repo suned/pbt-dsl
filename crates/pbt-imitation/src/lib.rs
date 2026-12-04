@@ -636,7 +636,7 @@ pub trait Instance: Send + fmt::Debug {
     /// delivered it, now that the service is done with the step.
     fn results(&self, operation: &str, delivered: &Val) -> Vec<(String, Val)>;
 
-    /// For a search of a specification's model, with no service running (ADR 0077): changes the state as a
+    /// For a search of a specification's model, with no service running (ADR 0078): changes the state as a
     /// service would have that made observation `observation` on `resource`, with its head's slots and its
     /// fields by name as the specification's line gives them; a field the line leaves out is absent.
     /// Returns what the observation's head binds, as `perform` does, or `None` when the imitation cannot,
@@ -652,7 +652,7 @@ pub trait Instance: Send + fmt::Debug {
         None
     }
 
-    /// For a search of a specification's model (ADR 0077): changes the state as a service would have that
+    /// For a search of a specification's model (ADR 0078): changes the state as a service would have that
     /// was done with `delivered`, which `perform` of `operation` delivered, with the result fields the
     /// specification says it had; a field it leaves out is absent. `None` when the imitation cannot.
     fn apply_handled(

@@ -1,4 +1,4 @@
-# 0077. Check the specification's model for invariants it breaks
+# 0078. Check the specification's model for invariants it breaks
 
 - **Status:** Proposed
 - **Date:** 2026-12-03
