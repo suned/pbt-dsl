@@ -1,6 +1,6 @@
 # 0077. Report a missed time bound while the service thrashes at its memory limit as a resource violation
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-03
 - **Deciders:** project owner
 - **Related:** [0030](0030-resources-in-the-dsl.md),
