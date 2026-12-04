@@ -113,3 +113,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0074](0074-run-ci-on-github-s-x86-64-linux-runners-a-job-for-each-corpus-entry.md) | Run CI on GitHub's x86_64 Linux runners, a job for each corpus entry | Accepted |
 | [0075](0075-load-a-restored-firecracker-vms-memory-before-it-runs.md) | Load a restored Firecracker VM's memory before it runs | Accepted |
 | [0076](0076-restore-the-next-test-cases-vms-while-one-runs.md) | Restore the next test cases' VMs while one runs | Accepted |
+| [0077](0077-check-the-specification-s-model-for-invariants-it-breaks.md) | Check the specification's model for invariants it breaks | Proposed |

@@ -3,13 +3,21 @@
 //! each is then replayed against the services as the start of a test case, by steering the choices it
 //! draws, and goes on at random.
 //!
-//! The search runs the specification's actions on its state only: the rule that holds, one of its
-//! alternatives, a fresh value for everything the service or a dependency chooses (an `any` in the
-//! response, a `new` handle), or the value its condition says it equals, and the `afterwards` lines.
-//! Effects, invariants, readiness of deliveries and what dependencies described by a specification owe
-//! are left out: a delivery takes any member of the state it is drawn from. It draws at random and builds
-//! on sequences that applied a rule first, as a run does (ADR 0057), then shortens each rule's sequence by
-//! deleting steps while its last still applies the rule.
+//! The search runs the specification's actions on the model a run keeps, with its imitations of the
+//! dependencies, as a service that does what the specification says would: the rule that holds, one of its
+//! alternatives, a fresh value for everything the service chooses (an `any` in the response), or the value
+//! its condition says it equals, and the `afterwards` lines. What the rule's lines say the service does to
+//! an imitated dependency is applied to the imitation, and what an imitation delivers is delivered as in a
+//! run, routed between imitations first, and what a line says the service sends a dependency described by
+//! a specification is sent to its imitation, whose answer the rules read (ADR 0077). What such a dependency
+//! owes is left out. It draws at random and builds on sequences that applied a rule first, as a
+//! run does (ADR 0057), then shortens each rule's sequence by deleting steps while its last still applies
+//! the rule.
+//!
+//! The invariants are checked after every step of the search: one that the model breaks, with no service
+//! running, is a mistake in the specification (model checking). Its sequence is shortened by deleting steps
+//! while it still breaks the invariant. An invariant the model cannot evaluate, such as one comparing a
+//! value the service chose with a number, is not judged.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -20,9 +28,10 @@ use pbt_runtime::stateful::Rebuilt;
 
 use super::*;
 
-/// One step of a path: an action, the choices each of its arguments drew and the values they drew, and
-/// which of its rule's alternatives applied. `id` names the fresh values it makes, so that they keep their
-/// names when an earlier step is deleted.
+/// One step of a path: an action, the choices each of its arguments drew and the values they drew, which
+/// of its rule's alternatives applied, and the seed of what the imitations choose during it, with what a
+/// delivery delivered. `id` names the fresh values it makes, so that they keep their names when an earlier
+/// step is deleted.
 #[derive(Debug, Clone)]
 pub(crate) struct Step {
     id: usize,
@@ -30,6 +39,11 @@ pub(crate) struct Step {
     args: Vec<Vec<u64>>,
     values: Vec<Value>,
     alternative: usize,
+    seed: u64,
+    delivered: Option<Value>,
+    /// Whether the step's own operation was refused, such as a message SQS cannot carry: a run draws
+    /// other values then, so the search draws another step rather than stopping.
+    refused: std::cell::Cell<bool>,
 }
 
 /// A path to a rule, by its action and group.
@@ -37,6 +51,33 @@ pub(crate) struct Step {
 pub(crate) struct Plan {
     rule: (usize, usize),
     steps: Vec<Step>,
+}
+
+/// An invariant the model breaks: a sequence of actions after which the specification contradicts
+/// itself, found before any service runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelBreak {
+    /// The invariant, the condition it broke, and the state that condition read.
+    pub invariant: String,
+    pub expected: String,
+    pub observed: String,
+    /// The steps, each as its action and the values its arguments drew.
+    pub steps: Vec<String>,
+}
+
+impl std::fmt::Display for ModelBreak {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "in `{}`: the model breaks it, with no service running, after",
+            self.invariant
+        )?;
+        for (i, step) in self.steps.iter().enumerate() {
+            writeln!(f, "  {}. {step}", i + 1)?;
+        }
+        writeln!(f, "  expected: {}", self.expected)?;
+        write!(f, "  observed: {}", self.observed)
+    }
 }
 
 /// How many sequences the search draws at most, how long it may take, and how many steps a sequence has
@@ -58,6 +99,8 @@ pub(crate) struct Planning {
     /// The rules whose path was replayed, and those whose replayed path did not apply them.
     pub replayed: BTreeSet<(usize, usize)>,
     pub missed: BTreeSet<(usize, usize)>,
+    /// An invariant the search found the model breaks.
+    pub broken: Option<ModelBreak>,
     queue: VecDeque<Plan>,
     /// The plan being replayed, and the next of its steps.
     active: Option<(Plan, usize)>,
@@ -73,13 +116,16 @@ pub(crate) struct Planning {
     untimed: bool,
 }
 
-/// The model's state during the search.
-#[derive(Clone)]
-struct Abstract {
-    state: BTreeMap<String, Value>,
-    members: BTreeMap<String, Vec<Value>>,
-    drawn: Vec<Vec<Value>>,
-}
+/// An action a step applies, with its arguments, and for a delivery, what it takes, as its dependency
+/// names it.
+type Taken = (usize, Vec<(String, Value)>, Option<Val>);
+
+/// What the dependencies hold once routed at the start of a step, the routing, and the step's choices after
+/// routing.
+type Routed = (Vec<Box<dyn Instance>>, infra::Routing, Choices);
+
+/// The model's state during the search: the model a run keeps.
+type Abstract = Model;
 
 /// A value the service or a dependency chooses, unlike any other in the path.
 fn fresh(step: usize, k: usize) -> Value {
@@ -96,6 +142,18 @@ impl Spec {
             .untimed = true;
     }
 
+    /// Searches the model alone, with no service running, for a sequence of actions after which an
+    /// invariant does not hold: a mistake in the specification. It is the search a run makes before its
+    /// first test case.
+    pub fn check_model(&self, seed: u64) -> Option<ModelBreak> {
+        self.plan(seed);
+        self.planning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .broken
+            .clone()
+    }
+
     /// Searches the model for a path to each rule, with the run's seed, and queues the paths for replay,
     /// the deepest first.
     pub(super) fn plan(&self, seed: u64) {
@@ -105,15 +163,11 @@ impl Spec {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .untimed;
-        let model = self.init_model();
-        let initial = Abstract {
-            state: model.state.clone(),
-            members: model.members.clone(),
-            drawn: vec![Vec::new(); self.program.randoms.len()],
-        };
+        let initial = self.init_model();
         let mut found: BTreeMap<(usize, usize), Vec<Step>> = BTreeMap::new();
         let mut kept: Vec<Vec<Step>> = Vec::new();
         let mut unfollowed = BTreeSet::new();
+        let mut broken: Option<(Vec<Step>, usize)> = None;
         let mut ids = 0;
         let mut rng = Rng::new(seed ^ 0x006d_6f64_656c);
         for _ in 0..SEQUENCES {
@@ -125,24 +179,36 @@ impl Spec {
             if !kept.is_empty() && rng.up_to(1) == 1 {
                 let prefix = &kept[rng.up_to(kept.len() as u64 - 1) as usize];
                 for s in prefix {
-                    if self.model_step(&mut at, s).is_none() {
+                    let mut s = s.clone();
+                    // A step that fails leaves the model as it was part way through: start afresh.
+                    if self.model_step(&mut at, &mut s, None).is_none() {
+                        at = initial.clone();
+                        path.clear();
                         break;
                     }
-                    path.push(s.clone());
+                    path.push(s);
                 }
             }
             let mut new = false;
             for _ in 0..SEQUENCE_STEPS {
-                let Some(mut step) = self.random_step(&at, &mut rng, ids) else {
+                let Some((mut step, routed)) = self.random_step(&at, &mut rng, ids) else {
                     break;
                 };
                 ids += 1;
                 step.values = self.arg_values(&at, &step);
-                let Some(key) = self.model_step(&mut at, &step) else {
+                let Some(key) = self.model_step(&mut at, &mut step, routed) else {
+                    if step.refused.get() {
+                        continue;
+                    }
                     unfollowed.insert(step.action);
                     break;
                 };
                 path.push(step);
+                if broken.is_none()
+                    && let Some(inv) = self.broken_invariant(&at)
+                {
+                    broken = Some((path.clone(), inv));
+                }
                 if let std::collections::btree_map::Entry::Vacant(e) = found.entry(key) {
                     e.insert(path.clone());
                     new = true;
@@ -161,24 +227,146 @@ impl Spec {
             .collect();
         // The deepest first, so that the rules hardest to reach by chance are replayed first.
         plans.sort_by_key(|p| std::cmp::Reverse(p.steps.len()));
+        let broken = broken.map(|(path, inv)| self.model_break(&initial, &path, inv));
         let mut planning = self.planning.lock().unwrap_or_else(|e| e.into_inner());
+        planning.broken = broken;
         planning.found = found.into_keys().collect();
         planning.unfollowed = unfollowed;
         planning.queue = plans.into();
         planning.searched = Some(start.elapsed());
     }
 
-    /// A step drawn at random among the actions that are ready in the model.
-    fn random_step(&self, at: &Abstract, rng: &mut Rng, id: usize) -> Option<Step> {
+    /// The first invariant, by its index, that does not hold at `at`. A condition the model cannot
+    /// evaluate is not judged.
+    fn broken_invariant(&self, at: &Abstract) -> Option<usize> {
+        let env = Env {
+            args: &[],
+            bindings: &[],
+            state: &at.state,
+            defs: &self.program.randoms,
+            members: Some(&at.members),
+        };
+        self.program.invariants.iter().position(|inv| {
+            inv.conditions
+                .iter()
+                .any(|c| matches!(truth(c, &env), Ok(false)))
+        })
+    }
+
+    /// `path`, which breaks invariant `inv`, shortened to the fewest steps that still break it, and shown.
+    fn model_break(&self, initial: &Abstract, path: &[Step], inv: usize) -> ModelBreak {
+        // The sequence breaks `inv` once it has run, or at an earlier step.
+        let breaks = |steps: &mut [Step]| {
+            let mut at = initial.clone();
+            for s in steps.iter_mut() {
+                self.repair(&at, s);
+                if self.model_step(&mut at, s, None).is_none() {
+                    return false;
+                }
+                if self.broken_invariant(&at) == Some(inv) {
+                    return true;
+                }
+            }
+            false
+        };
+        let mut best = path.to_vec();
+        loop {
+            let mut shorter = false;
+            for i in (0..best.len()).rev() {
+                let mut candidate = best.clone();
+                candidate.remove(i);
+                if breaks(&mut candidate) {
+                    best = candidate;
+                    shorter = true;
+                }
+            }
+            if !shorter {
+                break;
+            }
+        }
+        let mut at = initial.clone();
+        let mut steps = Vec::new();
+        let mut last = 0;
+        for s in &mut best {
+            last = s.action;
+            self.repair(&at, s);
+            let values = self.arg_values(&at, s);
+            self.model_step(&mut at, s, None);
+            let action = &self.program.actions[s.action].name;
+            let mut shown = action.clone();
+            for v in values {
+                shown.push_str(&format!(" {v}"));
+            }
+            steps.push(shown);
+            if self.broken_invariant(&at) == Some(inv) {
+                break;
+            }
+        }
+        let def = &self.program.invariants[inv];
+        let env = Env {
+            args: &[],
+            bindings: &[],
+            state: &at.state,
+            defs: &self.program.randoms,
+            members: Some(&at.members),
+        };
+        let cond = def
+            .conditions
+            .iter()
+            .find(|c| matches!(truth(c, &env), Ok(false)))
+            .expect("the invariant is broken");
+        ModelBreak {
+            invariant: def.name.clone(),
+            expected: crate::format::expr(cond),
+            observed: format!(
+                "after `{}`, {}",
+                self.program.actions[last].name,
+                read(cond, &at.state)
+            ),
+            steps,
+        }
+    }
+
+    /// A step drawn at random among the actions that are ready in the model: an action that a dependency
+    /// delivers to, when the dependency has something to deliver once what it holds for others is routed.
+    fn random_step(
+        &self,
+        at: &Abstract,
+        rng: &mut Rng,
+        id: usize,
+    ) -> Option<(Step, Option<Routed>)> {
         let defs = &self.program.randoms;
         let sources = random::Sources {
             earlier: &at.drawn,
             members: &at.members,
             defs,
         };
+        // Not drawn from `rng`, so that what the search draws is as it was before the imitations were in
+        // the model, for a specification without dependencies.
+        let seed = step_seed(id);
+        let Value::Time(now) = at.state[NOW] else {
+            unreachable!("checked: `now` is a time")
+        };
+        let routed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut c = Choices::random(seed);
+            let (infra, routing, _) = self.routed(at, &mut c, now);
+            (infra, routing, c)
+        }))
+        .ok();
         let ready: Vec<usize> = (0..self.program.actions.len())
             .filter(|&i| {
-                self.program.actions[i]
+                let action = &self.program.actions[i];
+                if let Some(op) = action.operation.as_ref().filter(|op| op.delivers.is_some()) {
+                    let Some((infra, routing, _)) = &routed else {
+                        return false;
+                    };
+                    return match self.function_target(op) {
+                        Some(f) => routing.queues[f].ready(now),
+                        None => infra[self.dependency_index(&op.dependency)]
+                            .ready(&op.operation, &op.resource),
+                    };
+                }
+                action
                     .params
                     .iter()
                     .all(|(_, r)| random::ready(&defs[*r].alts, &sources))
@@ -188,34 +376,55 @@ impl Spec {
             return None;
         }
         let action = ready[rng.up_to(ready.len() as u64 - 1) as usize];
+        // What a delivery takes is what its dependency delivers, not drawn.
+        let delivers = self.program.actions[action]
+            .operation
+            .as_ref()
+            .is_some_and(|op| op.delivers.is_some());
         let args = self.program.actions[action]
             .params
             .iter()
+            .filter(|_| !delivers)
             .map(|(_, r)| {
                 let mut c = Choices::random(rng.next_u64());
                 random::draw(&defs[*r].alts, &sources, &mut c);
                 c.into_record().drawn
             })
             .collect();
-        Some(Step {
-            id,
-            action,
-            args,
-            values: Vec::new(),
-            alternative: rng.up_to(63) as usize,
-        })
+        Some((
+            Step {
+                id,
+                action,
+                args,
+                values: Vec::new(),
+                alternative: rng.up_to(63) as usize,
+                seed,
+                delivered: None,
+                refused: std::cell::Cell::new(false),
+            },
+            routed,
+        ))
     }
 
-    /// Runs `step` on the model. Returns the rule it applied, or
-    /// `None` when it cannot run there, or the model cannot follow it: then the path stops there.
-    fn model_step(&self, at: &mut Abstract, step: &Step) -> Option<(usize, usize)> {
-        let mut next = at.clone();
-        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.try_model_step(&mut next, step, step.id)
+    /// Runs `step` on the model, and notes what it delivered. Returns the rule it applied, or `None` when it
+    /// cannot run there, or the model cannot follow it: then the path stops there.
+    ///
+    /// The step changes the model where it is: when it fails, the model is left part way through, and the
+    /// caller drops it, unless the step's own operation was refused, which happens before any change.
+    /// `routed` is what the dependencies hold once routed for the step, with the choices after routing,
+    /// when the step was drawn on this model.
+    fn model_step(
+        &self,
+        at: &mut Abstract,
+        step: &mut Step,
+        routed: Option<Routed>,
+    ) -> Option<(usize, usize)> {
+        let (applied, delivered) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.try_model_step(at, &*step, step.id, routed)
         }))
         .ok()
         .flatten()?;
-        *at = next;
+        step.delivered = delivered;
         Some(applied)
     }
 
@@ -224,11 +433,85 @@ impl Spec {
         at: &mut Abstract,
         step: &Step,
         position: usize,
-    ) -> Option<(usize, usize)> {
+        routed: Option<Routed>,
+    ) -> Option<((usize, usize), Option<Value>)> {
         let defs = &self.program.randoms;
         let action = &self.program.actions[step.action];
-        let mut args = Vec::new();
-        {
+        let Value::Time(now) = at.state[NOW] else {
+            unreachable!("checked: `now` is a time")
+        };
+        // What the dependencies hold for others reaches it first, as at the start of a step in a run
+        // (ADR 0047).
+        let (mut infra, mut routing, mut c) = routed.unwrap_or_else(|| {
+            let mut c = Choices::random(step.seed);
+            let (infra, routing, _) = self.routed(at, &mut c, now);
+            (infra, routing, c)
+        });
+        // What earlier `eventually` lines said the service does, it may do by now (ADR 0052). The model
+        // itself changes only once the step's own operation is done.
+        let mut later = Vec::new();
+        for (d, observation, resource, values) in at.deferred.clone() {
+            if c.draw(1) == 1 {
+                later.push((d, observation, resource, values));
+                continue;
+            }
+            let mut chooser = Recording {
+                c: &mut c,
+                drawn: Vec::new(),
+                departures: Vec::new(),
+            };
+            infra[d].apply_observed(now, &observation, &resource, &values, &mut chooser)?;
+        }
+        // The actions the step applies, with their arguments, and for a delivery, what each takes, as its
+        // dependency names it.
+        let mut taken: Vec<Taken> = Vec::new();
+        // For a request the specification sends a dependency described by a specification, the fields of
+        // its imitation's answer.
+        let mut answer = None;
+        let mut delivered = None;
+        let mut function_event = None;
+        let mut put = Vec::new();
+        let delivering = action.operation.as_ref().filter(|op| op.delivers.is_some());
+        if let Some(op) = delivering {
+            let d = self.dependency_index(&op.dependency);
+            let function = self.function_target(op);
+            let ready = match function {
+                Some(f) => routing.queues[f].ready(now),
+                None => infra[d].ready(&op.operation, &op.resource),
+            };
+            if !ready {
+                return None;
+            }
+            // What is delivered, and to which actions, as a run draws it (ADR 0038, 0062).
+            let call = self.delivery(at, &infra, &routing, step.action, &mut c, now);
+            let delivery = call.delivery.clone()?;
+            let mut replay = Replay {
+                choices: &delivery.choices,
+                at: 0,
+            };
+            let locals: Vec<Val> = match function {
+                Some(f) => {
+                    let (i, _) = routing.queues.get_mut(f)?.deliver(now, &mut replay);
+                    function_event = Some((f.to_string(), i));
+                    vec![Val::Null]
+                }
+                None => {
+                    infra[d]
+                        .perform(now, &op.operation, &op.resource, &[], &mut replay)
+                        .ok()?
+                        .delivered
+                }
+            };
+            let calls: Vec<&Call> = std::iter::once(&call).chain(&delivery.more).collect();
+            if calls.iter().any(|c| c.untaken) || calls.len() != locals.len() {
+                return None;
+            }
+            delivered = call.delivered.clone();
+            for (call, local) in calls.into_iter().zip(locals) {
+                taken.push((call.index, call.args.clone(), Some(local)));
+            }
+        } else {
+            let mut args = Vec::new();
             let sources = random::Sources {
                 earlier: &at.drawn,
                 members: &at.members,
@@ -241,37 +524,168 @@ impl Spec {
                 let mut c = Choices::replay(choices);
                 args.push((name.clone(), random::draw(&defs[*r].alts, &sources, &mut c)));
             }
-        }
-        let mut k = 0;
-        let mut chosen = |name: &str, args: &mut Vec<(String, Value)>| {
-            args.push((name.to_string(), fresh(position, k)));
-            k += 1;
-        };
-        if let Some(op) = &action.operation {
-            for b in &op.binds {
-                chosen(b, &mut args);
+            // The specification's own `do` line on a dependency (ADR 0038).
+            if let Some(op) = &action.operation {
+                let no_state = self.outputs_state();
+                let env = Env {
+                    args: &args,
+                    bindings: &[],
+                    state: &no_state,
+                    defs,
+                    members: None,
+                };
+                let values = op
+                    .args
+                    .iter()
+                    .map(|(n, e)| eval(e, &env).ok().map(|v| (n.clone(), to_val(&v))))
+                    .collect::<Option<Vec<_>>>()?;
+                let d = self.dependency_index(&op.dependency);
+                let mut chooser = Recording {
+                    c: &mut c,
+                    drawn: Vec::new(),
+                    departures: Vec::new(),
+                };
+                let performed =
+                    match infra[d].perform(now, &op.operation, &op.resource, &values, &mut chooser)
+                    {
+                        Ok(p) => p,
+                        Err(Refusal::Refused(_)) => {
+                            step.refused.set(true);
+                            return None;
+                        }
+                        Err(Refusal::Mistake(_)) => return None,
+                    };
+                for (n, v) in op.binds.iter().zip(&performed.binds) {
+                    let v = self.val_of(&routing, d, v);
+                    put.push((n.clone(), v.clone()));
+                    args.push((n.clone(), v));
+                }
+                // What it answers at once, such as a sign-in's tokens, is the step's response (ADR 0049).
+                if !performed.results.is_empty() {
+                    let handle = self.handle_word(d);
+                    answer = Some(
+                        performed
+                            .results
+                            .iter()
+                            .map(|(n, v)| (n.clone(), from_val(v, handle)))
+                            .collect(),
+                    );
+                }
             }
-            if let Some(d) = &op.delivers {
-                for b in d.handle.iter().chain(&d.binds) {
-                    if !args.iter().any(|(n, _)| n == b) {
-                        chosen(b, &mut args);
+            if let Some(req) = &action.request {
+                answer = self.model_request(at, &mut infra, req, &args, now, &mut c)?;
+            }
+            taken.push((step.action, args, None));
+        }
+        at.deferred = later;
+        let mut k = 0;
+        let mut first = None;
+        let mut handled = Vec::new();
+        for (index, args, local) in taken {
+            let (group, results) = self.apply_taken(
+                at,
+                &mut infra,
+                &routing,
+                index,
+                args,
+                answer.as_deref(),
+                step,
+                position,
+                &mut k,
+                &mut c,
+            )?;
+            first.get_or_insert((index, group));
+            handled.push((local, results));
+        }
+        // What the service was done with, as the rules say it was (ADR 0077).
+        if let Some(op) = delivering {
+            let d = self.dependency_index(&op.dependency);
+            for (local, results) in handled {
+                let results: Vec<(String, Val)> = results
+                    .iter()
+                    .map(|(n, v)| (n.clone(), to_val(v)))
+                    .collect();
+                match &function_event {
+                    Some((f, i)) => {
+                        let ok = !results
+                            .iter()
+                            .any(|(n, v)| n == "succeeded" && *v == Val::Bool(false));
+                        routing.queues.get_mut(f)?.complete(*i, ok, "", now);
+                    }
+                    None => {
+                        infra[d].apply_handled(now, &op.operation, local.as_ref()?, &results)?
                     }
                 }
             }
         }
-        // What a dependency answered the service during the step, which the rules may read, only the run
-        // knows (ADR 0031): any of the rules may hold, as the dependency may answer either way.
+        at.infra = infra;
+        at.routing = routing;
+        // What the service was done with changed the dependencies after the rule read them.
+        if delivering.is_some() {
+            let mut state = std::mem::take(&mut at.state);
+            self.read_infra(&at.infra, &mut state);
+            at.state = state;
+        }
+        self.record_puts(at, &action.name, &put);
+        at.step += 1;
+        Some((first?, delivered))
+    }
+
+    /// Applies action `index` with `args` to the model: the rule that holds, one of its alternatives, what
+    /// its lines say the service does to the imitated dependencies, applied to them, and its `afterwards`
+    /// lines. Returns the rule's group and the fields of its response.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_taken(
+        &self,
+        at: &mut Abstract,
+        infra: &mut [Box<dyn Instance>],
+        routing: &infra::Routing,
+        index: usize,
+        args: Vec<(String, Value)>,
+        answer: Option<&[(String, Value)]>,
+        step: &Step,
+        position: usize,
+        k: &mut usize,
+        c: &mut Choices,
+    ) -> Option<(usize, Vec<(String, Value)>)> {
+        let defs = &self.program.randoms;
+        let action = &self.program.actions[index];
+        let Value::Time(now) = at.state[NOW] else {
+            unreachable!("checked: `now` is a time")
+        };
+        // The action's calls to dependencies described by a specification are sent to their imitations, and
+        // what they answer is what the rules read (ADR 0031).
+        let mut answered: Vec<(String, Value)> = Vec::new();
+        for def in action.effects.iter().filter(|d| is_call(d)) {
+            self.model_call(at, infra, def, &args, &mut answered, position, k, now, c)?;
+        }
+        let answers_known = action
+            .call_bindings
+            .iter()
+            .all(|n| answered.iter().any(|(m, _)| m == n));
         let mut alternative = step.alternative;
-        let first = if action.call_bindings.is_empty() {
+        let first = if answers_known {
+            // What the calls changed is read; without calls, the model holds what the dependencies do.
+            let read;
+            let state = if answered.is_empty() {
+                &at.state
+            } else {
+                let mut state = at.state.clone();
+                self.read_infra(infra, &mut state);
+                read = state;
+                &read
+            };
             let env = Env {
                 args: &args,
-                bindings: &[],
-                state: &at.state,
+                bindings: &answered,
+                state,
                 defs,
                 members: Some(&at.members),
             };
             rule(action, &env).ok()?
         } else {
+            // What a dependency answered during the step that no line here sends, any rule may read, as it
+            // may answer either way.
             let mut groups: Vec<&check::Rule> = Vec::new();
             for r in &action.rules {
                 if groups.last().is_none_or(|g| g.group != r.group) {
@@ -287,25 +701,251 @@ impl Spec {
             .iter()
             .filter(|r| r.group == first.group)
             .collect();
-        let r = group[alternative % group.len()];
-        let mut bindings: Vec<(String, Value)> = action
-            .call_bindings
+        // The alternative the step drew, or the next whose lines the dependencies' answers meet, as a run
+        // tells them apart by what it observed (ADR 0031).
+        // Every attempt draws the same choices, so that a dependency answers it as it would the others.
+        let seed = c.draw(u64::MAX);
+        for attempt in 0..group.len() {
+            let r = group[(alternative + attempt) % group.len()];
+            let mut c = Choices::random(seed);
+            let c = &mut c;
+            // The last is tried on the model itself, which the step's caller drops if it fails.
+            if attempt + 1 == group.len() {
+                let fields = self.apply_rule(
+                    at,
+                    infra,
+                    routing,
+                    index,
+                    r,
+                    &args,
+                    &answered,
+                    answer,
+                    answers_known.then_some(first.group),
+                    position,
+                    k,
+                    c,
+                )?;
+                return Some((first.group, fields));
+            }
+            let mut tried = at.clone();
+            let mut tried_infra = infra.to_vec();
+            let mut tried_k = *k;
+            if let Some(fields) = self.apply_rule(
+                &mut tried,
+                &mut tried_infra,
+                routing,
+                index,
+                r,
+                &args,
+                &answered,
+                answer,
+                answers_known.then_some(first.group),
+                position,
+                &mut tried_k,
+                c,
+            ) {
+                *at = tried;
+                infra.clone_from_slice(&tried_infra);
+                *k = tried_k;
+                return Some((first.group, fields));
+            }
+        }
+        None
+    }
+
+    /// Applies alternative `r` of action `index`'s rule: its calls, what its lines say the service does to
+    /// the imitated dependencies, and its `afterwards` lines. With `group`, the rule must still hold once
+    /// the step's lines have changed what the dependencies hold. Returns the fields of its response.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_rule(
+        &self,
+        at: &mut Abstract,
+        infra: &mut [Box<dyn Instance>],
+        routing: &infra::Routing,
+        index: usize,
+        r: &check::Rule,
+        args: &[(String, Value)],
+        answered: &[(String, Value)],
+        answer: Option<&[(String, Value)]>,
+        group: Option<usize>,
+        position: usize,
+        k: &mut usize,
+        c: &mut Choices,
+    ) -> Option<Vec<(String, Value)>> {
+        let defs = &self.program.randoms;
+        let action = &self.program.actions[index];
+        let Value::Time(now) = at.state[NOW] else {
+            unreachable!("checked: `now` is a time")
+        };
+        let args = args.to_vec();
+        let mut bindings = answered.to_vec();
+        for (i, name) in action.call_bindings.iter().enumerate() {
+            if !bindings.iter().any(|(n, _)| n == name) {
+                bindings.push((name.clone(), fresh(position, 1000 + i)));
+            }
+        }
+        for def in r.effects.iter().filter(|d| is_call(d)) {
+            self.model_call(at, infra, def, &args, &mut bindings, position, k, now, c)?;
+        }
+        let mut fields = Vec::new();
+        for (name, pattern) in &r.fields {
+            // What a dependency's imitation answered must meet the pattern, which binds from it.
+            if let Some(answer) = answer {
+                let actual = answer
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map_or(Value::Null, |(_, v)| v.clone());
+                let env = Env {
+                    args: &args,
+                    bindings: &bindings,
+                    state: &at.state,
+                    defs,
+                    members: Some(&at.members),
+                };
+                let mut bound = Vec::new();
+                if !field_matches(pattern, &actual, &env, &r.bindings, &mut bound).ok()? {
+                    return None;
+                }
+                bindings.extend(bound);
+                fields.push((name.clone(), actual));
+                continue;
+            }
+            let v = self.model_value(pattern, at, &args, &mut bindings, None, position, k);
+            fields.push((name.clone(), v.unwrap_or(Value::Null)));
+        }
+        // What the service does to the imitated dependencies, as the rule's lines and the action's say, done
+        // to the imitations (ADR 0077).
+        let defs_of: Vec<&EffectDef> = r
+            .effects
             .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), fresh(position, 1000 + i)))
+            .chain(&action.effects)
+            .filter(|d| matches!(d.kind, EffectDefKind::Dependency { .. }))
             .collect();
-        for (_, pattern) in &r.fields {
-            self.model_pattern(pattern, at, &args, &mut bindings, position, &mut k);
+        let lines = {
+            let env = Env {
+                args: &args,
+                bindings: &bindings,
+                state: &at.state,
+                defs,
+                members: Some(&at.members),
+            };
+            expand(&defs_of, &env).ok()?
+        };
+        for line in &lines {
+            let EffectDefKind::Dependency {
+                dependency,
+                observation,
+                resource,
+                fields: line_fields,
+                binds,
+            } = &line.def.kind
+            else {
+                unreachable!("a line about a dependency")
+            };
+            let mut seen = bindings.clone();
+            seen.extend(line.each.iter().cloned());
+            let mut values = Vec::new();
+            for (n, e) in line_fields {
+                let v = self.model_value(
+                    e,
+                    at,
+                    &args,
+                    &mut seen,
+                    line.def.where_.as_ref(),
+                    position,
+                    k,
+                )?;
+                values.push((n.clone(), to_val(&v)));
+            }
+            let d = self.dependency_index(dependency);
+            // A value of a field that is text on the wire, such as a message group, is its text.
+            if let Some(o) = crate::imitation::imitation(&self.program.dependencies[d].imitation)
+                .and_then(|i| {
+                    i.declaration()
+                        .observations
+                        .iter()
+                        .find(|o| o.name == observation)
+                })
+            {
+                for (n, v) in &mut values {
+                    let text = o
+                        .fields
+                        .iter()
+                        .any(|f| f.name == n && f.ty == pbt_imitation::Type::Text);
+                    if let (true, Val::Int(i)) = (text, &*v) {
+                        *v = Val::Text(i.to_string());
+                    }
+                }
+            }
+            // An `eventually` line may be met at a later step (ADR 0052), unless the rule reads what it makes.
+            if line.def.eventually && binds.is_empty() {
+                at.deferred
+                    .push((d, observation.clone(), resource.clone()?, values));
+                continue;
+            }
+            let mut chooser = Recording {
+                c: &mut *c,
+                drawn: Vec::new(),
+                departures: Vec::new(),
+            };
+            let performed = infra[d].apply_observed(
+                now,
+                observation,
+                resource.as_ref()?,
+                &values,
+                &mut chooser,
+            )?;
+            for ((_, name), v) in binds.iter().zip(&performed.binds) {
+                seen.push((name.clone(), self.val_of(routing, d, v)));
+            }
+            bindings = seen
+                .into_iter()
+                .filter(|(n, _)| !line.each.iter().any(|(m, _)| m == n))
+                .collect();
         }
         for (name, _) in &r.bindings {
             if !bindings.iter().any(|(n, _)| n == name) {
-                bindings.push((name.clone(), fresh(position, k)));
-                k += 1;
+                bindings.push((name.clone(), fresh(position, *k)));
+                *k += 1;
             }
         }
         for p in &r.picks {
-            bindings.push((p.name.clone(), fresh(position, k)));
-            k += 1;
+            bindings.push((p.name.clone(), fresh(position, *k)));
+            *k += 1;
+        }
+        // The rules read what the dependencies hold once the service is done with the step (ADR 0038), so
+        // the rule must still hold then: one whose condition its own lines change is not followed.
+        let mut state = std::mem::take(&mut at.state);
+        self.read_infra(infra, &mut state);
+        at.state = state;
+        // And so does what the response says, such as a message deleted once its sends are in a queue.
+        if answer.is_none() {
+            let env = Env {
+                args: &args,
+                bindings: &bindings,
+                state: &at.state,
+                defs,
+                members: Some(&at.members),
+            };
+            for ((_, pattern), (_, value)) in r.fields.iter().zip(&mut fields) {
+                if !binds_any_in(pattern)
+                    && let Ok(v) = eval(pattern, &env)
+                {
+                    *value = v;
+                }
+            }
+        }
+        if let Some(group) = group {
+            let env = Env {
+                args: &args,
+                bindings: answered,
+                state: &at.state,
+                defs,
+                members: Some(&at.members),
+            };
+            if rule(action, &env).ok()?.group != group {
+                return None;
+            }
         }
         let env = Env {
             args: &args,
@@ -326,31 +966,269 @@ impl Spec {
                 at.drawn[*r].push(value.clone());
             }
         }
-        Some((step.action, first.group))
+        Some(fields)
     }
 
-    /// Binds the names of a response pattern's `any`s: to what its condition says it equals, or to a fresh
-    /// value.
-    fn model_pattern(
+    /// Sends the request a call line says the service sends, as a service that meets the line sends it, to
+    /// the imitation of the dependency described by a specification, with the step's choices lent to it as
+    /// in a run, and binds what the line's `answered with` patterns read of the answer. `None` when the model
+    /// cannot: the imitation does not answer, or the answer does not meet the patterns.
+    #[allow(clippy::too_many_arguments)]
+    fn model_call(
+        &self,
+        at: &Abstract,
+        infra: &mut [Box<dyn Instance>],
+        def: &EffectDef,
+        args: &[(String, Value)],
+        bindings: &mut Vec<(String, Value)>,
+        position: usize,
+        k: &mut usize,
+        now: i64,
+        c: &mut Choices,
+    ) -> Option<()> {
+        let EffectDefKind::Call {
+            dependency,
+            entry,
+            method,
+            path,
+            headers,
+            body,
+            answered,
+        } = &def.kind
+        else {
+            return None;
+        };
+        if def.each.is_some() {
+            return None;
+        }
+        let line = def.where_.as_ref();
+        let before = bindings.len();
+        let mut parts = Vec::new();
+        for part in &path.parts {
+            parts.push(match part {
+                StrPart::Lit(t) => Value::Text(t.clone()),
+                StrPart::Interp(e) => self.model_value(e, at, args, bindings, line, position, k)?,
+            });
+        }
+        let mut headers = match headers {
+            Some(h) => Some(self.model_value(h, at, args, bindings, line, position, k)?),
+            None => None,
+        };
+        let mut body = match body {
+            Some(b) => Some(self.model_value(b, at, args, bindings, line, position, k)?),
+            None => None,
+        };
+        let d = self.dependency_index(dependency);
+        let request = |parts: &[Value], headers: &Option<Value>, body: &Option<Value>| {
+            Some(pbt_imitation::Request {
+                method: method.clone(),
+                path: parts.iter().map(Value::to_text).collect(),
+                headers: match headers {
+                    Some(Value::Object(o)) => {
+                        o.iter().map(|(n, v)| (n.clone(), v.to_text())).collect()
+                    }
+                    Some(_) => return None,
+                    None => Vec::new(),
+                },
+                body: match body {
+                    Some(Value::Text(t)) => t.clone().into_bytes(),
+                    Some(v) => serde_json::to_vec(&v.to_json()).ok()?,
+                    None => Vec::new(),
+                },
+                secure: false,
+                entry: Some(entry.clone()),
+                client: pbt_imitation::Client::Service,
+            })
+        };
+        // A value the service chooses that the dependency reads back as an argument is one the dependency's
+        // specification holds, as a service that meets both sends; and it still meets the line's
+        // conditions.
+        let conditions = any_conditions(def);
+        let fresh_here: Vec<(String, Value)> = bindings[before..]
+            .iter()
+            .filter(|(_, v)| matches!(v, Value::Text(t) if t.starts_with('~')))
+            .cloned()
+            .collect();
+        for (name, placeholder) in fresh_here {
+            let Some(imitation) = spec_imitation(&*infra[d]) else {
+                break;
+            };
+            let built = request(&parts, &headers, &body)?;
+            let condition = conditions
+                .iter()
+                .find(|(n, _)| *n == name)
+                .and_then(|(_, c)| *c);
+            for _ in 0..PICK_ATTEMPTS {
+                let Some(v) = imitation.draw_for(&built, &placeholder, c) else {
+                    break;
+                };
+                let mut with = bindings.clone();
+                for b in &mut with {
+                    b.1 = substitute(&b.1, &placeholder, &v);
+                }
+                let holds = condition.is_none_or(|cond| {
+                    let env = Env {
+                        args,
+                        bindings: &with,
+                        state: &at.state,
+                        defs: &self.program.randoms,
+                        members: Some(&at.members),
+                    };
+                    matches!(truth(cond, &env), Ok(true))
+                });
+                if holds {
+                    *bindings = with;
+                    for p in &mut parts {
+                        *p = substitute(p, &placeholder, &v);
+                    }
+                    headers = headers.map(|h| substitute(&h, &placeholder, &v));
+                    body = body.map(|b| substitute(&b, &placeholder, &v));
+                    break;
+                }
+            }
+        }
+        let request = request(&parts, &headers, &body)?;
+        let answer = self.send_imitated(infra, d, &request, now, c)?;
+        let env = Env {
+            args,
+            bindings,
+            state: &at.state,
+            defs: &self.program.randoms,
+            members: Some(&at.members),
+        };
+        let mut bound = Vec::new();
+        for (name, pattern) in answered {
+            let actual = answer
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())?;
+            if !field_matches(pattern, &actual, &env, &[], &mut bound).ok()? {
+                return None;
+            }
+        }
+        bindings.extend(bound);
+        Some(())
+    }
+
+    /// Sends `request` to dependency `d`, described by a specification, with the step's choices lent to its
+    /// imitation as in a run: the answer's `status`, `headers` and `body`, or `None` when it does not answer.
+    fn send_imitated(
+        &self,
+        infra: &mut [Box<dyn Instance>],
+        d: usize,
+        request: &pbt_imitation::Request,
+        now: i64,
+        c: &mut Choices,
+    ) -> Option<Vec<(String, Value)>> {
+        let live = std::sync::Arc::clone(&self.program.dependencies[d].spec.as_ref()?.live);
+        *live.lock().expect("choices") = Some(std::mem::replace(c, Choices::replay(&[])));
+        let handled = infra[d].handle(now, 0, "", request, &mut pbt_imitation::WellBehaved);
+        if let Some(back) = live.lock().expect("choices").take() {
+            *c = back;
+        }
+        // What it noted of the request is the run's to check; the model needs only its state.
+        infra[d].observations();
+        let pbt_imitation::Handled::Answer { answer, .. } = handled else {
+            return None;
+        };
+        let body = String::from_utf8_lossy(&answer.body).into_owned();
+        let body = serde_json::from_str::<Json>(&body)
+            .map(|j| from_json(&j))
+            .unwrap_or(Value::Text(body));
+        Some(vec![
+            ("status".to_string(), Value::Num(i64::from(answer.status))),
+            ("headers".to_string(), header_values(&answer.headers)),
+            ("body".to_string(), body),
+        ])
+    }
+
+    /// For a request line to a dependency described by a specification, sends the request to its
+    /// imitation, as a run does (ADR 0031): `Some` of the answer's fields, `Some(None)` for a request to a
+    /// service, and `None` when the model cannot send it.
+    #[allow(clippy::option_option)]
+    fn model_request(
+        &self,
+        at: &Abstract,
+        infra: &mut [Box<dyn Instance>],
+        req: &check::RequestDef,
+        args: &[(String, Value)],
+        now: i64,
+        c: &mut Choices,
+    ) -> Option<Option<Vec<(String, Value)>>> {
+        let Some(d) = self
+            .program
+            .dependencies
+            .iter()
+            .position(|d| d.spec.is_some() && d.name == service_of(&req.port))
+        else {
+            return Some(None);
+        };
+        if req.protocol != "http" {
+            return None;
+        }
+        let env = Env {
+            args,
+            bindings: &[],
+            state: &at.state,
+            defs: &self.program.randoms,
+            members: Some(&at.members),
+        };
+        let mut request = pbt_imitation::Request {
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            secure: false,
+            entry: req.port.split_once('.').map(|(_, p)| p.to_string()),
+            client: pbt_imitation::Client::Specification,
+        };
+        for (name, arg) in request_args(req, &env).ok()? {
+            match (name.as_str(), arg) {
+                ("METHOD", protocol::Arg::Word(m)) => request.method = m,
+                ("path", protocol::Arg::Text(p)) => request.path = p,
+                ("headers", protocol::Arg::Headers(h)) => request.headers.extend(h),
+                ("body", protocol::Arg::Text(t)) => request.body = t.into_bytes(),
+                ("body", protocol::Arg::Json(j)) => {
+                    request.body = j.to_string().into_bytes();
+                    request
+                        .headers
+                        .push(("Content-Type".into(), "application/json".into()));
+                }
+                _ => return None,
+            }
+        }
+        Some(Some(self.send_imitated(infra, d, &request, now, c)?))
+    }
+
+    /// The value of a pattern, as a service that meets it gives it: each `any` the value its condition says
+    /// it equals, or a fresh value, which `bindings` then names. `line` is the condition of the line the
+    /// pattern stands in. `None` when the model cannot evaluate it.
+    #[allow(clippy::too_many_arguments)]
+    fn model_value(
         &self,
         e: &Expr,
         at: &Abstract,
         args: &[(String, Value)],
         bindings: &mut Vec<(String, Value)>,
+        line: Option<&Expr>,
         position: usize,
         k: &mut usize,
-    ) {
+    ) -> Option<Value> {
+        let env = |bindings: &[(String, Value)]| -> Option<Value> {
+            let env = Env {
+                args,
+                bindings,
+                state: &at.state,
+                defs: &self.program.randoms,
+                members: Some(&at.members),
+            };
+            eval(e, &env).ok()
+        };
         match &e.kind {
             ExprKind::Any(id, condition) => {
-                let equal = condition.as_deref().and_then(|c| match &c.kind {
-                    ExprKind::Binary(BinOp::Eq, l, r) => match (&l.kind, &r.kind) {
-                        (ExprKind::Name(n), _) if *n == id.name => Some(r),
-                        (_, ExprKind::Name(n)) if *n == id.name => Some(l),
-                        _ => None,
-                    },
-                    _ => None,
-                });
-                let v = equal
+                let condition = condition.as_deref().or(line);
+                let v = condition
+                    .and_then(|c| equal_to(&id.name, c))
                     .and_then(|x| {
                         let env = Env {
                             args,
@@ -365,19 +1243,37 @@ impl Spec {
                         *k += 1;
                         fresh(position, *k - 1)
                     });
-                bindings.push((id.name.clone(), v));
+                bindings.push((id.name.clone(), v.clone()));
+                Some(v)
             }
-            ExprKind::Object { fields, .. } => {
+            // A handle the service opens, such as a subscription (ADR 0034).
+            ExprKind::New(id) => {
+                *k += 1;
+                let v = fresh(position, *k - 1);
+                bindings.push((id.name.clone(), v.clone()));
+                Some(v)
+            }
+            ExprKind::Object { spread, fields, .. } => {
+                let mut out = match spread {
+                    Some(s) => match self.model_value(s, at, args, bindings, line, position, k)? {
+                        Value::Object(o) => o,
+                        _ => return None,
+                    },
+                    None => BTreeMap::new(),
+                };
                 for f in fields {
-                    self.model_pattern(&f.value, at, args, bindings, position, k);
+                    let v = self.model_value(&f.value, at, args, bindings, line, position, k)?;
+                    out.insert(f.key.clone(), v);
                 }
+                Some(Value::Object(out))
             }
-            ExprKind::List { items, .. } => {
-                for i in items {
-                    self.model_pattern(i, at, args, bindings, position, k);
-                }
-            }
-            _ => {}
+            ExprKind::List { items, .. } => Some(Value::List(
+                items
+                    .iter()
+                    .map(|i| self.model_value(i, at, args, bindings, line, position, k))
+                    .collect::<Option<_>>()?,
+            )),
+            _ => env(bindings),
         }
     }
 
@@ -441,7 +1337,7 @@ impl Spec {
             let mut last = None;
             for s in steps.iter_mut() {
                 self.repair(&at, s);
-                last = self.model_step(&mut at, s);
+                last = self.model_step(&mut at, s, None);
                 if last.is_none() {
                     return false;
                 }
@@ -699,15 +1595,17 @@ impl Spec {
                 members: &model.members,
                 defs: &self.program.randoms,
             };
-            let target = action
-                .params
-                .iter()
-                .zip(&step.args)
-                .find_map(|((_, r), ch)| {
-                    let alts = &self.program.randoms[*r].alts;
-                    random::ready(alts, &sources)
-                        .then(|| random::draw(alts, &sources, &mut Choices::replay(ch)))
-                });
+            let target = step.delivered.clone().or_else(|| {
+                action
+                    .params
+                    .iter()
+                    .zip(&step.args)
+                    .find_map(|((_, r), ch)| {
+                        let alts = &self.program.randoms[*r].alts;
+                        random::ready(alts, &sources)
+                            .then(|| random::draw(alts, &sources, &mut Choices::replay(ch)))
+                    })
+            });
             let found = small_choices().into_iter().find(|candidate| {
                 let mut sim = Choices::replay(candidate);
                 let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -777,6 +1675,105 @@ impl Spec {
         {
             planning.missed.insert(plan.rule);
         }
+    }
+}
+
+/// The seed of what the imitations choose during the step numbered `id`.
+fn step_seed(id: usize) -> u64 {
+    let mut z = (id as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// How many values the search draws for a value the service chooses before it gives up on meeting its
+/// condition.
+const PICK_ATTEMPTS: usize = 20;
+
+/// Whether a pattern binds a name with `any` or `new`.
+fn binds_any_in(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Any(..) | ExprKind::New(_) => true,
+        ExprKind::Object { spread, fields, .. } => {
+            spread.iter().any(|s| binds_any_in(s)) || fields.iter().any(|f| binds_any_in(&f.value))
+        }
+        ExprKind::List { items, .. } => items.iter().any(binds_any_in),
+        _ => false,
+    }
+}
+
+/// `v` with every `from` in it, a fresh value, replaced by `to`, and in text, its text.
+fn substitute(v: &Value, from: &Value, to: &Value) -> Value {
+    match v {
+        _ if v == from => to.clone(),
+        Value::Text(t) => match from {
+            Value::Text(f) if t.contains(f.as_str()) => {
+                Value::Text(t.replace(f.as_str(), &to.to_text()))
+            }
+            _ => v.clone(),
+        },
+        Value::List(items) => Value::List(items.iter().map(|i| substitute(i, from, to)).collect()),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, x)| (k.clone(), substitute(x, from, to)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The names a line's `any`s bind, each with its condition, or the line's.
+fn any_conditions(def: &EffectDef) -> Vec<(String, Option<&Expr>)> {
+    fn walk<'e>(e: &'e Expr, line: Option<&'e Expr>, out: &mut Vec<(String, Option<&'e Expr>)>) {
+        match &e.kind {
+            ExprKind::Any(id, c) => out.push((id.name.clone(), c.as_deref().or(line))),
+            ExprKind::Object { spread, fields, .. } => {
+                spread.iter().for_each(|s| walk(s, line, out));
+                fields.iter().for_each(|f| walk(&f.value, line, out));
+            }
+            ExprKind::List { items, .. } => items.iter().for_each(|i| walk(i, line, out)),
+            ExprKind::Str(parts) => {
+                for p in parts {
+                    if let StrPart::Interp(x) = p {
+                        walk(x, line, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let line = def.where_.as_ref();
+    if let EffectDefKind::Call {
+        path,
+        headers,
+        body,
+        ..
+    } = &def.kind
+    {
+        for p in &path.parts {
+            if let StrPart::Interp(x) = p {
+                walk(x, line, &mut out);
+            }
+        }
+        headers
+            .iter()
+            .chain(body)
+            .for_each(|e| walk(e, line, &mut out));
+    }
+    out
+}
+
+/// The expression a condition says `name` equals, as one of the conditions joined with `and`.
+fn equal_to<'e>(name: &str, condition: &'e Expr) -> Option<&'e Expr> {
+    match &condition.kind {
+        ExprKind::Binary(BinOp::And, a, b) => equal_to(name, a).or_else(|| equal_to(name, b)),
+        ExprKind::Binary(BinOp::Eq, l, r) => match (&l.kind, &r.kind) {
+            (ExprKind::Name(n), _) if n == name => Some(r),
+            (_, ExprKind::Name(n)) if n == name => Some(l),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

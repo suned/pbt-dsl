@@ -636,6 +636,35 @@ pub trait Instance: Send + fmt::Debug {
     /// delivered it, now that the service is done with the step.
     fn results(&self, operation: &str, delivered: &Val) -> Vec<(String, Val)>;
 
+    /// For a search of a specification's model, with no service running (ADR 0077): changes the state as a
+    /// service would have that made observation `observation` on `resource`, with its head's slots and its
+    /// fields by name as the specification's line gives them; a field the line leaves out is absent.
+    /// Returns what the observation's head binds, as `perform` does, or `None` when the imitation cannot,
+    /// and the search then stops following the step.
+    fn apply_observed(
+        &mut self,
+        _now: i64,
+        _observation: &str,
+        _resource: &str,
+        _fields: &[(String, Val)],
+        _c: &mut dyn Chooser,
+    ) -> Option<Performed> {
+        None
+    }
+
+    /// For a search of a specification's model (ADR 0077): changes the state as a service would have that
+    /// was done with `delivered`, which `perform` of `operation` delivered, with the result fields the
+    /// specification says it had; a field it leaves out is absent. `None` when the imitation cannot.
+    fn apply_handled(
+        &mut self,
+        _now: i64,
+        _operation: &str,
+        _delivered: &Val,
+        _results: &[(String, Val)],
+    ) -> Option<()> {
+        None
+    }
+
     /// What is due without a request, now that the time is `now`: answers to held requests, such as a long
     /// poll whose wait has ended, and anything else the contract lets happen by itself.
     fn advance(&mut self, now: i64, c: &mut dyn Chooser) -> Vec<(RequestId, Answer)>;

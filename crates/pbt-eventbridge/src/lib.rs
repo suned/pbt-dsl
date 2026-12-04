@@ -784,6 +784,21 @@ impl Instance for State {
         }
     }
 
+    // What the service puts is a put as a specification performs it.
+    fn apply_observed(
+        &mut self,
+        now: i64,
+        observation: &str,
+        resource: &str,
+        fields: &[(String, Val)],
+        c: &mut dyn Chooser,
+    ) -> Option<Performed> {
+        match observation {
+            "put" => self.perform(now, "put", resource, fields, c).ok(),
+            _ => None,
+        }
+    }
+
     fn results(&self, _operation: &str, _delivered: &Val) -> Vec<(String, Val)> {
         Vec::new()
     }

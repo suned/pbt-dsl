@@ -538,6 +538,17 @@ change `source`, at the transfer. When the model holds only values the specifica
 failure means the specification is wrong. When it holds values the service returned, it can also mean the
 service is.
 
+Before the first test case, the search of the model alone that `pbt run` makes
+([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)) checks every invariant after each of its
+steps. The search plays a service that does what the specification says: what its lines say the service
+puts on a bus or sends to a queue goes into the imitations, a delivery takes what they hold, its calls to a
+dependency described by a specification go to that dependency's imitation, whose answer the rules read,
+and an `eventually` line happens at that step or a later one. An invariant it breaks stops the run as a
+mistake in the specification, before any test case, with the shortest sequence of steps found that breaks
+it ([ADR 0077](adr/0077-check-the-specification-s-model-for-invariants-it-breaks.md)). A condition the
+model cannot evaluate, such as one comparing a value the service chose with a number, is checked only when
+a service runs.
+
 ## Invalid input
 
 `invalid <random>` draws a valid value of the definition and changes one thing in it, at one place in its

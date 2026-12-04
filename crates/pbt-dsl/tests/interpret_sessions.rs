@@ -256,25 +256,6 @@ fn a_read_that_extends_a_session_is_caught() {
 }
 
 #[test]
-fn a_refresh_that_extends_from_the_old_expiry_breaks_the_invariant() {
-    let line = "    afterwards expiry[token] becomes now + lifetime[token]\n";
-    assert!(SESSIONS.contains(line));
-    let wrong = SESSIONS.replacen(
-        line,
-        "    afterwards expiry[token] becomes expiry[token] + lifetime[token]\n",
-        1,
-    );
-    let (f, steps) = failure(&wrong, Bug::None);
-    assert_eq!(f.violation.kind, Kind::Invariant);
-    assert_eq!(f.violation.check, "within_lifetime");
-    assert_eq!(steps, ["create 1s", "refresh token"]);
-    assert_eq!(
-        f.violation.observed,
-        r#"after `refresh`, expiry is {"t000000000000000000001": 2030-01-01T00:00:02Z}, now is 2030-01-01T00:00:00Z, lifetime is {"t000000000000000000001": 1s}"#
-    );
-}
-
-#[test]
 fn now_stays_a_whole_number_of_seconds() {
     let line = "random delays = duration between 1s and 28h or earlier ttls";
     assert!(SESSIONS.contains(line));

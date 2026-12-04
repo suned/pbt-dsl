@@ -769,6 +769,22 @@ starting points, not recommendations.
   different test cases, or not at all, from one run to the next. Undecided: bounding the search by its
   number of sequences only (reproducible, but slower or weaker on a slow machine), a smaller number for
   large specifications, or keeping the time limit and giving up reproducibility for such specifications.
+- **Checking a specification against itself.** A run checks a service against its specification; nothing
+  checks that the specification would notice a service that is wrong.
+  [ADR 0077](adr/0077-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) checks that
+  the model keeps its own invariants. Two further checks are undecided:
+  - **Mutating answers**: imitate a service from its specification, answering outside it now and then,
+    and expect a failure. An answer the step's own `expect` line rejects is rejected by construction, so this
+    says nothing. It says something only when the answer meets the step's `expect` line but differs from
+    what the model goes on to believe, so that a later step must notice: a write that answers success and
+    changes nothing. That is a change to the imitation's model rather than to its answers, which makes it
+    the next item.
+  - **Mutating the specification**: change one thing in a copy of the specification (drop an `afterwards`
+    line, swap two rules, turn a `==` into `!=`), imitate the service from the copy and test it against the
+    original. A mutant that passes shows a behaviour the specification does not observe, such as state no
+    action reads back. Undecided: which mutations, how to tell a mutant the specification cannot see from
+    one that changes nothing observable (equivalent mutants), whether it runs in the model alone or against
+    an imitation over the network, and how the surviving mutants are reported.
 
 ## Reporting
 

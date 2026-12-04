@@ -28,6 +28,7 @@ use pbt_imitation::{Chooser, Instance, Refusal, Val};
 
 mod live;
 mod model_search;
+pub use model_search::ModelBreak;
 mod spec_imitation;
 
 use live::{Exchanged, exchanged};
@@ -189,7 +190,14 @@ pub struct Model {
     put_by: BTreeMap<Value, (usize, String, bool)>,
     /// How many handles each dependency had made after the last step.
     puts_seen: Vec<u64>,
+    /// For a search of the model alone (ADR 0077): what `eventually` lines said the service does to an
+    /// imitated dependency that it has not done yet.
+    deferred: Vec<Deferred>,
 }
+
+/// What an `eventually` line said the service does to an imitated dependency, by the dependency's index,
+/// with the observation, its resource and its fields.
+type Deferred = (usize, String, String, Vec<(String, Val)>);
 
 /// An `eventually` line a step made that nothing has met yet (ADR 0052), with the names it sees as the
 /// action saw them, and the state as it was after the action.
@@ -1461,6 +1469,13 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
             other => unreachable!("checked: count of {other}"),
         },
         ExprKind::Index(m, k) => {
+            // An entry of a state is read where it is, without a copy of the whole state.
+            if let Some(container) = place(m, env) {
+                let key = eval(k, env)?;
+                if let Some(v) = entry(container, &key) {
+                    return Ok(v.clone());
+                }
+            }
             let (container, key) = (eval(m, env)?, eval(k, env)?);
             let missing =
                 |what: String| EvalError(format!("`{}` has no {what}", crate::format::expr(m)));
@@ -1538,16 +1553,43 @@ fn eval(e: &Expr, env: &Env) -> Result<Value, EvalError> {
                     let found = random::member(&def.alts, &key, env.defs);
                     return Ok(Value::Bool(found == (*op == BinOp::In)));
                 }
-                let found = match eval(r, env)? {
+                let contains = |collection: &Value| match collection {
                     Value::Map(map) => map.contains_key(&key),
                     Value::Set(set) => set.contains(&key),
                     Value::List(items) => items.contains(&key),
                     other => unreachable!("checked: `in` {other}"),
                 };
+                let found = match place(r, env) {
+                    Some(collection) => contains(collection),
+                    None => contains(&eval(r, env)?),
+                };
                 Value::Bool(found == (*op == BinOp::In))
             }
         },
     })
+}
+
+/// The value an expression that names a place reads, where it is: a name, a dependency's state, or an
+/// entry of one. `None` for any other expression, and for an entry that is not there.
+fn place<'a>(e: &Expr, env: &'a Env) -> Option<&'a Value> {
+    match &e.kind {
+        ExprKind::Name(n) => env.get(n),
+        ExprKind::Read(dependency, resource) => env
+            .state
+            .get(&format!("{}.{}", dependency.name, resource.name)),
+        ExprKind::Index(m, k) => entry(place(m, env)?, &eval(k, env).ok()?),
+        _ => None,
+    }
+}
+
+/// The entry of `container` for `key`: a map's value, an object's field or a list's element.
+fn entry<'a>(container: &'a Value, key: &Value) -> Option<&'a Value> {
+    match (container, key) {
+        (Value::Map(map), key) => map.get(key),
+        (Value::Object(o), Value::Text(f)) => o.get(f),
+        (Value::List(items), Value::Num(i)) => usize::try_from(*i).ok().and_then(|i| items.get(i)),
+        _ => None,
+    }
 }
 
 /// What a binder's name ranges over: a map's keys or a set's elements, in the order they entered a state
@@ -1568,6 +1610,13 @@ fn range(
         && let Some(order) = env.members.and_then(|m| m.get(n))
     {
         order.clone()
+    } else if let Some(c) = place(collection, env) {
+        match c {
+            Value::Map(m) => m.keys().cloned().collect(),
+            Value::Set(s) => s.iter().cloned().collect(),
+            Value::List(items) => items.clone(),
+            other => unreachable!("checked: `for each` over {other}"),
+        }
     } else {
         match eval(collection, env)? {
             Value::Map(m) => m.into_keys().collect(),
@@ -1609,6 +1658,13 @@ fn names(e: &Expr, out: &mut Vec<String>) {
         ExprKind::Name(n) => {
             if !out.contains(n) {
                 out.push(n.clone())
+            }
+        }
+        // What a dependency holds, which the model's state names `<dependency>.<name>`.
+        ExprKind::Read(dependency, name) => {
+            let n = format!("{}.{}", dependency.name, name.name);
+            if !out.contains(&n) {
+                out.push(n)
             }
         }
         ExprKind::Neg(x)
@@ -3022,6 +3078,7 @@ impl StateMachine for Spec {
             routing: self.initial_routing(),
             put_by: BTreeMap::new(),
             puts_seen: vec![0; self.program.dependencies.len()],
+            deferred: Vec::new(),
             state,
             drawn: vec![Vec::new(); self.program.randoms.len()],
             members,
@@ -3232,6 +3289,17 @@ impl StateMachine for Spec {
 
     fn prepare(&self, seed: u64) {
         self.plan(seed);
+        // An invariant the model breaks with no service running is a mistake in the specification, found
+        // before the first test case.
+        let broken = self
+            .planning
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .broken
+            .clone();
+        if let Some(broken) = broken {
+            std::panic::panic_any(SpecMistake(broken.to_string()));
+        }
     }
 
     fn begin(&self, c: &mut Choices) {

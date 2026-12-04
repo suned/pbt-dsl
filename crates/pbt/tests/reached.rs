@@ -47,12 +47,14 @@ fn a_run_that_passes_counts_the_test_cases_that_applied_each_rule() {
         Some(format!("How many of the {cases} test cases applied each rule:").as_str()),
         "{reached}"
     );
-    // Then what the search of the model found (ADR 0058), naming `place`, which reads inventory's
-    // prices, a state the model does not follow.
+    // Then what the search of the model found (ADR 0058): a path to every rule, `place`'s included,
+    // whose rules read what inventory and payments answer, which the search asks their imitations
+    // (ADR 0077).
     let searched = lines.next().expect("the search's line");
     assert!(
-        searched.starts_with("(a search of the model found a path to ")
-            && searched.ends_with("; it could not follow `place`)"),
+        searched
+            .starts_with("(a search of the model found a path to 8 of the specification's 8 rules")
+            && !searched.contains("could not follow"),
         "{reached}"
     );
 
