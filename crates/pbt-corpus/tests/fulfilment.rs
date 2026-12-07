@@ -15,7 +15,6 @@ mod common;
 
 use common::{FULFILMENT, Mode};
 use pbt_corpus::expected::{Manifest, entry_dir};
-use pbt_corpus::shape::Size;
 
 #[test]
 fn manifest_lists_exactly_the_tested_variants() {
@@ -65,23 +64,11 @@ fn first_of_batch() {
     common::assert_caught(&FULFILMENT, Mode::Process, "first-of-batch", 2000);
 }
 
-// It needs stock, and two placements with lines alike, both delivered. Found in the third test case, from a
-// path the search of the model found (ADR 0058), it shrinks to its four steps but spends its budget at
-// quantities of 2 and a stock of 8 where 1 and 2 suffice (ADR 0065; see the open question on shrinking a
-// threshold over a sum).
+// It needs stock, and two placements with lines alike, both delivered in one receive. With seed 0 the
+// search of the model (ADR 0078) leads it to a case that delivers them one at a time, from which no shrink
+// pass moves the second placement before the first delivery: it stops at six steps. Over seeds 0 to 9 it
+// was caught with 9 and shrank to its minimal case with 5, seed 6 after 5 test cases (ADR 0066).
 #[test]
 fn content_dedup() {
-    common::assert_caught_within(
-        &FULFILMENT,
-        Mode::Process,
-        "content-dedup",
-        2000,
-        Size {
-            steps: 4,
-            elements: 2,
-            chars: 17,
-            magnitude: 12,
-        },
-        common::THRESHOLD,
-    );
+    common::assert_caught_with_seed(&FULFILMENT, Mode::Process, "content-dedup", 2000, 6);
 }

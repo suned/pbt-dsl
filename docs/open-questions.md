@@ -286,7 +286,8 @@ starting points, not recommendations.
   and a stock of 8 where 1 and 2 suffice: lowering one quantity alone loses the bug. The order of
   [ADR 0066](adr/0066-judge-shrinking-by-an-order-and-a-ratchet-and-measure-it-over-seeds.md) compares
   characters before integers, and the manifest's example names are longer than the shrunk case's, so
-  this case counts as no larger than the minimal one; its test keeps a ratchet. Open: whether the order
+  this case counts as no larger than the minimal one. Its test now runs with a seed that reaches the
+  minimal case (see "Shrinking steps out of order" below). Open: whether the order
   should compare integers before characters, since a minimal case's strings are only examples (ADR 0006).
   A time bound over a sum of sizes would stall the same way.
   `shop`'s `oversell` stops the same way: found with two units in stock, an order for two and then one
@@ -298,6 +299,14 @@ starting points, not recommendations.
   would move the failure there is the next value down. `deposits`' `late-processing` stalls likewise when
   it is found at `balance`, after the succeeded report was sent again behind the processing one: its
   smallest case fails at `get`, a check of its own.
+- **Shrinking steps out of order.** The shrinker deletes, lowers and realigns steps, but never moves one
+  earlier. A failure found from a case whose steps are in a different order than its smallest case needs
+  stops there: `fulfilment`'s `content-dedup`, found with seed 0 since
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) from a case that delivers two
+  placements one at a time, stops at six steps, where the minimal case sends both and delivers them in one
+  receive. Over seeds 0 to 9 it shrank to its minimal case with 5 of the 9 that caught it; its test uses
+  seed 6. Open: whether to add a pass that moves a step earlier, which steps it would try, and what it costs
+  in a VM.
 - **Deleting a step that a later value refers to.** An `earlier` value is drawn as an index into the values
   drawn so far, so deleting the step that drew one shifts what later choices mean: deleting
   `delete-keeps-pixels`' harmless first step, a `fill` of a canvas that does not exist, turned the steps
