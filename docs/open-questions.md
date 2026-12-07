@@ -609,7 +609,7 @@ starting points, not recommendations.
   search draws them, since sequences that fail often reach the other rules later; how a run injects the
   fault a replayed path drew, at the same step; and what the model does for faults the framework makes on
   the connection to a dependency run from its image, which the model does not hold. Checking invariants
-  after faults (`pbt model-check`) is where a specification's handling of failures would be tested.
+  after faults (`pbt simulate`) is where a specification's handling of failures would be tested.
 - **Data owned by other services.** A service often reads, at the start of a test case, data another
   service writes: permissions, accounts, campaigns. The model's `state` starts from a literal, but the
   service's own store can only be filled through its image, a `layer`, or its own requests, which may not
@@ -836,23 +836,17 @@ starting points, not recommendations.
   half-close on, so a service whose client half-closes would fail on Linux only. Options include framing the
   forwarded streams so that the agent learns of the close in-band, a second channel for the close, or
   declaring half-close unsupported.
-- **A search of the model that stops at a time limit.**
-  [ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)'s search runs up to 20,000 sequences
-  or 10 seconds. `loyalty`'s reaches the time limit even alone, so the paths it finds, and the test cases
-  they steer, depend on how fast and how loaded the machine is: the same seed found `expiry-from-now` at
-  different test cases, or not at all, from one run to the next. Undecided: bounding the search by its
-  number of sequences only (reproducible, but slower or weaker on a slow machine), a smaller number for
-  large specifications, or keeping the time limit and giving up reproducibility for such specifications.
-  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) bounds it
-  by 20,000 sequences only, with no time limit, and stops it once every rule has a path. Still undecided:
-  stopping earlier, once the search stops finding new rules, for a specification with a rule it never
-  finds. On the corpus, no rule came after more than 277 sequences in a row that found none;
-  on a referral specification of a real system, its main payout rule came after 1,425, so a stop rule
-  needs data from more specifications of real systems.
+- **Stopping the search of the model once it stops finding rules.**
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) draws up to 20,000
+  sequences and stops once every rule has a path, so a specification with a rule the model never reaches
+  takes all 20,000: up to 14 seconds when measured. Undecided: stopping once a number of sequences in a row
+  find no new rule. On the corpus, no rule came after more than 277 such sequences; on a referral
+  specification of a real system, its main payout rule came after 1,425, so the number needs data from
+  more specifications of real systems.
 - **Checking a specification against itself.** A run checks a service against its specification; nothing
   checks that the specification would notice a service that is wrong.
-  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) (proposed) checks, with
-  `pbt model-check`, that the model keeps its own invariants. Two further checks are undecided:
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) checks, with
+  `pbt simulate`, that the model keeps its own invariants. Two further checks are undecided:
   - **Mutating answers**: imitate a service from its specification, answering outside it now and then,
     and expect a failure. An answer the step's own `expect` line rejects is rejected by construction, so this
     says nothing. It says something only when the answer meets the step's `expect` line but differs from

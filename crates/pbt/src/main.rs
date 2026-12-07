@@ -25,9 +25,9 @@ enum Command {
         #[arg(required = true)]
         specs: Vec<PathBuf>,
     },
-    /// Search each specification's model, with no service running, for a sequence of actions after which
-    /// an invariant does not hold (ADR 0078).
-    ModelCheck {
+    /// Simulate each specification's model with no service running, and report a sequence of actions after
+    /// which an invariant does not hold (ADR 0078).
+    Simulate {
         #[arg(required = true)]
         specs: Vec<PathBuf>,
         /// Sequences of actions to draw, at most.
@@ -71,11 +71,11 @@ enum Command {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Check { specs } => check(&specs),
-        Command::ModelCheck {
+        Command::Simulate {
             specs,
             sequences,
             seed,
-        } => model_check(&specs, sequences, seed),
+        } => simulate(&specs, sequences, seed),
         Command::Fmt { check, specs } => fmt(&specs, check),
         Command::Run {
             specs,
@@ -112,7 +112,7 @@ fn check(specs: &[PathBuf]) -> ExitCode {
     code(ok)
 }
 
-fn model_check(specs: &[PathBuf], sequences: usize, seed: Option<u64>) -> ExitCode {
+fn simulate(specs: &[PathBuf], sequences: usize, seed: Option<u64>) -> ExitCode {
     let seed = seed.unwrap_or_else(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -130,7 +130,7 @@ fn model_check(specs: &[PathBuf], sequences: usize, seed: Option<u64>) -> ExitCo
             }
         };
         let start = Instant::now();
-        match loaded.check_model(seed, sequences) {
+        match loaded.simulate(seed, sequences) {
             None => println!(
                 "{name}: no invariant broken in {sequences} sequences, {:.1?} (seed {seed})",
                 start.elapsed()

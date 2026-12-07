@@ -334,7 +334,7 @@ that does what the specification says, with the imitations of its dependencies, 
 sequences however long they take, so that a run is the same from its seed on any machine, stopping once
 every rule has a path.
 
-`pbt model-check` runs the same search on each specification given, with no service set up, and checks the
+`pbt simulate` runs the same search on each specification given, with no service set up, and checks the
 specification's invariants after each of its steps: one the model breaks is a mistake in the
 specification, reported with the steps that break it and exit code 2. `--sequences` bounds the search
 (20,000 by default) and `--seed` repeats one

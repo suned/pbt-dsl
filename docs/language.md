@@ -538,7 +538,7 @@ change `source`, at the transfer. When the model holds only values the specifica
 failure means the specification is wrong. When it holds values the service returned, it can also mean the
 service is.
 
-`pbt model-check` searches the model alone, with no service running, as `pbt run` does before its first
+`pbt simulate` simulates the model alone, with no service running, as `pbt run` does before its first
 test case ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)), and checks every invariant
 after each of its steps. The search plays a service that does what the specification says: what its lines say the service
 puts on a bus or sends to a queue goes into the imitations, a delivery takes what they hold, its calls to a

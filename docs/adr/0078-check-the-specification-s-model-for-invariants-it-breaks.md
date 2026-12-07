@@ -1,6 +1,6 @@
 # 0078. Check the specification's model for invariants it breaks
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-03
 - **Deciders:** project owner
 - **Related:** [0019](0019-check-invariants-after-every-action.md),
@@ -24,7 +24,8 @@ Three ways of checking a specification against itself, rather than a service aga
 have been asked for:
 
 1. **Model checking**: run the specification's model with every answer one the specification allows, and
-   check that its invariants hold. A failure is a mistake in the specification.
+   check that its invariants hold. A failure is a mistake in the specification. What this record decides
+   is a simulation of the model, which finds such failures but proves nothing (option 8).
 2. **Mutating answers**: imitate the service from its specification, but now and then answer outside it,
    and expect the specification to notice.
 3. **Mutating the specification**: change the specification, run the changed one against the original,
@@ -35,8 +36,8 @@ As it stood, that search left out the invariants, and everything the service doe
 what it puts on a bus or sends to a queue, its calls to dependencies described by a specification, and
 what it was done with when a message was delivered. It took any member of a state for a delivery, and
 chose at random among the rules that read a dependency's answer. That was enough for choosing where test
-cases start, since the services correct the model's guesses when a path is replayed. For model checking
-it is not: a model whose bus never fills breaks `loyalty`'s `parcels_published` after one order, which no
+cases start, since the services correct the model's guesses when a path is replayed. For checking the
+invariants it is not: a model whose bus never fills breaks `loyalty`'s `parcels_published` after one order, which no
 correct service does.
 
 The other two are recorded in the open question, with what makes them harder: an answer outside the
@@ -81,12 +82,16 @@ cannot see from one that is equivalent.
      a specification with dependencies 1.5 to 16 times slower, and a run spent up to the time limit on it.
    - (b) In `pbt check` too, with no service set up. Adds the search to every check; the outputs of setup
      programs are not known, and steps that read them are not followed.
-   - (c) **A command of its own, `pbt model-check`**, with no service set up, bounded by a number of
+   - (c) **A command of its own, `pbt simulate`**, with no service set up, bounded by a number of
      sequences rather than a time, so that a seed repeats it. `pbt run`'s search no longer checks the
      invariants. The outputs of setup programs are not known, as in (b).
    - (d) In a thread beside `pbt run`'s test cases, which mostly wait for the services, stopping the run
      at a broken invariant. Keeps it in every run, at the cost of a run's result depending on how far the
      thread got.
+6. **What a broken invariant is.**
+   - (a) **A mistake in the specification** (exit code 2), reported with the shortest sequence of actions
+     found that breaks it, the condition and the state it read.
+   - (b) An `invariant` violation, as when a service runs. Keeps exit code 1 for something no service did.
 7. **When `pbt run`'s search for paths stops.** ADR 0058 stops it at 20,000 sequences or ten seconds,
    so that the paths it finds depend on how fast and how loaded the machine is.
    - (a) As before.
@@ -97,14 +102,16 @@ cannot see from one that is equivalent.
      as a search that runs on, since the first path to each rule is the one kept. A specification with a
      rule the model never reaches takes all 20,000, which the search being faster (below) makes
      affordable.
-6. **What a broken invariant is.**
-   - (a) **A mistake in the specification** (exit code 2), reported with the shortest sequence of actions
-     found that breaks it, the condition and the state it read.
-   - (b) An `invariant` violation, as when a service runs. Keeps exit code 1 for something no service did.
+8. **What the command is called.** Model checking usually means deciding exhaustively, or by a solver,
+   that a model satisfies its safety and liveness properties; this command samples.
+   - (a) `pbt model-check`, or (b) `pbt verify`: both claim a proof it does not give.
+   - (c) `pbt explore`: claims nothing, but does not say what it does.
+   - (d) **`pbt simulate`**: what TLC (`-simulate`) and Quint (`quint run`, its simulator) call checking
+     invariants on random behaviours of a specification, as against verifying it.
 
 ## Decision
 
-Proposed: 1a, 2b, 3a, 4b, 5c, 6a, 7c. This amends ADR 0037's interface and ADR 0058's bound on the
+Proposed: 1a, 2b, 3a, 4b, 5c, 6a, 7c, 8d. This amends ADR 0037's interface and ADR 0058's bound on the
 search.
 
 ### The search's model
@@ -149,9 +156,9 @@ search.
 - **The search routes between the imitations in its model where they are**, rather than in a copy. A step
   whose own operation an imitation refuses leaves the model as routed at the start of the step.
 
-### Model checking
+### Simulating the model
 
-- **`pbt model-check <specification>…`** searches each specification's model as `pbt run` does, with no
+- **`pbt simulate <specification>…`** searches each specification's model as `pbt run` does, with no
   service set up, for up to `--sequences` sequences (20,000 by default), with `--seed` to repeat a search
   (random when not given, and reported). After every step, every invariant is evaluated on the model's
   state, and the first that does not hold ends the search.
@@ -161,12 +168,13 @@ search.
   steps, the condition and the state it read. A specification that breaks none is reported with the
   number of sequences and the time taken, and exit code 0.
 - **A condition the model cannot evaluate is not judged** there; it is checked when a service runs.
-- **Model checking is what this record means by it**: the model's own actions, with answers a service
-  that meets the specification may give, keep the invariants. It does not prove they always do.
+- **It is a simulation, not model checking**: it draws random sequences of the model's own actions, with
+  answers a service that meets the specification may give, and finds a sequence that breaks an invariant.
+  Finding none does not prove the invariants always hold.
 
 ## Measured
 
-With the implementation, `crates/pbt-dsl/tests/model_check.rs`, seeds 0 to 19:
+With the implementation, `crates/pbt-dsl/tests/simulate.rs`, seeds 0 to 19:
 
 - **`accounts` with a `transfer` that forgets to change `source`**: `balances_add_up` broken with every
   seed, in four or five steps.
@@ -212,7 +220,7 @@ keeping the end of each kept sequence rather than replaying it, all 20,000 seque
 seconds, before and after: referral 155–179 and 9.3–9.8; link 296–333 and 13; legal-entity 93–126 and 7.4;
 core 17–22 and 3.3; the three together 13–14. On the corpus: 0.9 to 14, `deposits` 6.7 to 9 where it took
 42, but for `deposits`' provider, 23 to 34. Each rule is found at the same sequence as before.
-`pbt model-check`'s 20,000 sequences, before the last two changes, took 1 to 11 seconds on a corpus
+`pbt simulate`'s 20,000 sequences, before the last two changes, took 1 to 11 seconds on a corpus
 specification without dependencies and up to 76 (`deposits`, seed 1) on one with them, and found nothing
 broken on any.
 
@@ -225,17 +233,17 @@ found from a case that delivers the two orders one at a time, which shrinks to f
 send before a delivery.
 
 Both mistakes in `accounts` and `sessions` are also found by a run against a correct service, as
-`invariant` violations; `pbt model-check` finds them with no service. The steps a break shows are
+`invariant` violations; `pbt simulate` finds them with no service. The steps a break shows are
 shortened, but their values are not: `deposit "~108.0" 1343` where a run would shrink to `deposit 1 1`, and
 a value the service chose and no dependency reads shows as the search's fresh value, `"~108.0"`.
 
 ## Consequences
 
-- `pbt model-check` reports a specification whose actions break its own invariants, with a sequence of
+- `pbt simulate` reports a specification whose actions break its own invariants, with a sequence of
   the model's own steps and exit code 2, with no service set up. That includes invariants over what the
   services put on a bus or in a queue, and over the state of a dependency described by a specification.
   `pbt run` does not check the model: a broken invariant it reaches is still an `invariant` violation,
-  exit code 1, so running `pbt model-check` first tells the two apart.
+  exit code 1, so running `pbt simulate` first tells the two apart.
 - `pbt run`'s search is reproducible from its seed, whatever the machine and its load. It stops once every
   rule has a path, which on the corpus and the real system's specifications run together is within 2,000
   sequences. A specification with a rule the model never reaches takes all 20,000: up to 14 seconds on
@@ -248,7 +256,7 @@ a value the service chose and no dependency reads shows as the search's fresh va
   real system's link specification run alone need another specification beside it: an event another
   service puts, and a person only legal-entity's own actions register. Run together, all 43 rules have
   paths.
-- Steps that read a setup program's outputs are not followed by `pbt model-check`, which sets nothing
+- Steps that read a setup program's outputs are not followed by `pbt simulate`, which sets nothing
   up.
 - The paths ADR 0058 replays follow what the imitations hold, so a delivery replays what was put, and a
   rule after a dependency's answer is reached for that answer. Rules no run can reach without faults are
@@ -264,3 +272,9 @@ a value the service chose and no dependency reads shows as the search's fresh va
 - The values in a reported break are not shrunk. Shrinking them, as a test case's are (ADR 0008), would
   make the report read as a run's does.
 - Mutating answers and mutating the specification stay in the open question.
+- Exhaustive model checking, which would prove the invariants within a stated scope, waits until the model
+  has concurrency, such as several functions running at once. Today a step is one atomic change, so the
+  interleavings an exhaustive search is best at finding are few, and concurrency will change what a state
+  of the model is. Every interleaving concurrency adds should be a choice the model draws, as deliveries
+  and `eventually` lines are, so that the simulation covers it at once and an exhaustive search can later
+  enumerate the same choices.

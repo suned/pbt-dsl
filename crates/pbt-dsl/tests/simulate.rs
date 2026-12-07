@@ -1,4 +1,4 @@
-//! Checking the model alone for invariants it breaks (ADR 0078): a mistake in the specification, found
+//! Simulating the model alone for invariants it breaks (ADR 0078): a mistake in the specification, found
 //! before any service runs, with every seed. A run does not check them.
 
 use std::path::Path;
@@ -15,7 +15,7 @@ const SEQUENCES: usize = 2_000;
 
 fn check(src: &str, seed: u64) -> Option<pbt_dsl::ModelBreak> {
     let spec = Spec::parse_in("spec.pbt", src, Path::new("../../corpus")).expect("parses");
-    spec.check_model(seed, SEQUENCES)
+    spec.simulate(seed, SEQUENCES)
 }
 
 #[test]
@@ -41,7 +41,7 @@ fn no_corpus_specification_breaks_its_invariants() {
             s.spawn(move || {
                 let spec = Spec::load(path).expect("loads");
                 let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    spec.check_model(0, SEQUENCES)
+                    spec.simulate(0, SEQUENCES)
                 }))
                 .unwrap_or_else(|_| panic!("{} panicked", path.display()));
                 assert_eq!(found, None, "{}", path.display());
@@ -103,7 +103,7 @@ fn a_place_that_puts_the_wrong_event_breaks_an_invariant_over_the_bus_in_the_mod
     for seed in 0..SEEDS {
         let spec = Spec::parse_in("loyalty.pbt", &wrong, Path::new("../../corpus/loyalty"))
             .expect("parses");
-        let b = spec.check_model(seed, SEQUENCES).expect("found");
+        let b = spec.simulate(seed, SEQUENCES).expect("found");
         assert_eq!(b.invariant, "parcels_published");
         assert_eq!(b.steps.len(), 1, "{:?}", b.steps);
         assert!(b.steps[0].starts_with("place "), "{:?}", b.steps);

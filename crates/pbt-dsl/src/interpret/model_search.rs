@@ -17,8 +17,9 @@
 //! The search for paths draws up to 20,000 sequences, however long they take, so that a run is the same
 //! from its seed on any machine, and stops once every rule has a path.
 //!
-//! The same search, run for its own sake rather than before a run, checks the invariants after every step:
-//! one that the model breaks, with no service running, is a mistake in the specification (model checking).
+//! The same search, run for its own sake rather than before a run, simulates the model and checks the
+//! invariants after every step: one that the model breaks, with no service running, is a mistake in the
+//! specification.
 //! Its sequence is shortened by deleting steps while it still breaks the invariant. An invariant the model
 //! cannot evaluate, such as one comparing a value the service chose with a number, is not judged.
 
@@ -145,10 +146,10 @@ fn fresh(step: usize, k: usize) -> Value {
 }
 
 impl Spec {
-    /// Searches the model alone, with no service running, for a sequence of actions after which an
+    /// Simulates the model alone, with no service running, for a sequence of actions after which an
     /// invariant does not hold: a mistake in the specification. It draws up to `sequences` sequences, and
     /// stops at the first that breaks one.
-    pub fn check_model(&self, seed: u64, sequences: usize) -> Option<ModelBreak> {
+    pub fn simulate(&self, seed: u64, sequences: usize) -> Option<ModelBreak> {
         let initial = self.init_model();
         let searched = self.search(&initial, seed, Purpose::Invariants(sequences));
         searched
