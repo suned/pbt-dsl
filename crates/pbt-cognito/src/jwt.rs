@@ -27,6 +27,11 @@ pub struct Key {
 /// The keys made so far, by seed. Making an RSA key takes long enough that every test case cannot.
 static KEYS: LazyLock<Mutex<HashMap<String, &'static Key>>> = LazyLock::new(Default::default);
 
+/// The signatures made so far, by the header and claims they sign, which name the key; at most
+/// `SIGNED_KEPT`, after which they are forgotten.
+static SIGNED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+const SIGNED_KEPT: usize = 100_000;
+
 /// The key made from `seed`.
 pub fn key(seed: &str) -> &'static Key {
     if let Some(k) = KEYS.lock().expect("keys").get(seed) {
@@ -72,8 +77,19 @@ impl Key {
     pub fn sign(&self, claims: &Json) -> String {
         let header = json!({"kid": self.kid, "alg": "RS256"});
         let input = format!("{}.{}", part(&header), part(claims));
+        // RS256 signs the same input the same way, and signing is slow, so a signature already made is
+        // used again, as a search of the model signs the same sign-ins in many sequences (ADR 0078).
+        if let Some(signature) = SIGNED.lock().expect("signatures").get(&input) {
+            return format!("{input}.{signature}");
+        }
         let signature = SigningKey::<Sha256>::new(self.private.clone()).sign(input.as_bytes());
-        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+        let signature = URL_SAFE_NO_PAD.encode(signature.to_bytes());
+        let mut signed = SIGNED.lock().expect("signatures");
+        if signed.len() >= SIGNED_KEPT {
+            signed.clear();
+        }
+        signed.insert(input.clone(), signature.clone());
+        format!("{input}.{signature}")
     }
 
     /// Whether `token`'s signature is this key's, over its header and claims as written.

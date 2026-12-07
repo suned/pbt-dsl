@@ -80,7 +80,7 @@ pub trait Sut {
     }
 
     /// Whether the SUT thrashed at its memory limit during the step the last `out_of_memory` ended
-    /// (ADR 0077): the kernel reclaimed from it at its limit, and the file pages it evicted, such as the
+    /// (ADR 0078): the kernel reclaimed from it at its limit, and the file pages it evicted, such as the
     /// SUT's own code, were read again. A SUT without a limit never does.
     fn thrashed(&mut self) -> bool {
         false

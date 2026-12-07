@@ -602,6 +602,14 @@ starting points, not recommendations.
   An EventBridge target's own retry policy and dead-letter queue
   ([ADR 0047](adr/0047-imitate-eventbridge-and-route-between-imitations.md)) take effect only when delivery
   to a target fails, and wait for it too.
+  The search of the model ([ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md),
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md)) runs the imitations
+  on choices too, so it could draw their faults, and find paths to the rules that only faults reach, such as
+  `deposits`' rule for both attempts failing, which has none today. Undecided with the faults: how often the
+  search draws them, since sequences that fail often reach the other rules later; how a run injects the
+  fault a replayed path drew, at the same step; and what the model does for faults the framework makes on
+  the connection to a dependency run from its image, which the model does not hold. Checking invariants
+  after faults (`pbt simulate`) is where a specification's handling of failures would be tested.
 - **Data owned by other services.** A service often reads, at the start of a test case, data another
   service writes: permissions, accounts, campaigns. The model's `state` starts from a literal, but the
   service's own store can only be filled through its image, a `layer`, or its own requests, which may not
@@ -828,13 +836,29 @@ starting points, not recommendations.
   half-close on, so a service whose client half-closes would fail on Linux only. Options include framing the
   forwarded streams so that the agent learns of the close in-band, a second channel for the close, or
   declaring half-close unsupported.
-- **A search of the model that stops at a time limit.**
-  [ADR 0058](adr/0058-search-the-model-for-a-path-to-each-rule.md)'s search runs up to 20,000 sequences
-  or 10 seconds. `loyalty`'s reaches the time limit even alone, so the paths it finds, and the test cases
-  they steer, depend on how fast and how loaded the machine is: the same seed found `expiry-from-now` at
-  different test cases, or not at all, from one run to the next. Undecided: bounding the search by its
-  number of sequences only (reproducible, but slower or weaker on a slow machine), a smaller number for
-  large specifications, or keeping the time limit and giving up reproducibility for such specifications.
+- **Stopping the search of the model once it stops finding rules.**
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) draws up to 20,000
+  sequences and stops once every rule has a path, so a specification with a rule the model never reaches
+  takes all 20,000: up to 14 seconds when measured. Undecided: stopping once a number of sequences in a row
+  find no new rule. On the corpus, no rule came after more than 277 such sequences; on a referral
+  specification of a real system, its main payout rule came after 1,425, so the number needs data from
+  more specifications of real systems.
+- **Checking a specification against itself.** A run checks a service against its specification; nothing
+  checks that the specification would notice a service that is wrong.
+  [ADR 0078](adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md) checks, with
+  `pbt simulate`, that the model keeps its own invariants. Two further checks are undecided:
+  - **Mutating answers**: imitate a service from its specification, answering outside it now and then,
+    and expect a failure. An answer the step's own `expect` line rejects is rejected by construction, so this
+    says nothing. It says something only when the answer meets the step's `expect` line but differs from
+    what the model goes on to believe, so that a later step must notice: a write that answers success and
+    changes nothing. That is a change to the imitation's model rather than to its answers, which makes it
+    the next item.
+  - **Mutating the specification**: change one thing in a copy of the specification (drop an `afterwards`
+    line, swap two rules, turn a `==` into `!=`), imitate the service from the copy and test it against the
+    original. A mutant that passes shows a behaviour the specification does not observe, such as state no
+    action reads back. Undecided: which mutations, how to tell a mutant the specification cannot see from
+    one that changes nothing observable (equivalent mutants), whether it runs in the model alone or against
+    an imitation over the network, and how the surviving mutants are reported.
 
 ## Reporting
 

@@ -1,6 +1,6 @@
 # 0058. Search the model for a path to each rule
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [0078](0078-check-the-specification-s-model-for-invariants-it-breaks.md) (the search plays the imitations of the dependencies, and draws up to 20,000 sequences with no time limit, stopping once every rule has a path)
 - **Date:** 2026-11-25
 - **Deciders:** project owner
 - **Related:** [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md),

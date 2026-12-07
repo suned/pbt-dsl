@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use pbt::{RunOptions, exit};
@@ -23,6 +24,18 @@ enum Command {
     Check {
         #[arg(required = true)]
         specs: Vec<PathBuf>,
+    },
+    /// Simulate each specification's model with no service running, and report a sequence of actions after
+    /// which an invariant does not hold (ADR 0078).
+    Simulate {
+        #[arg(required = true)]
+        specs: Vec<PathBuf>,
+        /// Sequences of actions to draw, at most.
+        #[arg(long, default_value_t = 20_000)]
+        sequences: usize,
+        /// The seed of the search. Random when not given, and reported.
+        #[arg(long)]
+        seed: Option<u64>,
     },
     /// Rewrite specifications in canonical layout.
     Fmt {
@@ -58,6 +71,11 @@ enum Command {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Check { specs } => check(&specs),
+        Command::Simulate {
+            specs,
+            sequences,
+            seed,
+        } => simulate(&specs, sequences, seed),
         Command::Fmt { check, specs } => fmt(&specs, check),
         Command::Run {
             specs,
@@ -87,6 +105,38 @@ fn check(specs: &[PathBuf]) -> ExitCode {
             Ok(_) => println!("{}: ok", spec.display()),
             Err(e) => {
                 eprint!("{e}");
+                ok = false;
+            }
+        }
+    }
+    code(ok)
+}
+
+fn simulate(specs: &[PathBuf], sequences: usize, seed: Option<u64>) -> ExitCode {
+    let seed = seed.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    });
+    let mut ok = true;
+    for spec in specs {
+        let name = spec.display();
+        let loaded = match pbt_dsl::Spec::load(spec) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprint!("{e}");
+                ok = false;
+                continue;
+            }
+        };
+        let start = Instant::now();
+        match loaded.simulate(seed, sequences) {
+            None => println!(
+                "{name}: no invariant broken in {sequences} sequences, {:.1?} (seed {seed})",
+                start.elapsed()
+            ),
+            Some(broken) => {
+                eprintln!("error: {name} (seed {seed}): {broken}");
                 ok = false;
             }
         }

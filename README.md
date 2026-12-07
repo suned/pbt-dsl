@@ -172,7 +172,7 @@ crates/
   pbt/               the `pbt` command and the library behind `pbt run` (ADR 0014)
   pbt-dsl/           the specification language: parser, checker, interpreter, formatter, protocol adapters
   pbt-http/          HTTP/1.1 as a codec in both directions, used by the `http` protocol adapter
-  pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037)
+  pbt-imitation/     the interface an imitation of infrastructure implements (ADR 0037, 0078)
   pbt-sqs/           Amazon SQS, imitated against that interface only
   pbt-eventbridge/   Amazon EventBridge, imitated against that interface only: rules, patterns and targets (ADR 0047)
   pbt-api-gateway/   Amazon API Gateway in front of Lambda functions, imitated: REST APIs with mocks, gateway responses and Cognito authorizers, HTTP APIs with JWT authorizers, WebSocket APIs and the Management API (ADR 0048)
@@ -329,7 +329,16 @@ replay those sequences, the longest first, and go on at random from where each e
 count towards `--max-steps` either. The report says how many rules the search found a path to and which
 actions the model could not follow, such as one that reads a dependency's state, and marks a rule it found
 no path to, `(no path in the model)`, and one whose path did not apply it when replayed, `(its path did not
-apply it)` ([ADR 0058](docs/adr/0058-search-the-model-for-a-path-to-each-rule.md)).
+apply it)` ([ADR 0058](docs/adr/0058-search-the-model-for-a-path-to-each-rule.md)). The search plays a service
+that does what the specification says, with the imitations of its dependencies, and draws up to 20,000
+sequences however long they take, so that a run is the same from its seed on any machine, stopping once
+every rule has a path.
+
+`pbt simulate` runs the same search on each specification given, with no service set up, and checks the
+specification's invariants after each of its steps: one the model breaks is a mistake in the
+specification, reported with the steps that break it and exit code 2. `--sequences` bounds the search
+(20,000 by default) and `--seed` repeats one
+([ADR 0078](docs/adr/0078-check-the-specification-s-model-for-invariants-it-breaks.md)).
 
 ## Decisions and design records
 

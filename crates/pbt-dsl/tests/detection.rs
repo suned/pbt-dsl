@@ -460,10 +460,8 @@ fn loyalty() {
                 .map_or(1000, |s| s.parse().expect("PBT_MAX_SHRINKS is a number")),
             ..Config::default()
         };
-        // A specification of its own, whose search and paths no other run shares, searching the same
-        // whatever the load of the runs beside it.
+        // A specification of its own, whose search and paths no other run shares.
         let spec = Spec::parse("loyalty.pbt", LOYALTY).unwrap();
-        spec.search_untimed();
         stateful::check(&spec, || loyalty::ports(&spec, bug), &config, 20)
     };
     // Every bug's seeds at once: a test case mostly waits for the imitations to settle.

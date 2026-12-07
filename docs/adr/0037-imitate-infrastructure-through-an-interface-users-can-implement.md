@@ -1,6 +1,6 @@
 # 0037. Imitate infrastructure through an interface users can implement
 
-- **Status:** Accepted; the declaration amended by [0038](0038-imitated-infrastructure-in-the-dsl.md) (operations that deliver to the service, binding slots), and by [0047](0047-imitate-eventbridge-and-route-between-imitations.md) (forwards between imitations, handles numbered by the framework, observations that bind)
+- **Status:** Accepted; the declaration amended by [0038](0038-imitated-infrastructure-in-the-dsl.md) (operations that deliver to the service, binding slots), by [0047](0047-imitate-eventbridge-and-route-between-imitations.md) (forwards between imitations, handles numbered by the framework, observations that bind), and by [0078](0078-check-the-specification-s-model-for-invariants-it-breaks.md) (applying what a service observably did, and what it was done with, to an imitation)
 - **Date:** 2026-10-31
 - **Deciders:** project owner
 - **Related:** [0008](0008-write-the-pbt-runtime-with-choice-sequence-shrinking.md), [0017](0017-test-services-that-depend-on-other-services.md),

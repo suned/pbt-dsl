@@ -29,8 +29,9 @@ pub(crate) struct Obligation {
     pub each: Vec<(String, Value)>,
     pub args: Vec<(String, Value)>,
     pub bindings: Vec<(String, Value)>,
-    pub state: BTreeMap<String, Value>,
-    pub members: BTreeMap<String, Vec<Value>>,
+    /// Shared with the other obligations of the same action, and with the imitation's copies.
+    pub state: Arc<BTreeMap<String, Value>>,
+    pub members: Arc<BTreeMap<String, Vec<Value>>>,
 }
 
 /// A request an obligation sends, evaluated at the time it is sent.
@@ -56,7 +57,7 @@ impl Obligation {
         else {
             unreachable!("an obligation sends")
         };
-        let mut state = self.state.clone();
+        let mut state = (*self.state).clone();
         state.insert(NOW.to_string(), Value::Time(now));
         let mut bindings = self.bindings.clone();
         bindings.extend(self.each.iter().cloned());
@@ -185,6 +186,36 @@ impl SpecImitation {
             }
         }
         out
+    }
+
+    /// For a search of the model, with no service running (ADR 0078): a value drawn with `c` from the
+    /// `random` definition of the argument that reads `value` back from `request`, which the imitation then
+    /// holds, as a service that meets this specification would send. `None` when no argument reads it.
+    pub(crate) fn draw_for(
+        &self,
+        request: &Request,
+        value: &Value,
+        c: &mut Choices,
+    ) -> Option<Value> {
+        let program = &self.def.program;
+        let found = self.read_back(request);
+        let [(index, args)] = found.as_slice() else {
+            return None;
+        };
+        let (_, r) = program.actions[*index]
+            .params
+            .iter()
+            .zip(args)
+            .find(|(_, (_, v))| v == value)?
+            .0;
+        let no_earlier = vec![Vec::new(); program.randoms.len()];
+        let sources = random::Sources {
+            earlier: &no_earlier,
+            members: &self.members,
+            defs: &program.randoms,
+        };
+        let alts = &program.randoms[*r].alts;
+        random::ready(alts, &sources).then(|| random::draw(alts, &sources, c))
     }
 
     /// Answers `request`, with the test case's choices `c`.
@@ -333,7 +364,9 @@ impl SpecImitation {
             .chain(&action.effects)
             .filter(|d| matches!(d.kind, EffectDefKind::Send { .. }))
             .collect();
-        for line in expand(&sends, &env).map_err(|e| e.0)? {
+        let lines = expand(&sends, &env).map_err(|e| e.0)?;
+        let after = (Arc::new(self.state.clone()), Arc::new(self.members.clone()));
+        for line in lines {
             self.owed.push(Obligation {
                 id: self.owed.len(),
                 action: action.name.clone(),
@@ -341,8 +374,8 @@ impl SpecImitation {
                 each: line.each,
                 args: args.clone(),
                 bindings: bindings.clone(),
-                state: self.state.clone(),
-                members: self.members.clone(),
+                state: Arc::clone(&after.0),
+                members: Arc::clone(&after.1),
             });
         }
         Ok(fields)

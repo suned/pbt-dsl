@@ -1351,6 +1351,61 @@ impl Instance for State {
         }
     }
 
+    // What the service sends is a send as a specification performs it. A send to a FIFO queue whose line
+    // gives no deduplication id carried one, which the line does not know: its body stands for it, so that
+    // the same message sent again is dropped, as with content-based deduplication.
+    fn apply_observed(
+        &mut self,
+        now: i64,
+        observation: &str,
+        resource: &str,
+        fields: &[(String, Val)],
+        c: &mut dyn Chooser,
+    ) -> Option<Performed> {
+        if observation != "send" {
+            return None;
+        }
+        let mut fields = fields.to_vec();
+        let q = self.queues.get(resource)?;
+        if q.fifo
+            && !q.content_based_deduplication
+            && !fields.iter().any(|(n, _)| n == "deduplication")
+        {
+            let body = fields.iter().find(|(n, _)| n == "body")?.1.to_body();
+            fields.push(("deduplication".into(), Val::Text(body)));
+        }
+        self.perform(now, "send", resource, &fields, c).ok()
+    }
+
+    // A service done with a message it was delivered received it, and deleted it when its specification
+    // says so; one that says nothing of it, deleted it.
+    fn apply_handled(
+        &mut self,
+        now: i64,
+        operation: &str,
+        delivered: &Val,
+        results: &[(String, Val)],
+    ) -> Option<()> {
+        let (Some("deliver"), Val::Handle(i)) = (Some(operation), delivered) else {
+            return None;
+        };
+        let i = usize::try_from(*i).ok()?;
+        self.now = self.now.max(now);
+        let queue = self.messages.get(i)?.queue.clone();
+        let q = self.queues.get_mut(&queue)?;
+        q.pending.retain(|&m| m != i);
+        let timeout = q.visibility_timeout;
+        let deleted = !results
+            .iter()
+            .any(|(n, v)| n == "deleted" && *v == Val::Bool(false));
+        let m = &mut self.messages[i];
+        m.received += 1;
+        m.first_received.get_or_insert(self.now);
+        m.visible = self.now + timeout;
+        m.deleted = deleted;
+        Some(())
+    }
+
     fn results(&self, operation: &str, delivered: &Val) -> Vec<(String, Val)> {
         match (operation, delivered) {
             ("deliver", Val::Handle(i)) => self
@@ -1495,6 +1550,53 @@ mod tests {
                 self.0.remove(0).min(max)
             }
         }
+    }
+
+    #[test]
+    fn a_search_of_the_model_applies_what_the_service_did() {
+        let mut s = queues();
+        let text = |t: &str| Val::Text(t.into());
+        // What the service sends; to a FIFO queue without a deduplication id, its body stands for one.
+        let sent = s
+            .apply_observed(
+                0,
+                "send",
+                "orders",
+                &[("body".into(), text("a"))],
+                &mut WellBehaved,
+            )
+            .unwrap();
+        assert_eq!(sent.binds, [Val::Handle(0)]);
+        let shipment = [("body".into(), text("s")), ("group".into(), text("g"))];
+        s.apply_observed(0, "send", "shipments", &shipment, &mut WellBehaved)
+            .unwrap();
+        s.apply_observed(0, "send", "shipments", &shipment, &mut WellBehaved)
+            .unwrap();
+        assert_eq!(s.read("shipments"), Val::List(vec![text("s")]));
+        assert_eq!(
+            s.apply_observed(0, "receive", "orders", &[], &mut WellBehaved),
+            None
+        );
+        // What it was done with: kept when its specification says so, deleted otherwise.
+        let delivered = s
+            .perform(0, "deliver", "orders", &[], &mut WellBehaved)
+            .unwrap()
+            .delivered;
+        assert_eq!(delivered, [Val::Handle(0)]);
+        let kept = [("deleted".to_string(), Val::Bool(false))];
+        s.apply_handled(0, "deliver", &Val::Handle(0), &kept)
+            .unwrap();
+        assert_eq!(s.results("deliver", &Val::Handle(0)), kept);
+        assert!(
+            !s.ready("deliver", "orders"),
+            "in flight until its visibility timeout"
+        );
+        assert_eq!(s.next_deadline(), Some(30_000));
+        s.perform(30_000, "deliver", "orders", &[], &mut WellBehaved)
+            .unwrap();
+        s.apply_handled(30_000, "deliver", &Val::Handle(0), &[])
+            .unwrap();
+        assert_eq!(s.read("orders"), Val::List(Vec::new()));
     }
 
     #[test]
