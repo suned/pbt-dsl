@@ -603,6 +603,13 @@ impl pbt_runner::Sut for Vm {
         self.thrashed
     }
 
+    fn output(&mut self) -> io::Result<pbt_runner::Output> {
+        match self.agent().request(&Request::Output)? {
+            Reply::Output { text, lost } => Ok(pbt_runner::Output { text, lost }),
+            other => Err(io::Error::other(format!("output: {other:?}"))),
+        }
+    }
+
     fn cpu_usage(&mut self) -> io::Result<Option<pbt_runner::CpuUsage>> {
         if !pbt_runtime::request_times::enabled() {
             return Ok(None);

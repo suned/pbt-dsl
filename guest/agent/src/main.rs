@@ -49,6 +49,9 @@ const NAME_SERVER: &str = "10.0.2.2";
 /// The TCP ports connections are forwarded to (ADR 0041).
 static FORWARDED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static SUTS: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+/// What the SUT or the function's program has written since `Output` was last asked: the last
+/// `OUTPUT_TAIL` bytes, and how many before them were not kept (ADR 0079).
+static OUTPUT: Mutex<(Vec<u8>, u64)> = Mutex::new((Vec::new(), 0));
 /// The Lambda function the VM runs, once `StartFunction` has been sent (ADR 0044).
 static FUNCTION: Mutex<Option<Function>> = Mutex::new(None);
 /// The prepared root: the number of image layers and the directory that keeps its changes, or `None`
@@ -472,6 +475,10 @@ fn handle(request: Request) -> io::Result<Reply> {
             function.start()?;
             Reply::Done
         }
+        Request::Output => {
+            let (text, lost) = std::mem::take(&mut *OUTPUT.lock().expect("output"));
+            Reply::Output { text, lost }
+        }
     })
 }
 
@@ -626,10 +633,11 @@ fn empty_tmp() -> io::Result<()> {
     Ok(())
 }
 
-/// How much of a SUT's output is kept for error messages.
+/// How much of a SUT's output is kept for error messages, and between two `Output` requests.
 const OUTPUT_TAIL: usize = 64 * 1024;
 
-/// Reads `stream` to its end, keeping the last `OUTPUT_TAIL` bytes in `tail`.
+/// Reads `stream` to its end, keeping the last `OUTPUT_TAIL` bytes in `tail`, and in `OUTPUT` what was
+/// read since it was last asked.
 fn keep_tail(mut stream: Box<dyn Read + Send>, tail: &Mutex<Vec<u8>>) {
     let mut buf = [0; 4096];
     while let Ok(n @ 1..) = stream.read(&mut buf) {
@@ -637,6 +645,11 @@ fn keep_tail(mut stream: Box<dyn Read + Send>, tail: &Mutex<Vec<u8>>) {
         tail.extend_from_slice(&buf[..n]);
         let excess = tail.len().saturating_sub(OUTPUT_TAIL);
         tail.drain(..excess);
+        let mut since = OUTPUT.lock().expect("output");
+        since.0.extend_from_slice(&buf[..n]);
+        let excess = since.0.len().saturating_sub(OUTPUT_TAIL);
+        since.0.drain(..excess);
+        since.1 += excess as u64;
     }
 }
 

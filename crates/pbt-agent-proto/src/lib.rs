@@ -120,6 +120,9 @@ pub enum Request {
     /// Stops the function's program, empties `/tmp`, and starts the program again, waiting as
     /// `StartFunction` does: a new execution environment.
     NewEnvironment,
+    /// What the SUT or the function's program has written to its standard output and standard error since
+    /// this was last asked, or since it started (ADR 0079).
+    Output,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +169,11 @@ pub enum Reply {
     Invoked {
         body: Vec<u8>,
         error: bool,
+    },
+    /// The last `OUTPUT_TAIL` bytes of what was written, and how many bytes before them were not kept.
+    Output {
+        text: Vec<u8>,
+        lost: u64,
     },
     Error {
         message: String,

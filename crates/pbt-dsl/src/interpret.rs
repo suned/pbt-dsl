@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pbt_runner::{Effect, FileChange, IO_TIMEOUT, Received, Sut};
-use pbt_runtime::stateful::StateMachine;
+use pbt_runtime::stateful::{StateMachine, Written};
 use pbt_runtime::{Choices, Kind, Violation};
 
 use serde_json::Value as Json;
@@ -527,6 +527,37 @@ impl Ports {
     /// Gives the listeners that carry what the live services send each other (ADR 0063).
     pub fn observe(&mut self, observer: crate::Observer) {
         self.observer = Some(observer);
+    }
+
+    /// What each running process has written since this was last asked, by the name of its service or of
+    /// the dependency run from its image (ADR 0079). Those that wrote nothing are left out.
+    fn output(&mut self) -> BTreeMap<String, Written> {
+        let mut written = BTreeMap::new();
+        let mut add = |name: &str, output: std::io::Result<pbt_runner::Output>| {
+            let (text, lost) = match output {
+                Ok(o) => (String::from_utf8_lossy(&o.text).into_owned(), o.lost),
+                Err(e) => (format!("(its output could not be read: {e})\n"), 0),
+            };
+            if text.is_empty() && lost == 0 {
+                return;
+            }
+            let w = written.entry(name.to_string()).or_insert_with(|| Written {
+                process: name.to_string(),
+                text: String::new(),
+                lost: 0,
+            });
+            w.text.push_str(&text);
+            w.lost += lost;
+        };
+        // A service is reached at `<service>.<port>`; a dependency run from its image, by its name.
+        for (port, sut) in &mut self.by_name {
+            add(port.split('.').next().unwrap_or(port), sut.output());
+        }
+        // A function run on the host writes to the framework, not to a VM (ADR 0043).
+        for (name, (function, _)) in &self.functions {
+            add(name, Ok(function.take_output()));
+        }
+        written
     }
 }
 
@@ -3338,6 +3369,19 @@ impl StateMachine for Spec {
 
     fn prepare(&self, seed: u64) {
         self.plan(seed);
+    }
+
+    /// In the order the specification declares the services, then the dependencies run from their images.
+    fn output(&self, sut: &mut Ports) -> Vec<Written> {
+        let mut written = sut.output();
+        let declared = self.program.services.iter().map(|s| &s.name);
+        let runs = self.program.runs.iter().map(|r| &r.config.name);
+        let mut ordered: Vec<Written> = declared
+            .chain(runs)
+            .filter_map(|name| written.remove(name))
+            .collect();
+        ordered.extend(written.into_values());
+        ordered
     }
 
     fn begin(&self, c: &mut Choices) {

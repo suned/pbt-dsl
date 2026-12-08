@@ -54,7 +54,8 @@ pub struct Violation {
 }
 
 impl Violation {
-    fn same_failure(&self, other: &Violation) -> bool {
+    /// Whether `other` is the same failure: a violation of the same kind in the same check.
+    pub fn same_failure(&self, other: &Violation) -> bool {
         self.kind == other.kind && self.check == other.check
     }
 }
@@ -213,7 +214,7 @@ fn confirm(
     times: usize,
 ) -> usize {
     (0..times)
-        .filter(|_| match replay(test, &failure.choices).0 {
+        .filter(|_| match test(&mut Choices::confirming(&failure.choices)) {
             Outcome::Fail(v) => v.same_failure(&failure.violation),
             Outcome::Pass => false,
         })

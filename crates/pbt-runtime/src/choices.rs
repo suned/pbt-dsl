@@ -71,6 +71,9 @@ pub struct Choices {
     /// any choice, so the test case replays and shrinks as any.
     steer: std::collections::VecDeque<u64>,
     steer_zero: bool,
+    /// Whether this is a replay confirming a shrunk failure, in which the services' output is recorded
+    /// (ADR 0079).
+    confirming: bool,
 }
 
 impl Choices {
@@ -87,6 +90,19 @@ impl Choices {
         Self::with_source(Source::Replay(choices.to_vec()))
     }
 
+    /// [`Choices::replay`], for a replay that confirms a shrunk failure (ADR 0079).
+    pub fn confirming(choices: &[u64]) -> Self {
+        Choices {
+            confirming: true,
+            ..Self::replay(choices)
+        }
+    }
+
+    /// Whether this is a replay that confirms a shrunk failure.
+    pub fn is_confirming(&self) -> bool {
+        self.confirming
+    }
+
     fn with_source(source: Source) -> Self {
         Choices {
             source,
@@ -95,6 +111,7 @@ impl Choices {
             stopped: false,
             steer: std::collections::VecDeque::new(),
             steer_zero: false,
+            confirming: false,
         }
     }
 

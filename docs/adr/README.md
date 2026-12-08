@@ -115,3 +115,4 @@ Do not write one for naming, local refactors or anything obvious from reading th
 | [0076](0076-restore-the-next-test-cases-vms-while-one-runs.md) | Restore the next test cases' VMs while one runs | Accepted |
 | [0077](0077-report-a-missed-time-bound-while-the-service-thrashes-at-its-memory-limit-as-a-resource-violation.md) | Report a missed time bound while the service thrashes at its memory limit as a resource violation | Accepted |
 | [0078](0078-check-the-specification-s-model-for-invariants-it-breaks.md) | Check the specification's model for invariants it breaks | Accepted |
+| [0079](0079-show-each-service-s-output-for-the-shrunk-case-step-by-step.md) | Show each service's output for the shrunk case, step by step | Accepted |

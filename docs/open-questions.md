@@ -873,11 +873,6 @@ starting points, not recommendations.
 
 - **Failure output.** How minimized failures, observed effects and resource measurements are shown, and
   whether there are machine-readable formats for CI.
-- **Logs of the services.** With several services and dependencies in a test case, a failure is hard to
-  explain from requests and responses alone. Whether the report includes each service's output for the
-  shrunk case, and how it is attributed to steps. In a specification of a real system, a function that
-  could not reach its tables was reported only as a message it did not delete; whatever it logged, the
-  report did not show, and the cause had to be found by reading its code.
 - **Requiring a rule to be reached.** [ADR 0056](adr/0056-report-which-rules-a-run-reached.md) reports
   how many test cases applied each rule, and leaves a run's result alone. Undecided: whether a
   specification can say that a rule must be reached, failing the run otherwise, as a mark on the rule or a
