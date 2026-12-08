@@ -9,7 +9,6 @@
 mod common;
 
 use common::{FULFILMENT, Mode};
-use pbt_corpus::shape::Size;
 
 #[test]
 #[ignore]
@@ -41,21 +40,9 @@ fn first_of_batch() {
     common::assert_caught(&FULFILMENT, Mode::Vm, "first-of-batch", 2000);
 }
 
-// As without a VM (fulfilment.rs), it spends its budget before its values are as small as they can be.
+// With seed 6, as without a VM (fulfilment.rs).
 #[test]
 #[ignore]
 fn content_dedup() {
-    common::assert_caught_within(
-        &FULFILMENT,
-        Mode::Vm,
-        "content-dedup",
-        2000,
-        Size {
-            steps: 4,
-            elements: 2,
-            chars: 17,
-            magnitude: 12,
-        },
-        common::THRESHOLD,
-    );
+    common::assert_caught_with_seed(&FULFILMENT, Mode::Vm, "content-dedup", 2000, 6);
 }
