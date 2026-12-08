@@ -112,6 +112,9 @@ pub struct Function {
     started: AtomicU64,
     /// The timeouts of the invocations stopped at them since `take_timeouts` was last called.
     timeouts: Mutex<Vec<Duration>>,
+    /// What its programs on the host have written since `take_output` was last called (ADR 0079). A
+    /// program in a VM writes to its VM's agent instead.
+    output: Arc<Mutex<pbt_runner::Output>>,
 }
 
 impl Function {
@@ -119,12 +122,15 @@ impl Function {
     /// the program exits or reports an initialisation error first, or if `ready_timeout` passes; the error
     /// then carries the program's output.
     pub fn start(launch: FunctionLaunch) -> io::Result<Function> {
-        let function = Function::with_start(
+        let output = Arc::new(Mutex::new(pbt_runner::Output::default()));
+        let written = Arc::clone(&output);
+        let mut function = Function::with_start(
             launch,
-            Box::new(
-                |launch| Ok(Box::new(HostEnvironment::start(launch)?) as Box<dyn Environment>),
-            ),
+            Box::new(move |launch| {
+                Ok(Box::new(HostEnvironment::start(launch, &written)?) as Box<dyn Environment>)
+            }),
         );
+        function.output = output;
         let environment = function.new_environment_now()?;
         *function.environment.lock().expect("environment") = Some(environment);
         Ok(function)
@@ -151,7 +157,13 @@ impl Function {
             invocations: AtomicU64::new(0),
             started: AtomicU64::new(0),
             timeouts: Mutex::new(Vec::new()),
+            output: Arc::default(),
         }
+    }
+
+    /// What its programs on the host have written since this was last called (ADR 0079).
+    pub fn take_output(&self) -> pbt_runner::Output {
+        std::mem::take(&mut *self.output.lock().expect("output"))
     }
 
     pub fn name(&self) -> &str {
@@ -263,7 +275,10 @@ struct HostEnvironment {
 }
 
 impl HostEnvironment {
-    fn start(launch: &FunctionLaunch) -> io::Result<HostEnvironment> {
+    fn start(
+        launch: &FunctionLaunch,
+        written: &Arc<Mutex<pbt_runner::Output>>,
+    ) -> io::Result<HostEnvironment> {
         let (program, args) = launch
             .argv
             .split_first()
@@ -293,7 +308,8 @@ impl HostEnvironment {
         let stderr = child.stderr.take().expect("piped stderr");
         for stream in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
             let output = Arc::clone(&output);
-            thread::spawn(move || keep_tail(stream, &output));
+            let written = Arc::clone(written);
+            thread::spawn(move || keep_tail(stream, &output, &written));
         }
         let mut environment = HostEnvironment { api, child, output };
         let deadline = Instant::now() + launch.ready_timeout;
@@ -372,13 +388,20 @@ impl Drop for HostEnvironment {
     }
 }
 
-fn keep_tail(mut stream: Box<dyn Read + Send>, tail: &Mutex<Vec<u8>>) {
+/// Reads `stream` to its end, keeping the last `OUTPUT_TAIL` bytes in `tail`, and in `written` what was
+/// read since the function's output was last taken.
+fn keep_tail(
+    mut stream: Box<dyn Read + Send>,
+    tail: &Mutex<Vec<u8>>,
+    written: &Mutex<pbt_runner::Output>,
+) {
     let mut buf = [0; 4096];
     while let Ok(n @ 1..) = stream.read(&mut buf) {
         let mut tail = tail.lock().expect("output");
         tail.extend_from_slice(&buf[..n]);
         let excess = tail.len().saturating_sub(OUTPUT_TAIL);
         tail.drain(..excess);
+        written.lock().expect("output").keep(&buf[..n]);
     }
 }
 

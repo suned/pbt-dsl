@@ -131,6 +131,7 @@ fn run_code(paths: &[std::path::PathBuf], options: &RunOptions) -> u8 {
             let start = spec
                 .uses_time()
                 .then(|| pbt_dsl::Value::Time(pbt_dsl::START).to_string());
+            let output_dir = report::write_output(&name, seed, &report);
             print!(
                 "{}",
                 report::render(
@@ -139,7 +140,8 @@ fn run_code(paths: &[std::path::PathBuf], options: &RunOptions) -> u8 {
                     seed,
                     start.as_deref(),
                     &setup,
-                    &spec.reached()
+                    &spec.reached(),
+                    output_dir.as_deref(),
                 )
             );
             match &report.result {

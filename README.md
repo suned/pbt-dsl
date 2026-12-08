@@ -318,6 +318,11 @@ After a run that passes, it shows how many of the test cases applied each rule o
 specification and of each dependency described by a specification, so that a rule no test case reached
 shows 0 ([ADR 0056](docs/adr/0056-report-which-rules-a-run-reached.md)).
 
+After a failure, it shows under each step of the shrunk case the last 20 lines each service, function and
+dependency run from its image wrote while that step ran, and what they wrote while starting before the
+first step. All of it is written to a file per process, in a directory the report names
+([ADR 0079](docs/adr/0079-show-each-service-s-output-for-the-shrunk-case-step-by-step.md)).
+
 Actions are drawn among those that can run. A test case that applies a rule no earlier one applied is kept,
 and half of the later test cases replay one of those kept and go on from where it ended, so that a journey
 of many dependent steps is reached step by step; `--max-steps` counts only the steps after what is

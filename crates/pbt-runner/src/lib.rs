@@ -36,8 +36,9 @@ impl Stream for std::os::unix::net::UnixStream {
 /// How long a request to a SUT may take when the specification states no bound (ADR 0030).
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How much of a SUT's output is kept for error messages.
-const OUTPUT_TAIL: usize = 64 * 1024;
+/// How much of a SUT's output is kept between two times it is asked for, for error messages and the
+/// report (ADR 0079).
+pub const OUTPUT_TAIL: usize = 64 * 1024;
 
 /// A running SUT.
 pub trait Sut {
@@ -90,6 +91,31 @@ pub trait Sut {
     /// `PBT_REQUEST_TIMES` records request times.
     fn cpu_usage(&mut self) -> io::Result<Option<CpuUsage>> {
         Ok(None)
+    }
+
+    /// What the SUT has written to its standard output and standard error since this was last asked, or
+    /// since it started (ADR 0079). A SUT that runs nothing, such as an imitation's entry point, writes
+    /// nothing.
+    fn output(&mut self) -> io::Result<Output> {
+        Ok(Output::default())
+    }
+}
+
+/// What a SUT wrote, its standard output and standard error merged in the order they were read: the last
+/// `OUTPUT_TAIL` bytes of it, and how many bytes before those were not kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Output {
+    pub text: Vec<u8>,
+    pub lost: u64,
+}
+
+impl Output {
+    /// Adds what was read, keeping the last `OUTPUT_TAIL` bytes.
+    pub fn keep(&mut self, read: &[u8]) {
+        self.text.extend_from_slice(read);
+        let excess = self.text.len().saturating_sub(OUTPUT_TAIL);
+        self.text.drain(..excess);
+        self.lost += excess as u64;
     }
 }
 
@@ -182,6 +208,8 @@ pub enum Received {
 pub struct Process {
     child: Child,
     addr: SocketAddr,
+    /// What it has written since its output was last taken.
+    output: Arc<Mutex<Output>>,
 }
 
 /// How to start a SUT as a host process.
@@ -224,7 +252,7 @@ impl Process {
             spawned.map_err(|e| io::Error::new(e.kind(), format!("start {program}: {e}")))?;
 
         // Drain the output on threads, so the SUT never blocks on a full pipe, keeping its tail.
-        let output = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::new(Mutex::new(Output::default()));
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         for stream in [Box::new(stdout) as Box<dyn Read + Send>, Box::new(stderr)] {
@@ -235,7 +263,11 @@ impl Process {
         let deadline = Instant::now() + launch.ready_timeout;
         loop {
             if accepts(addr) {
-                return Ok(Process { child, addr });
+                return Ok(Process {
+                    child,
+                    addr,
+                    output,
+                });
             }
             let why = if let Some(status) = child.try_wait()? {
                 format!(
@@ -255,7 +287,7 @@ impl Process {
             };
             // Give the output threads a moment to collect the last of it.
             thread::sleep(Duration::from_millis(50));
-            let output = String::from_utf8_lossy(&output.lock().expect("output")).into_owned();
+            let output = String::from_utf8_lossy(&output.lock().expect("output").text).into_owned();
             return Err(io::Error::other(format!("{why}. Its output:\n{output}")));
         }
     }
@@ -323,13 +355,10 @@ pub fn free_port() -> io::Result<u16> {
     ))
 }
 
-fn keep_tail(mut stream: Box<dyn Read + Send>, tail: &Mutex<Vec<u8>>) {
+fn keep_tail(mut stream: Box<dyn Read + Send>, output: &Mutex<Output>) {
     let mut buf = [0; 4096];
     while let Ok(n @ 1..) = stream.read(&mut buf) {
-        let mut tail = tail.lock().expect("output");
-        tail.extend_from_slice(&buf[..n]);
-        let excess = tail.len().saturating_sub(OUTPUT_TAIL);
-        tail.drain(..excess);
+        output.lock().expect("output").keep(&buf[..n]);
     }
 }
 
@@ -338,6 +367,10 @@ impl Sut for Process {
         let stream = TcpStream::connect_timeout(&self.addr, IO_TIMEOUT)?;
         stream.set_timeout(Some(IO_TIMEOUT))?;
         Ok(Box::new(stream))
+    }
+
+    fn output(&mut self) -> io::Result<Output> {
+        Ok(std::mem::take(&mut *self.output.lock().expect("output")))
     }
 }
 

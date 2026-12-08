@@ -56,6 +56,12 @@ pub trait StateMachine {
         false
     }
 
+    /// What each of the SUT's processes has written since this was last asked, or since it started
+    /// (ADR 0079). Asked at every step boundary of a replay that confirms a failure, and only then.
+    fn output(&self, _sut: &mut Self::Sut) -> Vec<Written> {
+        Vec::new()
+    }
+
     /// Makes the next test case that starts afresh run `steps` as the same commands, drawing whatever
     /// choices make them now, and skipping one that cannot be made: the shrinker's rebuilding of a case
     /// without some of its commands. Returns whether the machine can.
@@ -73,11 +79,28 @@ pub struct Rebuilt<C> {
     pub spans: Vec<Span>,
 }
 
+/// What one process of the SUT wrote over a stretch of a test case (ADR 0079).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The process, by the name the specification gives it.
+    pub process: String,
+    pub text: String,
+    /// How many bytes it wrote before `text` that were not kept.
+    pub lost: u64,
+}
+
+/// A confirmation replay: its choices, its outcome, and what the processes wrote in it.
+type Confirmed = (Vec<u64>, Outcome, Vec<Vec<Written>>);
+
 /// The result of a stateful run, with the commands of the shrunk case when it failed.
 #[derive(Debug)]
 pub struct Report<C> {
     pub result: RunResult,
     pub steps: Vec<C>,
+    /// When it failed, what the processes wrote in a confirmation replay that failed the same way: first
+    /// what they wrote before the first step, then what they wrote during each step (ADR 0079). Empty when
+    /// no replay recorded it.
+    pub output: Vec<Vec<Written>>,
 }
 
 /// Runs command sequences of up to `max_steps` commands, each against a fresh SUT from `new_sut`. The
@@ -106,19 +129,28 @@ pub fn check_lengths<M: StateMachine>(
     let last_steps = RefCell::new(Vec::new());
     // The commands of every test case run, by its choices, for rebuilding one without some of them.
     let commands_of: RefCell<HashMap<Vec<u64>, Vec<M::Command>>> = RefCell::new(HashMap::new());
+    // What each confirmation replay's processes wrote, with its choices and its outcome (ADR 0079).
+    let confirmed: RefCell<Vec<Confirmed>> = RefCell::new(Vec::new());
     let run_one = |c: &mut Choices| {
         let mut steps = last_steps.borrow_mut();
         steps.clear();
+        let mut output = c.is_confirming().then(Vec::new);
         let outcome = run_case(
             machine,
             &mut *new_sut.borrow_mut(),
             (min_steps, max_steps),
             c,
             &mut steps,
+            &mut output,
         );
         commands_of
             .borrow_mut()
             .insert(c.drawn().to_vec(), steps.clone());
+        if let Some(output) = output {
+            confirmed
+                .borrow_mut()
+                .push((c.drawn().to_vec(), outcome.clone(), output));
+        }
         outcome
     };
     let mut test = |c: &mut Choices| run_one(c);
@@ -158,14 +190,28 @@ pub fn check_lengths<M: StateMachine>(
         Some((outcome, c.into_record()))
     };
     let result = search::run_building(config, &mut test, || machine.reached_new(), &mut rebuild);
-    let steps = match &result {
-        RunResult::Passed { .. } => Vec::new(),
+    let (steps, output) = match &result {
+        RunResult::Passed { .. } => (Vec::new(), Vec::new()),
         RunResult::Failed(f) | RunResult::Nondeterministic { failure: f, .. } => {
+            // From the first confirmation replay of the reported case that failed the same way.
+            let output = confirmed
+                .take()
+                .into_iter()
+                .find(|(drawn, outcome, _)| {
+                    *drawn == f.choices
+                        && matches!(outcome, Outcome::Fail(v) if v.same_failure(&f.violation))
+                })
+                .map(|(_, _, output)| output)
+                .unwrap_or_default();
             search::replay(&mut test, &f.choices);
-            last_steps.borrow().clone()
+            (last_steps.borrow().clone(), output)
         }
     };
-    Report { result, steps }
+    Report {
+        result,
+        steps,
+        output,
+    }
 }
 
 fn run_case<M: StateMachine>(
@@ -174,6 +220,7 @@ fn run_case<M: StateMachine>(
     (min_steps, max_steps): (usize, usize),
     c: &mut Choices,
     steps: &mut Vec<M::Command>,
+    output: &mut Option<Vec<Vec<Written>>>,
 ) -> Outcome {
     let _case = timing::start("case");
     let mut model = machine.init_model();
@@ -182,6 +229,14 @@ fn run_case<M: StateMachine>(
     let mut sut = TornDown(Some(sut));
     let sut = sut.0.as_mut().expect("the SUT");
     machine.begin(c);
+    // While confirming, what the processes wrote is taken at every step boundary: first what they wrote
+    // before the first step, then during each (ADR 0079).
+    let mut take_output = |sut: &mut M::Sut| {
+        if let Some(output) = output.as_mut() {
+            output.push(machine.output(sut));
+        }
+    };
+    take_output(sut);
     let mut counted = 0;
     while counted < max_steps {
         // A test case shorter than `min_steps` draws no "one more command?" choice: it always goes on.
@@ -209,13 +264,21 @@ fn run_case<M: StateMachine>(
         if let Err(v) = timing::time("case.check", || {
             machine.check(&mut model, &command, &response)
         }) {
+            take_output(sut);
             return Outcome::Fail(v);
         }
+        // What was written after the step's response, until the next step starts, is the step's.
+        take_output(sut);
     }
-    match timing::time("case.finish", || machine.finish(sut, &mut model)) {
+    let outcome = match timing::time("case.finish", || machine.finish(sut, &mut model)) {
         Ok(()) => Outcome::Pass,
         Err(v) => Outcome::Fail(v),
+    };
+    // What the last step's processes wrote while the test case finished is the last step's.
+    if let Some(last) = output.as_mut().and_then(|o| o.last_mut()) {
+        last.extend(machine.output(sut));
     }
+    outcome
 }
 
 /// Drops the SUT it holds as phase `case.tear-down` (`timing`).
