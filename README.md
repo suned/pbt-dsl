@@ -75,31 +75,21 @@ over the network, so that:
 
 The framework has four main components. Their boundaries are meant to stay stable while their insides change.
 
-```
-            ┌──────────────────────────── specification (DSL) ────────────────────────────┐
-            │  generators · properties · models & actions · invariants · resource bounds   │
-            │  effect expectations · environment setup (clock, mocks, faults)              │
-            └───────────────────────────────────────┬──────────────────────────────────────┘
-                                                     │ compiled to
-                                                     ▼
-┌───────────────────────────────── PBT runtime ─────────────────────────────────┐
-│  generation · stateful action sequencing · shrinking · seeds & replay          │
-└───────────────┬───────────────────────────────────────────────▲───────────────┘
-                │ operations                                    │ responses + observations
-                ▼                                               │
-┌──────────── protocol adapters ────────────┐                   │
-│   HTTP · GraphQL · (later: gRPC, …)       │                   │
-└───────────────┬───────────────────────────┘                   │
-                │ wire requests                                 │
-                ▼                                               │
-┌──────────────────────────── virtualization layer ────────────┴────────────────┐
-│  runs the SUT in isolation · records file & network activity · measures time   │
-│  and memory · controls the clock · serves mocked external services · resets    │
-│  state between test cases                                                      │
-│                         ┌───────────────────────┐                              │
-│                         │  system under test    │                              │
-│                         └───────────────────────┘                              │
-└───────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    spec["<b>specification (DSL)</b><br/>generators · properties · models & actions · invariants · resource bounds<br/>effect expectations · environment setup (clock, mocks, faults)"]
+    runtime["<b>PBT runtime</b><br/>generation · stateful action sequencing · shrinking · seeds & replay"]
+    adapters["<b>protocol adapters</b><br/>HTTP · GraphQL · (later: gRPC, …)"]
+    subgraph virt["virtualization layer"]
+        direction TB
+        virtdesc["runs the SUT in isolation · records file & network activity · measures time<br/>and memory · controls the clock · serves mocked external services · resets<br/>state between test cases"]
+        sut["system under test"]
+    end
+
+    spec -- "compiled to" --> runtime
+    runtime -- "operations" --> adapters
+    adapters -- "wire requests" --> virt
+    virt -- "responses + observations" --> runtime
 ```
 
 ### 1. Virtualization layer
