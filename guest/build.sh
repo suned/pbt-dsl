@@ -14,6 +14,7 @@ staging="$out/staging"
 mkdir -p "$cache" "$out"
 
 # Each architecture's names: Kata's, nix's, Rust's, zig's and Go's, the glibc loader, and the kernel.
+# flake.nix repeats the Kata version and the kernel's name and hashes (ADR 0080): change them together.
 case "$(uname -m)" in
   arm64 | aarch64)
     arch=aarch64 kata_arch=arm64 goarch=arm64 loader=ld-linux-aarch64.so.1

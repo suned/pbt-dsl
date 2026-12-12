@@ -887,10 +887,3 @@ starting points, not recommendations.
   replay above), whether state is captured after every step or reconstructed by replaying, and how
   steps that run concurrently, such as events heard while later actions run
   ([ADR 0036](adr/0036-check-events-after-their-action-while-later-actions-run.md)), are shown in order.
-
-## Distribution
-
-- **Shipping the VM driver and the guest.** How `pbt run` gets the VM driver (signed on macOS) and the
-  guest kernel and initrd on a machine that does not build the project: bundled into the binary, installed
-  next to it, or downloaded on first use. [ADR 0014](adr/0014-command-line-interface.md) finds them in the
-  development locations, or through `PBT_VMM` and `PBT_GUEST`, until this is decided.

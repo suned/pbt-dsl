@@ -1168,7 +1168,12 @@ pub(crate) fn vm_image(
     // A fresh disk for the files it writes, from the empty one built with the guest (ADR 0030).
     let disk = config.writable.clone().expect("a writable disk");
     // Copied so that it stays sparse: every restore clones it, and a plain copy writes out all 1 GiB.
+    // The copy keeps the original's mode, which is read-only in an installed guest, such as nix's.
     pbt_vm::clone_file(&place.guest.join("upper.ext4"), &disk)
+        .and_then(|()| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o644))
+        })
         .map_err(|e| format!("{}: {e}", disk.display()))?;
     let state = place.vms.join(format!("{id}.state"));
     // Firecracker saves the guest's memory beside the state (ADR 0073).
