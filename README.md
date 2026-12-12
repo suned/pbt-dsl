@@ -165,6 +165,7 @@ README.md            this file: what the project is and how it is built
 AGENTS.md            working agreement for coding agents (CLAUDE.md points here)
 devbox.json          development dependencies and project scripts (devbox.lock pins them)
 rust-toolchain.toml  the pinned Rust toolchain and its targets (ADR 0009)
+flake.nix            installs `pbt` with its VM driver and guest (ADR 0080; flake.lock pins its inputs)
 Cargo.toml           Rust workspace
 .github/workflows/   CI: the guest, the probe tests, and a job for each corpus entry, with and without VMs (ADR 0074)
 crates/
@@ -240,6 +241,21 @@ and its setup program creates its resources before they start
 several specifications runs them together, each service live and checked against its own specification,
 and what they send each other against the receiver's
 ([ADR 0063](docs/adr/0063-run-several-specifications-together.md)).
+
+## Installing
+
+`pbt` installs with nix, on Apple Silicon Macs and on x86_64 and aarch64 Linux
+([ADR 0080](docs/adr/0080-install-pbt-with-a-nix-flake.md)), together with its VM driver, the guest and the
+tools it runs:
+
+```sh
+nix profile add github:suned/pbt-dsl
+nix run github:suned/pbt-dsl -- check users.pbt   # without installing
+```
+
+The first build downloads Kata Containers' release, about 1 GB, for the guest kernel. On Linux, running VMs
+needs the same access to `/dev/kvm` and `/dev/userfaultfd` as in development (see below). `PBT_VMM` and
+`PBT_GUEST` still override the driver and guest the package points at.
 
 ## Development environment
 
